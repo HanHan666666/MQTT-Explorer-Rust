@@ -48,6 +48,8 @@ pub struct Options {
     /// Maximum encoded MQTT packet size, including headers and topic bytes.
     pub max_packet_bytes: NonZeroUsize,
     pub manual_ack: bool,
+    pub clean_start: bool,
+    pub session_expiry_seconds: Option<u32>,
 }
 #[derive(Debug, Error)]
 pub enum Error {
@@ -61,6 +63,8 @@ pub enum Error {
     WrongSession,
     #[error("encoded publish exceeds configured packet limit")]
     PacketTooLarge,
+    #[error("invalid or unsupported publish properties")]
+    InvalidProperties,
 }
 #[derive(Clone)]
 pub struct Client(ClientInner, Arc<()>, usize);
@@ -90,6 +94,7 @@ pub struct Publish {
     pub qos: QoS,
     pub retain: bool,
     pub duplicate: bool,
+    pub properties: Option<domain::PublishProperties>,
     pub acknowledgement: Option<Acknowledgement>,
 }
 pub enum Event {
@@ -97,7 +102,7 @@ pub enum Event {
     Subscribed { accepted: bool },
     Unsubscribed { accepted: bool },
     Disconnected,
-    Publish(Publish),
+    Publish(Box<Publish>),
     Other,
 }
 
@@ -114,6 +119,41 @@ fn from_qos(q: mqtt311::QoS) -> QoS {
         mqtt311::QoS::AtLeastOnce => QoS::AtLeastOnce,
         mqtt311::QoS::ExactlyOnce => QoS::ExactlyOnce,
     }
+}
+fn properties_v5(p: &mqtt5::Publish) -> Result<Option<domain::PublishProperties>, Error> {
+    p.properties
+        .as_ref()
+        .map(|properties| {
+            Ok(domain::PublishProperties {
+                payload_format_indicator: properties.payload_format_indicator,
+                message_expiry_interval: properties.message_expiry_interval,
+                topic_alias: properties.topic_alias,
+                response_topic: properties
+                    .response_topic
+                    .as_ref()
+                    .map(|t| {
+                        domain::TopicName::new(t.clone())
+                            .map_err(|e| Error::Connection(e.to_string()))
+                    })
+                    .transpose()?,
+                correlation_data: properties
+                    .correlation_data
+                    .as_ref()
+                    .map(|data| data.to_vec()),
+                user_properties: properties.user_properties.clone(),
+                subscription_identifiers: properties
+                    .subscription_identifiers
+                    .iter()
+                    .map(|id| {
+                        u32::try_from(*id).map_err(|_| {
+                            Error::Connection("subscription identifier exceeds u32".into())
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
+                content_type: properties.content_type.clone(),
+            })
+        })
+        .transpose()
 }
 fn tls(t: &Tls) -> mqtt311::TlsConfiguration {
     match t {
@@ -157,7 +197,7 @@ pub fn build(options: Options) -> Result<(Client, Driver), Error> {
                 mqtt.set_transport($m::Transport::tls_with_config(tls(config)));
             }
             mqtt.set_keep_alive(options.keep_alive_seconds);
-            $configure(&mut mqtt, packet_limit);
+            $configure(&mut mqtt, packet_limit, &options)?;
             if options.manual_ack {
                 mqtt.set_ack_mode($m::AckMode::Manual);
             }
@@ -201,11 +241,26 @@ pub fn build(options: Options) -> Result<(Client, Driver), Error> {
         }};
     }
     Ok(match options.protocol {
-        Protocol::V311 => create!(mqtt311, V311, |m: &mut mqtt311::MqttOptions, n: u32| {
+        Protocol::V311 => create!(mqtt311, V311, |m: &mut mqtt311::MqttOptions,
+                                                  n: u32,
+                                                  o: &Options|
+         -> Result<(), Error> {
             m.set_max_packet_size(n as usize, n as usize);
+            m.try_set_clean_session(o.clean_start)
+                .map_err(|e| Error::Transport(e.to_string()))?;
+            if o.session_expiry_seconds.is_some() {
+                return Err(Error::Transport("session expiry is MQTT 5 only".into()));
+            }
+            Ok(())
         }),
-        Protocol::V5 => create!(mqtt5, V5, |m: &mut mqtt5::MqttOptions, n: u32| {
+        Protocol::V5 => create!(mqtt5, V5, |m: &mut mqtt5::MqttOptions,
+                                            n: u32,
+                                            o: &Options|
+         -> Result<(), Error> {
             m.set_max_packet_size(Some(n));
+            m.set_clean_start(o.clean_start);
+            m.set_session_expiry_interval(o.session_expiry_seconds);
+            Ok(())
         }),
     })
 }
@@ -241,13 +296,91 @@ impl Client {
         quality: QoS,
         retain: bool,
     ) -> Result<(), Error> {
-        // Compute the encoded size for the current no-properties publish. MQTT
+        self.publish_with_properties(topic, payload, quality, retain, None)
+            .await
+    }
+    pub async fn publish_with_properties(
+        &self,
+        topic: &str,
+        payload: Bytes,
+        quality: QoS,
+        retain: bool,
+        properties: Option<domain::PublishProperties>,
+    ) -> Result<(), Error> {
+        // Compute the encoded size for the publish. MQTT
         // variable-length encoding consumes up to four bytes in the fixed header.
+        let is_v5 = matches!(&self.0, ClientInner::V5(_));
+        if !is_v5 && properties.is_some() {
+            return Err(Error::InvalidProperties);
+        }
+        let mut property_bytes = 0usize;
+        if let Some(p) = &properties {
+            if p.payload_format_indicator.is_some_and(|n| n > 1)
+                || p.topic_alias == Some(0)
+                || !p.subscription_identifiers.is_empty()
+            {
+                return Err(Error::InvalidProperties);
+            }
+            property_bytes = usize::from(p.payload_format_indicator.is_some()) * 2
+                + usize::from(p.message_expiry_interval.is_some()) * 5
+                + usize::from(p.topic_alias.is_some()) * 3;
+            for text in p
+                .content_type
+                .iter()
+                .map(String::as_str)
+                .chain(p.response_topic.iter().map(|s| s.as_str()))
+            {
+                if text.len() > u16::MAX as usize || text.contains('\0') {
+                    return Err(Error::InvalidProperties);
+                }
+                property_bytes = property_bytes
+                    .checked_add(3 + text.len())
+                    .ok_or(Error::PacketTooLarge)?;
+            }
+            if let Some(data) = &p.correlation_data {
+                if data.len() > u16::MAX as usize {
+                    return Err(Error::InvalidProperties);
+                }
+                property_bytes = property_bytes
+                    .checked_add(3 + data.len())
+                    .ok_or(Error::PacketTooLarge)?;
+            }
+            for (k, v) in &p.user_properties {
+                if k.len() > u16::MAX as usize
+                    || v.len() > u16::MAX as usize
+                    || k.contains('\0')
+                    || v.contains('\0')
+                {
+                    return Err(Error::InvalidProperties);
+                }
+                property_bytes = property_bytes
+                    .checked_add(5 + k.len() + v.len())
+                    .ok_or(Error::PacketTooLarge)?;
+            }
+        }
+        if property_bytes > 268_435_455 {
+            return Err(Error::PacketTooLarge);
+        }
+        let property_prefix = if property_bytes < 128 {
+            1
+        } else if property_bytes < 16_384 {
+            2
+        } else if property_bytes < 2_097_152 {
+            3
+        } else {
+            4
+        };
         let remaining = 2usize
             .checked_add(topic.len())
             .and_then(|n| n.checked_add(payload.len()))
             .and_then(|n| n.checked_add(if quality == QoS::AtMostOnce { 0 } else { 2 }))
-            .and_then(|n| n.checked_add(usize::from(matches!(&self.0, ClientInner::V5(_)))))
+            .and_then(|n| {
+                n.checked_add(if is_v5 {
+                    property_prefix + property_bytes
+                } else {
+                    0
+                })
+            })
             .ok_or(Error::PacketTooLarge)?;
         if remaining > 268_435_455 {
             return Err(Error::PacketTooLarge);
@@ -274,11 +407,22 @@ impl Client {
                 .await
                 .map_err(|e| Error::Request(e.to_string())),
             ClientInner::V5(c) => c
-                .publish(
-                    topic.to_owned(),
-                    payload,
-                    mqtt5::PublishOptions::new(qos(quality)).retain(retain),
-                )
+                .publish(topic.to_owned(), payload, {
+                    let base = mqtt5::PublishOptions::new(qos(quality)).retain(retain);
+                    match properties {
+                        Some(p) => base.properties(mqtt5::PublishProperties {
+                            payload_format_indicator: p.payload_format_indicator,
+                            message_expiry_interval: p.message_expiry_interval,
+                            topic_alias: p.topic_alias,
+                            response_topic: p.response_topic.map(|t| t.as_str().to_owned()),
+                            correlation_data: p.correlation_data.map(Bytes::from),
+                            user_properties: p.user_properties,
+                            subscription_identifiers: vec![],
+                            content_type: p.content_type,
+                        }),
+                        None => base,
+                    }
+                })
                 .await
                 .map_err(|e| Error::Request(e.to_string())),
         }
@@ -344,7 +488,7 @@ impl Client {
 impl Driver {
     pub async fn poll(&mut self) -> Result<Event, Error> {
         macro_rules! poll {
-            ($c:expr, $e:expr, $m:ident, $variant:ident, $unsub:expr) => {{
+            ($c:expr, $e:expr, $m:ident, $variant:ident, $unsub:expr, $props:expr) => {{
                 match $e
                     .poll()
                     .await
@@ -371,14 +515,15 @@ impl Driver {
                         } else {
                             None
                         };
-                        Event::Publish(Publish {
+                        Event::Publish(Box::new(Publish {
+                            properties: $props(&p)?,
                             topic: p.topic,
                             payload: p.payload,
                             qos: from_qos(p.qos),
                             retain: p.retain,
                             duplicate: p.dup,
                             acknowledgement,
-                        })
+                        }))
                     }
                     _ => Event::Other,
                 }
@@ -387,14 +532,29 @@ impl Driver {
         // Client queue admission must happen outside the task that polls this
         // driver: a full bounded request queue needs this poller to drain it.
         Ok(match &mut self.inner {
-            DriverInner::V311(c, e) => poll!(c, e, mqtt311, V311, |_: mqtt311::UnsubAck| true),
-            DriverInner::V5(c, e) => poll!(c, e, mqtt5, V5, |ack: mqtt5::UnsubAck| !ack
-                .reasons
-                .is_empty()
-                && ack.reasons.iter().all(|r| matches!(
-                    r,
-                    mqtt5::UnsubAckReason::Success | mqtt5::UnsubAckReason::NoSubscriptionExisted
-                ))),
+            DriverInner::V311(c, e) => poll!(
+                c,
+                e,
+                mqtt311,
+                V311,
+                |_: mqtt311::UnsubAck| true,
+                |_: &mqtt311::Publish| -> Result<Option<domain::PublishProperties>, Error> {
+                    Ok(None)
+                }
+            ),
+            DriverInner::V5(c, e) => poll!(
+                c,
+                e,
+                mqtt5,
+                V5,
+                |ack: mqtt5::UnsubAck| !ack.reasons.is_empty()
+                    && ack.reasons.iter().all(|r| matches!(
+                        r,
+                        mqtt5::UnsubAckReason::Success
+                            | mqtt5::UnsubAckReason::NoSubscriptionExisted
+                    )),
+                properties_v5
+            ),
         })
     }
 }

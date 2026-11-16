@@ -1,0 +1,729 @@
+//! Independent, bounded MQTT sessions. No UI or storage handles are held here.
+use bytes::Bytes;
+use domain::{
+    ConnectionId, ConnectionProfile, IncomingMessage, ProtocolVersion, ProxyKind, QoS,
+    Subscription, TopicFilter, TopicName, Transport,
+};
+use mqtt_adapter as mqtt;
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroUsize,
+    sync::Arc,
+    time::Duration,
+};
+use thiserror::Error;
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+/// Secret bytes are supplied by the caller after credential-store/file access.
+/// This value deliberately does not implement Debug or serialization.
+#[derive(Clone, Default)]
+pub struct SecretConnectOptions {
+    pub password: Option<String>,
+    pub proxy_password: Option<String>,
+    pub ca_pem: Option<Vec<u8>>,
+    pub client_certificate_pem: Option<Vec<u8>>,
+    pub client_key_pem: Option<Vec<u8>>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub commands: NonZeroUsize,
+    pub messages: NonZeroUsize,
+    pub payload_bytes: NonZeroUsize,
+    pub max_subscriptions: NonZeroUsize,
+    pub max_payload_bytes: NonZeroUsize,
+    pub mqtt_requests: NonZeroUsize,
+    pub max_packet_bytes: NonZeroUsize,
+    pub retry_initial: Duration,
+    pub retry_max: Duration,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Connecting,
+    Connected,
+    Backoff,
+    Backpressure,
+    Stopped,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub state: State,
+    pub connection_attempts: u64,
+    pub reconnects: u64,
+    pub qos0_dropped: u64,
+    pub unacknowledged_rejected: u64,
+    pub oversized: u64,
+    pub invalid_messages: u64,
+    pub subscription_errors: u64,
+    pub request_errors: u64,
+    pub received_messages: u64,
+    pub received_bytes: u64,
+}
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            state: State::Connecting,
+            connection_attempts: 0,
+            reconnects: 0,
+            qos0_dropped: 0,
+            unacknowledged_rejected: 0,
+            oversized: 0,
+            invalid_messages: 0,
+            subscription_errors: 0,
+            request_errors: 0,
+            received_messages: 0,
+            received_bytes: 0,
+        }
+    }
+}
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("session limit reached")]
+    Limit,
+    #[error("subscription limit reached")]
+    SubscriptionLimit,
+    #[error("session already exists")]
+    Duplicate,
+    #[error("invalid session limits")]
+    InvalidLimits,
+    #[error("unsupported configuration: {0}")]
+    Unsupported(&'static str),
+    #[error("incomplete credentials or certificate material")]
+    MissingSecret,
+    #[error("session is stopped or disconnected")]
+    Disconnected,
+    #[error("request could not be queued")]
+    Request,
+    #[error("acknowledgement could not be queued")]
+    Acknowledgement,
+}
+
+/// Payload budget is held until this envelope is dropped or acknowledged.
+/// The recipient must transfer accounting to its own bounded store before ACK.
+pub struct ReceivedEnvelope {
+    pub message: IncomingMessage,
+    ack: Option<mqtt::Acknowledgement>,
+    client: mqtt::Client,
+    _permit: OwnedSemaphorePermit,
+    reset: watch::Sender<u64>,
+    status: watch::Sender<Status>,
+    settled: bool,
+}
+impl ReceivedEnvelope {
+    /// Call only after successful application ingestion. The token is consumed
+    /// even on failure; failure requests a reconnect and never claims durability.
+    pub async fn acknowledge(mut self) -> Result<(), Error> {
+        if let Some(ack) = self.ack.take() {
+            match timeout(Duration::from_secs(5), self.client.acknowledge(ack)).await {
+                Ok(Ok(())) => {}
+                _ => {
+                    self.reset.send_modify(|n| *n = n.wrapping_add(1));
+                    self.settled = true;
+                    return Err(Error::Acknowledgement);
+                }
+            }
+        }
+        self.settled = true;
+        Ok(())
+    }
+    /// Reject ingestion and reconnect without acknowledging QoS 1/2.
+    pub fn reject(mut self) {
+        if self.ack.is_some() {
+            self.status.send_modify(|s| {
+                s.unacknowledged_rejected = s.unacknowledged_rejected.saturating_add(1)
+            });
+            self.reset.send_modify(|n| *n = n.wrapping_add(1));
+        } else {
+            self.status
+                .send_modify(|s| s.qos0_dropped = s.qos0_dropped.saturating_add(1));
+        }
+        self.settled = true;
+    }
+}
+impl Drop for ReceivedEnvelope {
+    fn drop(&mut self) {
+        if !self.settled {
+            if self.ack.is_some() {
+                self.status.send_modify(|s| {
+                    s.unacknowledged_rejected = s.unacknowledged_rejected.saturating_add(1)
+                });
+                self.reset.send_modify(|n| *n = n.wrapping_add(1));
+            } else {
+                self.status
+                    .send_modify(|s| s.qos0_dropped = s.qos0_dropped.saturating_add(1));
+            }
+        }
+    }
+}
+
+enum Command {
+    Subscribe(Subscription, oneshot::Sender<Result<(), Error>>),
+    Unsubscribe(TopicFilter, oneshot::Sender<Result<(), Error>>),
+    Publish {
+        topic: TopicName,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+        properties: Option<domain::PublishProperties>,
+        result: oneshot::Sender<Result<(), Error>>,
+        _permit: OwnedSemaphorePermit,
+    },
+}
+#[derive(Clone)]
+pub struct SessionHandle {
+    commands: mpsc::Sender<Command>,
+    stop: watch::Sender<bool>,
+    pub status: watch::Receiver<Status>,
+    outbound_budget: Arc<Semaphore>,
+    max_payload_bytes: usize,
+    outbound_capacity: usize,
+}
+impl SessionHandle {
+    pub async fn subscribe(&self, subscription: Subscription) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Subscribe(subscription, tx))
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        rx.await.map_err(|_| Error::Disconnected)?
+    }
+    pub async fn unsubscribe(&self, filter: TopicFilter) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Unsubscribe(filter, tx))
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        rx.await.map_err(|_| Error::Disconnected)?
+    }
+    pub async fn publish(
+        &self,
+        topic: TopicName,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+    ) -> Result<(), Error> {
+        self.publish_with_properties(topic, payload, qos, retain, None)
+            .await
+    }
+    pub async fn publish_with_properties(
+        &self,
+        topic: TopicName,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+        properties: Option<domain::PublishProperties>,
+    ) -> Result<(), Error> {
+        if payload.len() > self.max_payload_bytes {
+            return Err(Error::InvalidLimits);
+        }
+        let accounted = payload
+            .len()
+            .checked_add(bounded_properties_size(properties.as_ref())?)
+            .ok_or(Error::InvalidLimits)?;
+        if accounted > self.outbound_capacity {
+            return Err(Error::InvalidLimits);
+        }
+        let permits = u32::try_from(accounted).map_err(|_| Error::InvalidLimits)?;
+        let permit = self
+            .outbound_budget
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Publish {
+                topic,
+                payload,
+                qos,
+                retain,
+                properties,
+                result: tx,
+                _permit: permit,
+            })
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        rx.await.map_err(|_| Error::Disconnected)?
+    }
+    pub fn stop(&self) {
+        self.stop.send_replace(true);
+    }
+}
+struct Entry {
+    handle: SessionHandle,
+    task: JoinHandle<()>,
+}
+pub struct SessionManager {
+    max: NonZeroUsize,
+    entries: HashMap<ConnectionId, Entry>,
+}
+impl SessionManager {
+    #[must_use]
+    pub fn new(max: NonZeroUsize) -> Self {
+        Self {
+            max,
+            entries: HashMap::new(),
+        }
+    }
+    pub fn start(
+        &mut self,
+        profile: ConnectionProfile,
+        secret: SecretConnectOptions,
+        limits: Limits,
+        subscriptions: Vec<Subscription>,
+    ) -> Result<(SessionHandle, mpsc::Receiver<ReceivedEnvelope>), Error> {
+        self.entries.retain(|_, e| !e.task.is_finished());
+        if self.entries.contains_key(&profile.id) {
+            return Err(Error::Duplicate);
+        }
+        if self.entries.len() >= self.max.get() {
+            return Err(Error::Limit);
+        }
+        if subscriptions.len() > limits.max_subscriptions.get() {
+            return Err(Error::SubscriptionLimit);
+        }
+        if limits.payload_bytes.get() > u32::MAX as usize
+            || limits.max_payload_bytes > limits.payload_bytes
+            || limits.retry_initial.is_zero()
+            || limits.retry_max < limits.retry_initial
+        {
+            return Err(Error::InvalidLimits);
+        }
+        let options = adapter_options(&profile, secret, limits)?;
+        let (initial_client, initial_driver) =
+            mqtt::build(options.clone()).map_err(|_| Error::Unsupported("invalid MQTT options"))?;
+        let (commands, command_rx) = mpsc::channel(limits.commands.get());
+        let (messages, message_rx) = mpsc::channel(limits.messages.get());
+        let (stop, stop_rx) = watch::channel(false);
+        let (status_tx, status) = watch::channel(Status::default());
+        let (reset, reset_rx) = watch::channel(0u64);
+        let handle = SessionHandle {
+            commands,
+            stop,
+            status,
+            outbound_budget: Arc::new(Semaphore::new(limits.payload_bytes.get())),
+            max_payload_bytes: limits.max_payload_bytes.get(),
+            outbound_capacity: limits.payload_bytes.get(),
+        };
+        let id = profile.id;
+        let task = tokio::spawn(run(
+            options,
+            limits,
+            subscriptions,
+            command_rx,
+            messages,
+            stop_rx,
+            status_tx,
+            reset,
+            reset_rx,
+            initial_client,
+            initial_driver,
+        ));
+        self.entries.insert(
+            id,
+            Entry {
+                handle: handle.clone(),
+                task,
+            },
+        );
+        Ok((handle, message_rx))
+    }
+    pub async fn stop(&mut self, id: ConnectionId) -> Result<(), Error> {
+        let entry = self.entries.remove(&id).ok_or(Error::Disconnected)?;
+        entry.handle.stop();
+        let mut task = entry.task;
+        if timeout(Duration::from_secs(5), &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
+        Ok(())
+    }
+}
+impl Drop for SessionManager {
+    fn drop(&mut self) {
+        for entry in self.entries.values() {
+            entry.handle.stop();
+        }
+    }
+}
+
+fn adapter_qos(q: QoS) -> mqtt::QoS {
+    match q {
+        QoS::AtMostOnce => mqtt::QoS::AtMostOnce,
+        QoS::AtLeastOnce => mqtt::QoS::AtLeastOnce,
+        QoS::ExactlyOnce => mqtt::QoS::ExactlyOnce,
+    }
+}
+fn domain_qos(q: mqtt::QoS) -> QoS {
+    match q {
+        mqtt::QoS::AtMostOnce => QoS::AtMostOnce,
+        mqtt::QoS::AtLeastOnce => QoS::AtLeastOnce,
+        mqtt::QoS::ExactlyOnce => QoS::ExactlyOnce,
+    }
+}
+// Bound metadata before it can enter the count-bounded command queue.
+fn bounded_properties_size(p: Option<&domain::PublishProperties>) -> Result<usize, Error> {
+    let Some(p) = p else {
+        return Ok(0);
+    };
+    if p.user_properties.len() > 256 || p.subscription_identifiers.len() > 256 {
+        return Err(Error::InvalidLimits);
+    }
+    let mut total = 32usize;
+    for s in p
+        .content_type
+        .iter()
+        .map(String::as_str)
+        .chain(p.response_topic.iter().map(|t| t.as_str()))
+        .chain(
+            p.user_properties
+                .iter()
+                .flat_map(|(k, v)| [k.as_str(), v.as_str()]),
+        )
+    {
+        total = total
+            .checked_add(s.len())
+            .and_then(|n| n.checked_add(8))
+            .ok_or(Error::InvalidLimits)?;
+    }
+    total = total
+        .checked_add(p.correlation_data.as_ref().map_or(0, Vec::len))
+        .and_then(|n| n.checked_add(p.subscription_identifiers.len() * 4))
+        .ok_or(Error::InvalidLimits)?;
+    if total > 65_536 {
+        return Err(Error::InvalidLimits);
+    }
+    Ok(total)
+}
+fn adapter_options(
+    profile: &ConnectionProfile,
+    secret: SecretConnectOptions,
+    limits: Limits,
+) -> Result<mqtt::Options, Error> {
+    if profile.password.is_some() != secret.password.is_some() {
+        return Err(Error::MissingSecret);
+    }
+    let credentials = match (&profile.username, secret.password) {
+        (Some(u), Some(p)) => Some((u.clone(), p)),
+        (None, None) => None,
+        _ => {
+            return Err(Error::Unsupported(
+                "username-only or password-only authentication",
+            ));
+        }
+    };
+    let tls = |config: &domain::TlsOptions| -> Result<mqtt::Tls, Error> {
+        if config.key_passphrase.is_some() {
+            return Err(Error::Unsupported("encrypted private keys"));
+        }
+        if config.ca_certificate.is_some() != secret.ca_pem.is_some()
+            || config.client_certificate.is_some() != secret.client_certificate_pem.is_some()
+            || config.client_key.is_some() != secret.client_key_pem.is_some()
+        {
+            return Err(Error::MissingSecret);
+        }
+        match (
+            &secret.ca_pem,
+            &secret.client_certificate_pem,
+            &secret.client_key_pem,
+        ) {
+            (None, None, None) => Ok(mqtt::Tls::PlatformRoots),
+            (Some(ca), None, None) => Ok(mqtt::Tls::Custom {
+                ca_pem: ca.clone(),
+                client_identity_pem: None,
+            }),
+            (Some(ca), Some(cert), Some(key)) => Ok(mqtt::Tls::Custom {
+                ca_pem: ca.clone(),
+                client_identity_pem: Some((cert.clone(), key.clone())),
+            }),
+            _ => Err(Error::Unsupported(
+                "client certificate requires a custom CA and matching key",
+            )),
+        }
+    };
+    let transport = match &profile.transport {
+        Transport::Tcp { host, port } => mqtt::Transport::Tcp {
+            host: host.clone(),
+            port: *port,
+        },
+        Transport::Tls { host, port, tls: t } => mqtt::Transport::Tls {
+            host: host.clone(),
+            port: *port,
+            tls: tls(t)?,
+        },
+        Transport::WebSocket { url } => mqtt::Transport::WebSocket { url: url.clone() },
+        Transport::SecureWebSocket { url, tls: t } => mqtt::Transport::SecureWebSocket {
+            url: url.clone(),
+            tls: tls(t)?,
+        },
+    };
+    let proxy = profile
+        .proxy
+        .as_ref()
+        .map(|p| {
+            if p.kind == ProxyKind::Socks5 {
+                return Err(Error::Unsupported("SOCKS5 proxy"));
+            }
+            if p.password.is_some() != secret.proxy_password.is_some() {
+                return Err(Error::MissingSecret);
+            }
+            let credentials = match (&p.username, &secret.proxy_password) {
+                (None, None) => None,
+                (Some(u), Some(p)) => Some((u.clone(), p.clone())),
+                _ => return Err(Error::MissingSecret),
+            };
+            Ok(mqtt::Proxy {
+                host: p.host.clone(),
+                port: p.port,
+                secure: p.kind == ProxyKind::Https,
+                credentials,
+            })
+        })
+        .transpose()?;
+    Ok(mqtt::Options {
+        protocol: match profile.protocol {
+            ProtocolVersion::V311 => mqtt::Protocol::V311,
+            ProtocolVersion::V5 => mqtt::Protocol::V5,
+        },
+        client_id: profile.client_id.clone(),
+        transport,
+        credentials,
+        proxy,
+        keep_alive_seconds: profile.keep_alive_seconds,
+        capacity: limits.mqtt_requests,
+        max_packet_bytes: limits.max_packet_bytes,
+        manual_ack: true,
+        clean_start: profile.clean_start,
+        session_expiry_seconds: profile.session_expiry_seconds,
+    })
+}
+
+enum PollEvent {
+    Connected { session_present: bool },
+    SubscriptionRejected,
+}
+// Only one task polls the driver. It never awaits application queue admission or
+// client request capacity, so ACK/publish work cannot self-deadlock the poller.
+struct DriveContext {
+    budget: Arc<Semaphore>,
+    messages: mpsc::Sender<ReceivedEnvelope>,
+    control: mpsc::Sender<PollEvent>,
+    status: watch::Sender<Status>,
+    reset: watch::Sender<u64>,
+    limits: Limits,
+}
+async fn drive(
+    mut driver: mqtt::Driver,
+    client: mqtt::Client,
+    mut stop: watch::Receiver<bool>,
+    context: DriveContext,
+) -> mqtt::Driver {
+    let DriveContext {
+        budget,
+        messages,
+        control,
+        status,
+        reset,
+        limits,
+    } = context;
+    loop {
+        let event = tokio::select! { _ = stop.changed() => break, event = driver.poll() => event };
+        match event {
+            Ok(mqtt::Event::Connected { session_present }) => {
+                status.send_modify(|s| {
+                    s.state = State::Connected;
+                    if s.connection_attempts > 1 {
+                        s.reconnects = s.reconnects.saturating_add(1);
+                    }
+                });
+                if control
+                    .try_send(PollEvent::Connected { session_present })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(mqtt::Event::Subscribed { accepted: false }) => {
+                let _ = control.try_send(PollEvent::SubscriptionRejected);
+            }
+            Ok(mqtt::Event::Publish(p)) => {
+                let p = *p;
+                status.send_modify(|s| {
+                    s.received_messages = s.received_messages.saturating_add(1);
+                    s.received_bytes = s.received_bytes.saturating_add(p.payload.len() as u64);
+                });
+                let qos = domain_qos(p.qos);
+                let too_large = p.payload.len() > limits.max_payload_bytes.get();
+                let name = std::str::from_utf8(&p.topic)
+                    .ok()
+                    .and_then(|s| TopicName::new(s).ok());
+                let metadata_size = bounded_properties_size(p.properties.as_ref());
+                let accounted = metadata_size
+                    .as_ref()
+                    .ok()
+                    .and_then(|n| p.payload.len().checked_add(*n));
+                let permit = accounted
+                    .and_then(|n| u32::try_from(n).ok())
+                    .and_then(|n| budget.clone().try_acquire_many_owned(n).ok());
+                if too_large || name.is_none() || permit.is_none() {
+                    status.send_modify(|s| {
+                        s.state = State::Backpressure;
+                        if too_large {
+                            s.oversized = s.oversized.saturating_add(1);
+                        }
+                        if name.is_none() {
+                            s.invalid_messages = s.invalid_messages.saturating_add(1);
+                        }
+                        if qos == QoS::AtMostOnce {
+                            s.qos0_dropped = s.qos0_dropped.saturating_add(1);
+                        } else {
+                            s.unacknowledged_rejected = s.unacknowledged_rejected.saturating_add(1);
+                        }
+                    });
+                    reset.send_modify(|n| *n = n.wrapping_add(1));
+                    break;
+                }
+                let envelope = ReceivedEnvelope {
+                    message: IncomingMessage {
+                        topic: name.expect("checked"),
+                        payload: p.payload,
+                        qos,
+                        retain: p.retain,
+                        duplicate: p.duplicate,
+                        properties: p.properties,
+                    },
+                    ack: p.acknowledgement,
+                    client: client.clone(),
+                    _permit: permit.expect("checked"),
+                    reset: reset.clone(),
+                    status: status.clone(),
+                    settled: false,
+                };
+                if messages.try_send(envelope).is_err() {
+                    status.send_modify(|s| s.state = State::Backpressure);
+                    reset.send_modify(|n| *n = n.wrapping_add(1));
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                status.send_modify(|s| s.state = State::Backoff);
+                break;
+            }
+        }
+    }
+    driver
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    options: mqtt::Options,
+    limits: Limits,
+    initial: Vec<Subscription>,
+    mut commands: mpsc::Receiver<Command>,
+    messages: mpsc::Sender<ReceivedEnvelope>,
+    mut stop: watch::Receiver<bool>,
+    status: watch::Sender<Status>,
+    reset: watch::Sender<u64>,
+    mut reset_rx: watch::Receiver<u64>,
+    mut client: mqtt::Client,
+    mut driver: mqtt::Driver,
+) {
+    let mut subscriptions: BTreeMap<TopicFilter, QoS> =
+        initial.into_iter().map(|s| (s.filter, s.qos)).collect();
+    let budget = Arc::new(Semaphore::new(limits.payload_bytes.get()));
+    let mut backoff = limits.retry_initial;
+    let mut first = true;
+    'session: loop {
+        if *stop.borrow() {
+            break;
+        }
+        status.send_modify(|s| {
+            s.state = State::Connecting;
+            s.connection_attempts = s.connection_attempts.saturating_add(1);
+        });
+        let (control_tx, mut control_rx) = mpsc::channel(limits.commands.get());
+        let poll_stop = stop.clone();
+        let mut poller = tokio::spawn(drive(
+            driver,
+            client.clone(),
+            poll_stop,
+            DriveContext {
+                budget: budget.clone(),
+                messages: messages.clone(),
+                control: control_tx,
+                status: status.clone(),
+                reset: reset.clone(),
+                limits,
+            },
+        ));
+        let mut reset_connection = false;
+        loop {
+            tokio::select! {
+                _ = stop.changed() => { let _ = timeout(Duration::from_secs(1), client.disconnect()).await; poller.abort(); break 'session; }
+                _ = reset_rx.changed() => { reset_connection = true; break; }
+                event = control_rx.recv() => match event {
+                    Some(PollEvent::Connected { session_present }) => {
+                        backoff = limits.retry_initial;
+                        // A resumed broker session already owns its subscriptions;
+                        // resubscribing there can cause unexpected retained replay.
+                        if options.clean_start || !session_present {
+                            for (filter, qos) in &subscriptions {
+                                if timeout(Duration::from_secs(2), client.subscribe(filter.as_str(), adapter_qos(*qos))).await.map_or(true, |r| r.is_err()) { status.send_modify(|s| s.subscription_errors = s.subscription_errors.saturating_add(1)); break; }
+                            }
+                        }
+                    }
+                    Some(PollEvent::SubscriptionRejected) => status.send_modify(|s| s.subscription_errors = s.subscription_errors.saturating_add(1)),
+                    None => break,
+                },
+                command = commands.recv() => match command {
+                    Some(Command::Subscribe(sub, result)) => {
+                        if !subscriptions.contains_key(&sub.filter) && subscriptions.len() >= limits.max_subscriptions.get() { let _ = result.send(Err(Error::SubscriptionLimit)); continue; }
+                        subscriptions.insert(sub.filter.clone(), sub.qos);
+                        let sent = timeout(Duration::from_secs(2), client.subscribe(sub.filter.as_str(), adapter_qos(sub.qos))).await;
+                        let _ = result.send(if matches!(sent, Ok(Ok(()))) { Ok(()) } else { Err(Error::Request) });
+                    }
+                    Some(Command::Unsubscribe(filter, result)) => {
+                        subscriptions.remove(&filter);
+                        let sent = timeout(Duration::from_secs(2), client.unsubscribe(filter.as_str())).await;
+                        let _ = result.send(if matches!(sent, Ok(Ok(()))) { Ok(()) } else { Err(Error::Request) });
+                    }
+                    Some(Command::Publish { topic, payload, qos, retain, properties, result, _permit }) => {
+                        let sent = timeout(Duration::from_secs(2), client.publish_with_properties(topic.as_str(), payload, adapter_qos(qos), retain, properties)).await;
+                        if !matches!(sent, Ok(Ok(()))) { status.send_modify(|s| s.request_errors = s.request_errors.saturating_add(1)); }
+                        let _ = result.send(if matches!(sent, Ok(Ok(()))) { Ok(()) } else { Err(Error::Request) });
+                    }
+                    None => { poller.abort(); break 'session; }
+                },
+            }
+        }
+        if reset_connection {
+            poller.abort();
+            let _ = poller.await;
+            // Rebuilding closes the transport and invalidates old ACK tokens.
+            // Broker redelivery depends on session settings and broker behavior.
+            match mqtt::build(options.clone()) {
+                Ok(pair) => {
+                    client = pair.0;
+                    driver = pair.1;
+                }
+                Err(_) => break,
+            }
+        } else {
+            match (&mut poller).await {
+                Ok(returned) => driver = returned,
+                Err(_) => break,
+            }
+        }
+        if !first {
+            status.send_modify(|s| s.state = State::Backoff);
+        }
+        first = false;
+        tokio::select! { _ = stop.changed() => break, _ = sleep(backoff) => {} }
+        backoff = backoff.saturating_mul(2).min(limits.retry_max);
+    }
+    status.send_modify(|s| s.state = State::Stopped);
+}

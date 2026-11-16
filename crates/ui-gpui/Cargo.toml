@@ -5,3 +5,6 @@ edition.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+app-core = { path = "../app-core" }
+domain = { path = "../domain" }
+bytes.workspace = true

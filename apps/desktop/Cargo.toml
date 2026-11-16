@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 gpui-kit.workspace = true
 ui-gpui = { path = "../../crates/ui-gpui" }
+app-core = { path = "../../crates/app-core" }

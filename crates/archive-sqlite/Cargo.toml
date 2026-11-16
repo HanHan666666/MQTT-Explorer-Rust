@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+domain = { path = "../domain" }
 bytes.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

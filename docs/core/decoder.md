@@ -1,0 +1,11 @@
+# Payload decoder
+
+The decoder crate is a partial Phase 5 utility. It is not integrated with the UI, archive or session pipeline. Decode only on demand; the synchronous `decode` function must run on a worker, not the GPUI thread. `DecoderPool` runs admitted work using Tokio's blocking executor.
+
+Callers provide a maximum input byte count and maximum output byte count. Inputs exceeding the input limit return an error before decoding. Every successful preview reports the original input length and whether its output is truncated. Raw output is bytes, not a lossy string. UTF-8 is strictly validated across the whole accepted input; truncation preserves character boundaries. Hex emits complete byte pairs, and Base64 emits independently decodable complete groups. JSON validates all input, formats it using serde_json's numeric representation, and may return a truncated text prefix that is not itself valid JSON. The output cap is measured in bytes, not characters. A zero output cap is allowed.
+
+JSON uses `serde-transcode` to stream parsed tokens directly to the pretty serializer. Its capped writer continues consuming discarded output so invalid data after the visible prefix still fails validation; no full JSON value or full formatted output is built. The input size limit bounds work, but the output cap is not a CPU time limit.
+
+The pool uses nonblocking admission: exhausted concurrency or byte capacity returns `Busy`, and a request whose estimate exceeds the configured byte budget returns `InvalidBudget`. The estimate includes the input vector capacity, an input-sized parse scratch allowance, and twice the output limit for allocation growth. This is an admission estimate, not a strict process RSS bound: parsing, allocator overhead and pending callers may use additional memory. A worker owns its permits until the blocking job finishes, including when its requesting future is cancelled. Payloads waiting to be submitted and previews returned to callers are outside the pool budget and must be bounded by their owner. Dropping a caller does not stop work already executing.
+
+Tests exercise strict UTF-8, binary data, JSON validation and capped formatting, Hex and Base64, admission and cancellation. This utility does not by itself complete the Phase 5 gate.

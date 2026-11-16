@@ -1,0 +1,9 @@
+[package]
+name = "message-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytes.workspace = true
+domain = { path = "../domain" }
+thiserror.workspace = true

@@ -1,0 +1,152 @@
+use app_core::CoreHandle;
+use archive_sqlite::repository::{ArchiveRecord, Repository};
+use bytes::Bytes;
+use domain::{
+    ConnectionId, ConnectionProfile, MessageId, MessageMeta, PayloadState, ProtocolVersion, QoS,
+    TopicId, TopicName, Transport,
+};
+use std::{path::PathBuf, time::SystemTime};
+
+fn profile() -> ConnectionProfile {
+    ConnectionProfile {
+        id: ConnectionId::new(),
+        name: "test".into(),
+        protocol: ProtocolVersion::V311,
+        client_id: "test".into(),
+        transport: Transport::Tcp {
+            host: "127.0.0.1".into(),
+            port: 1883,
+        },
+        username: None,
+        password: None,
+        proxy: None,
+        keep_alive_seconds: 30,
+        clean_start: true,
+        session_expiry_seconds: None,
+    }
+}
+
+fn temp_path() -> PathBuf {
+    std::env::temp_dir().join(format!("mqtt-core-recovery-{}", uuid::Uuid::new_v4()))
+}
+
+#[tokio::test]
+async fn leading_empty_level_is_browsable_after_restore() {
+    let path = temp_path();
+    std::fs::create_dir_all(&path).unwrap();
+    let profile = profile();
+    let message_id = MessageId::new();
+    {
+        let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
+        archive
+            .append_batch(&[ArchiveRecord {
+                topic: TopicName::new("/sensors/temp").unwrap(),
+                meta: MessageMeta {
+                    id: message_id,
+                    connection_id: profile.id,
+                    topic_id: TopicId(1),
+                    received_at: SystemTime::now(),
+                    qos: QoS::AtLeastOnce,
+                    retain: false,
+                    duplicate: false,
+                    payload_len: 1,
+                    properties: None,
+                    payload_state: PayloadState::PendingArchive,
+                },
+                payload: Bytes::from_static(b"1"),
+            }])
+            .unwrap();
+    }
+    let core = CoreHandle::open(path.clone()).unwrap();
+    core.upsert_profile_with_password(profile.clone(), None)
+        .await
+        .unwrap();
+    let snapshot = core
+        .snapshot(Some(profile.id), None, String::new())
+        .await
+        .unwrap();
+    let root = snapshot
+        .topics
+        .iter()
+        .find(|row| row.name.is_empty())
+        .unwrap();
+    assert_eq!(root.count, 0);
+    assert!(root.has_children);
+    assert!(
+        core.snapshot(Some(profile.id), Some(root.id), String::new())
+            .await
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+    core.expand_topic(profile.id, root.id, true).await.unwrap();
+    let snapshot = core
+        .snapshot(Some(profile.id), None, String::new())
+        .await
+        .unwrap();
+    let sensors = snapshot
+        .topics
+        .iter()
+        .find(|row| row.name == "/sensors")
+        .unwrap();
+    core.expand_topic(profile.id, sensors.id, true)
+        .await
+        .unwrap();
+    let snapshot = core
+        .snapshot(Some(profile.id), None, String::new())
+        .await
+        .unwrap();
+    let leaf = snapshot
+        .topics
+        .iter()
+        .find(|row| row.name == "/sensors/temp")
+        .unwrap();
+    assert_eq!(leaf.count, 1);
+    let selected = core
+        .snapshot(Some(profile.id), Some(leaf.id), String::new())
+        .await
+        .unwrap();
+    assert_eq!(selected.messages[0].id, message_id);
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn idle_topic_indexes_are_reclaimed_for_other_profiles() {
+    let path = temp_path();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let mut profiles = Vec::new();
+    for _ in 0..11 {
+        let profile = profile();
+        core.upsert_profile_with_password(profile.clone(), None)
+            .await
+            .unwrap();
+        core.snapshot(Some(profile.id), None, String::new())
+            .await
+            .unwrap();
+        profiles.push(profile);
+    }
+    for profile in profiles {
+        core.snapshot(Some(profile.id), None, String::new())
+            .await
+            .unwrap();
+    }
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn reconnect_immediately_after_confirmed_disconnect() {
+    let path = temp_path();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let profile = profile();
+    core.upsert_profile_with_password(profile.clone(), None)
+        .await
+        .unwrap();
+    core.connect(profile.id).await.unwrap();
+    core.disconnect(profile.id).await.unwrap();
+    core.connect(profile.id).await.unwrap();
+    core.disconnect(profile.id).await.unwrap();
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}

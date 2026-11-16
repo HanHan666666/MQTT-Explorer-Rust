@@ -1,0 +1,16 @@
+[package]
+name = "session-manager"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+mqtt-adapter = { path = "../mqtt-adapter" }
+bytes.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

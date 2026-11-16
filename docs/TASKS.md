@@ -30,7 +30,7 @@ Completed independently verifiable Phase 0 subtasks (2026-11-16):
 
 - [x] Inspect upstream license declarations and record the conflict; reuse remains prohibited pending clarification.
 - [x] Build, link, start and exit the native desktop on Windows with GPUI Kit 0.10.0.
-- [x] Check and link the Linux desktop and pass a headless X11/Mesa startup/exit probe in Docker.
+- [x] Check and link the earlier Phase 0 Linux desktop spike and pass its headless X11/Mesa startup/exit probe in Docker.
 - [x] Observe Windows virtual topic/message scrolling, text input and visible table accessibility rows for 100K synthetic positions.
 - [x] Compile both MQTT 0.34.0 packages in the same workspace and pass nine local adapter tests, including delayed QoS 2 PUBREC.
 - [x] Run both protocols over TCP/TLS/WS/WSS against the public Mosquitto broker at low volume.
@@ -40,7 +40,7 @@ Completed independently verifiable Phase 0 subtasks (2026-11-16):
 - [x] Record release SQLite throughput and DB/WAL snapshots in [the benchmark report](benchmarks/2026-11-16-windows-sqlite.md).
 - [x] Provide locked dependency/toolchain versions and a three-platform CI workflow for these probes.
 
-Still open: macOS build/start; physical Linux X11/Wayland and cross-platform input/clipboard/file-picker/accessibility validation; Windows file-picker interaction (automation encountered access denial); HTTPS proxy; sustained slow-consumer/keepalive and byte-bounded ingestion design; production-schema SQLite write-amplification/long-run measurements; original-client baseline and license clarification. The local repository has no Git remote, so hosted CI has not been dispatched. See [spike records](spikes/).
+Still open: macOS build/start; physical Linux X11/Wayland and cross-platform input/clipboard/file-picker/accessibility validation; Windows file-picker interaction; HTTPS proxy; sustained slow-consumer/keepalive and byte-bounded ingestion design; production-schema SQLite write-amplification/long-run measurements; original-client baseline and license clarification. The local repository has no Git remote, so hosted CI has not been dispatched. See [spike records](spikes/).
 
 Gate: critical technology works on all three desktop platforms and risks/versions are recorded. Do not scale development on an unverified choice.
 
@@ -52,6 +52,13 @@ Gate: critical technology works on all three desktop platforms and risks/version
 - [ ] Establish common error and tracing conventions.
 - [ ] Confirm Phase -1 was committed; update SPEC/ADRs only when validation changes architecture.
 
+Completed subtasks:
+
+- [x] Establish the current Cargo workspace and pinned toolchain and dependency lockfile.
+- [x] Configure a three-platform CI workflow for fmt, clippy and tests; hosted execution remains unverified.
+- [x] Run Linux workspace tests and, on the current source, check all desktop targets, pass workspace Clippy, link the desktop and complete a headless X11/Mesa/D-Bus startup smoke test on 2026-11-16.
+- [x] Pass Windows workspace tests (58), formatting, Clippy and native startup on the current code.
+
 Gate: shell application builds, starts and passes tests on all three platforms.
 
 ## Phase 2 — Domain and topic engine
@@ -60,6 +67,11 @@ Gate: shell application builds, starts and passes tests on all three platforms.
 - [ ] Implement segment interning and topic trie.
 - [ ] Implement MQTT topic filter matching, queries, filtering and visible-row indexing.
 - [ ] Add property tests and large-scale benchmarks, including 100K topics.
+
+Completed subtasks:
+
+- [x] Implement protocol-independent domain values, a bounded topic trie and segment interning, MQTT filter matching and visible-row indexing.
+- [x] Exercise topic behavior in unit tests and provide a synthetic 100K-topic benchmark; this is not a platform UI performance result.
 
 Gate: 100K topic tests pass and core operations do not depend on GPUI.
 
@@ -71,6 +83,13 @@ Gate: 100K topic tests pass and core operations do not depend on GPUI.
 - [ ] Implement TLS, client certificate, WebSocket, proxy and multiple broker management.
 - [ ] Integrate tests for QoS, retained messages, Will and MQTT 5 properties.
 
+Completed subtasks:
+
+- [x] Implement both protocol adapters, bounded per-profile session actors, reconnect behavior, subscribe, unsubscribe and publish commands.
+- [x] Pass controlled broker and transport probes, and application-core MQTT 3.1.1/5.0 TCP ingest, archive and reopen workflows. See [validation](VALIDATION.md).
+
+Will, durable MQTT recovery and comprehensive broker interoperability and overload recovery remain open.
+
 Gate: automated tests connect, exchange messages and recover without UI.
 
 ## Phase 4 — Message store and archive
@@ -81,6 +100,14 @@ Gate: automated tests connect, exchange messages and recover without UI.
 - [ ] Implement quota, retention, disk failure handling, retry and visible status.
 - [ ] Test storage pressure, lossless round trips, crash recovery and failure cases.
 
+Completed subtasks:
+
+- [x] Implement bounded hot storage, a SQLite archive, post-commit release, cold reads and history paging through the application core.
+- [x] Exercise archive round trips, quota eviction and visible storage degradation in tests.
+- [x] Check six local databases after the 2026-11-16 host power loss: integrity checks returned `ok` and foreign-key checks reported no errors. This observation does not replace systematic crash recovery tests.
+
+Physical DB/WAL quota is a soft target and can be exceeded transiently; exhaustive fault, recovery and sustained-load tests remain open. See [validation](VALIDATION.md).
+
 Gate: old messages archive and reload intact under memory pressure; memory and disk do not grow without bound.
 
 ## Phase 5 — Decoder and application core
@@ -89,6 +116,12 @@ Gate: old messages archive and reload intact under memory pressure; memory and d
 - [ ] Implement commands, queries, events, MessageRepository and TopicRepository.
 - [ ] Implement UI delta coalescing, message search and paged history interfaces.
 - [ ] Implement connection configuration and credential references.
+
+Completed subtasks:
+
+- [x] Integrate on-demand bounded payload decoding, profiles, settings, session commands, topic snapshots, history, search, archive and export through the application core.
+- [x] Test core workflows without a caller-owned Tokio runtime, with new arrivals during hot/cold paging, and binary payload export to JSONL and CSV without overwrite.
+- [x] Store credential references through a vault abstraction; configuration tests use a fake vault and native keychain behavior remains unverified.
 
 Gate: core operates independently through mock UI and integration tests.
 
@@ -100,6 +133,13 @@ Gate: core operates independently through mock UI and integration tests.
 - [ ] Implement statistics, settings and themes.
 - [ ] Verify keyboard, focus, clipboard and accessibility.
 
+Completed subtasks:
+
+- [x] Implement the live-data GPUI workspace, connection editor, virtual topic list, message table, inspector, text publish, basic subscription controls, settings and export.
+- [x] Start and interact with the current UI on Windows: select a stored profile, view three archived rows with their topic column after the host power loss, load a QoS 2 JSON payload with live updates paused, clear selection and preview, and expand an accessible named topic button. An earlier binary was also used to format JSON, open and cancel settings, and exit with Alt+F4. A complete interaction and visual review remain pending.
+
+Snapshots cap topic results at 500 and require explicit search; the UI displays at most 500 history rows. Binary publishing, complete MQTT 5 property and proxy credential editing, and complete subscription management remain open. See [desktop guide](UI.md).
+
 Gate: input, scrolling, switching and history remain usable during high-frequency reception.
 
 ## Phase 7 — Stability and release
@@ -110,5 +150,7 @@ Gate: input, scrolling, switching and history remain usable during high-frequenc
 - [ ] Review licenses and third-party dependencies.
 - [ ] Write release notes, user documentation and diagnostic guidance.
 - [ ] Run and save the final same-load comparison with the original.
+
+On 2026-11-16 the current Windows release binary rebuilt successfully, passed a startup smoke test and was assembled into an experimental portable archive for local evaluation. Installer and upgrade testing remain open; the original project's license conflict remains unresolved pending maintainer or legal clarification, and this project's license has not been selected. Current functional-alpha evidence and limitations are recorded in [validation](VALIDATION.md). No full release gate is claimed.
 
 Gate: all P0 acceptance cases pass, performance report is reproducible and known limitations are public. See [final acceptance](SPEC.md#phases-and-final-acceptance).

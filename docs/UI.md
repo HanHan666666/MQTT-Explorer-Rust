@@ -1,0 +1,27 @@
+# Desktop user guide
+
+The desktop interface is under active development. It connects through the application core and shows real broker data; the earlier synthetic Phase 0 screen is no longer the main workspace. Run `cargo run -p desktop` in a graphical desktop session. To use an isolated data directory, run `cargo run -p desktop -- --data-dir PATH`. On Windows the native executable reserves an 8 MiB main-thread stack because the debug GPUI view exceeded the platform default during startup; the smoke test then completed.
+
+## Connections
+
+Choose **Add**, enter a name, client ID, host and port, select MQTT 3.1.1 or 5.0 and TCP, TLS, WebSocket or secure WebSocket, then save. WebSocket transports use the full URL in the host field. Optional TLS certificate paths, proxy host/port and session expiry are provided in the editor. A password is stored through the operating system credential service rather than in the profile; leaving it blank when editing preserves the existing credential. The editor preserves existing proxy credentials and private-key passphrase references, but does not yet provide a way to change them. Certificate files are not imported by the editor.
+
+Select a profile and choose **Connect** or **Stop**. Connection state, received-message/byte totals and loss/backpressure counters are displayed in the window. Received totals cover the current application-core lifetime, not a rolling rate. Archive quota warnings appear at 80% and 95%, alongside the number of evicted messages. **Delete** removes the selected profile after confirmation; **Clear history** removes that connection's stored messages after confirmation. Incoming messages may continue while a connection remains active.
+
+## Topics and messages
+
+Enter a subscription filter and choose **Subscribe** or **Unsubscribe**. Expand topic branches and select a topic to view its messages. Search is submitted explicitly; if results are capped, refine the search. The topic list is virtualized, while the core currently returns at most 500 visible rows per query.
+
+The message table shows recent records. Select one to load its payload on demand; choose Raw, Text, JSON, Hex or Base64. Raw is displayed as hexadecimal bytes. A preview can be shorter than the original and is labeled when truncated. **Copy preview** copies only the displayed text, including its truncation notice; it does not export the complete payload. Selecting a message pauses live updates so its row and scroll position stay stable. **Load older** adds pages up to 500 displayed rows; **Resume live** clears the selection and returns to recent messages.
+
+For publishing, enter a topic and text payload, select QoS and retain, then choose **Publish**. Subscription and publish currently share the QoS control. Binary publishing, MQTT 5 property editing and complete subscription management are still in progress.
+
+## Export and settings
+
+CSV and JSONL export use a native save dialog and include complete payloads encoded as Base64 for the selected connection, or only the selected topic when one is selected. The export refuses to overwrite an existing file. It fails visibly if required payloads are unavailable; an error or interruption can leave a partial file at the chosen destination. Export uses a time cutoff rather than an atomic snapshot and can be affected by clock rollback.
+
+**Settings** edits the hot payload budget and archive quota in bytes and selects a theme. Saving settings stops active sessions; reconnect them afterward. The limits are not a total process-memory guarantee.
+
+## Validation status
+
+Windows startup and the accessibility surface of this live-data interface have been observed, but a complete visual and interaction review remains pending because the available desktop automation could not control the window. Linux headless X11 smoke testing covered an earlier desktop build; physical desktop, Wayland and macOS validation remain open. This guide documents the current implementation, not completion of the product acceptance gates.

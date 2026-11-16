@@ -1,0 +1,491 @@
+//! Blocking SQLite archive. Run on a dedicated blocking worker, never the UI thread.
+use bytes::Bytes;
+use domain::{
+    ConnectionId, MessageId, MessageMeta, PayloadState, PublishProperties, QoS, TopicId, TopicName,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use thiserror::Error;
+use uuid::Uuid;
+
+const BATCH_BYTES: usize = 4 * 1024 * 1024;
+const SINGLE_BYTES: usize = 16 * 1024 * 1024;
+const BATCH_ROWS: usize = 500;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Uuid(#[from] uuid::Error),
+    #[error("timestamp cannot be represented as nanoseconds since the Unix epoch")]
+    Timestamp,
+    #[error("batch exceeds 500 rows, 4 MiB, or the 16 MiB single-payload limit")]
+    BatchLimit,
+    #[error("payload length does not match metadata")]
+    PayloadLength,
+    #[error("unsupported database schema version {0}")]
+    SchemaVersion(i64),
+    #[error("invalid archive data: {0}")]
+    InvalidData(&'static str),
+}
+#[derive(Clone)]
+pub struct ArchiveRecord {
+    pub meta: MessageMeta,
+    pub topic: TopicName,
+    pub payload: Bytes,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub received_at_ns: i64,
+    pub id: MessageId,
+}
+#[derive(Debug)]
+pub struct ArchivedMessage {
+    pub meta: MessageMeta,
+    pub topic: TopicName,
+}
+#[derive(Debug)]
+pub struct Page {
+    pub messages: Vec<ArchivedMessage>,
+    pub next: Option<Cursor>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum PayloadLookup {
+    Present(Bytes),
+    Expired,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct RetentionPolicy {
+    pub max_logical_bytes: Option<u64>,
+    pub max_messages: Option<u64>,
+    pub before: Option<SystemTime>,
+    pub max_tombstones: usize,
+}
+#[derive(Debug, Default)]
+pub struct PruneStats {
+    pub messages: u64,
+    pub logical_bytes: u64,
+}
+#[derive(Debug)]
+pub struct FileSizes {
+    pub database: u64,
+    pub wal: u64,
+    pub shm: u64,
+}
+pub struct Repository {
+    connection: Connection,
+    path: PathBuf,
+}
+
+fn timestamp(value: SystemTime) -> Result<i64, Error> {
+    i64::try_from(
+        value
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Timestamp)?
+            .as_nanos(),
+    )
+    .map_err(|_| Error::Timestamp)
+}
+fn time(ns: i64) -> Result<SystemTime, Error> {
+    let ns = u64::try_from(ns).map_err(|_| Error::Timestamp)?;
+    UNIX_EPOCH
+        .checked_add(Duration::from_nanos(ns))
+        .ok_or(Error::Timestamp)
+}
+fn qos(value: QoS) -> i64 {
+    match value {
+        QoS::AtMostOnce => 0,
+        QoS::AtLeastOnce => 1,
+        QoS::ExactlyOnce => 2,
+    }
+}
+fn parse_qos(value: i64) -> Result<QoS, Error> {
+    match value {
+        0 => Ok(QoS::AtMostOnce),
+        1 => Ok(QoS::AtLeastOnce),
+        2 => Ok(QoS::ExactlyOnce),
+        _ => Err(Error::InvalidData("QoS")),
+    }
+}
+
+impl Repository {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref().to_path_buf();
+        let mut connection = Connection::open(&path)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(Error::InvalidData("WAL unavailable"));
+        }
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > 1 {
+            return Err(Error::SchemaVersion(version));
+        }
+        if version == 0 {
+            let tx = connection.transaction()?;
+            tx.execute_batch("CREATE TABLE profiles(id TEXT PRIMARY KEY NOT NULL);
+                CREATE TABLE topics(id INTEGER PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, topic TEXT NOT NULL, UNIQUE(profile_id, topic), UNIQUE(profile_id, id));
+                CREATE TABLE archived_messages(id TEXT PRIMARY KEY NOT NULL, profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, topic_id INTEGER NOT NULL, received_at_ns INTEGER NOT NULL, qos INTEGER NOT NULL, retain INTEGER NOT NULL, dup INTEGER NOT NULL, payload_len INTEGER NOT NULL, properties_json TEXT, payload BLOB NOT NULL, FOREIGN KEY(profile_id,topic_id) REFERENCES topics(profile_id,id) ON DELETE CASCADE);
+                CREATE INDEX archived_topic_time ON archived_messages(profile_id, topic_id, received_at_ns DESC, id DESC);
+                CREATE INDEX archived_oldest ON archived_messages(received_at_ns, id);
+                CREATE TABLE tombstones(id TEXT PRIMARY KEY NOT NULL, profile_id TEXT NOT NULL, received_at_ns INTEGER NOT NULL);
+                CREATE INDEX tombstones_oldest ON tombstones(received_at_ns, id);
+                PRAGMA user_version=1;")?;
+            tx.commit()?;
+        }
+        Ok(Self { connection, path })
+    }
+    /// Inputs remain caller-owned on every error; success means the transaction committed.
+    pub fn append_batch(&mut self, records: &[ArchiveRecord]) -> Result<(), Error> {
+        let mut total = 0usize;
+        for record in records {
+            if record.meta.payload_len != record.payload.len() as u64 {
+                return Err(Error::PayloadLength);
+            }
+            timestamp(record.meta.received_at)?;
+            total = total
+                .checked_add(record.payload.len())
+                .ok_or(Error::BatchLimit)?;
+        }
+        if records.len() > BATCH_ROWS
+            || (total > BATCH_BYTES && (records.len() != 1 || total > SINGLE_BYTES))
+        {
+            return Err(Error::BatchLimit);
+        }
+        let tx = self.connection.transaction()?;
+        for record in records {
+            let profile = record.meta.connection_id.0.to_string();
+            tx.execute("INSERT OR IGNORE INTO profiles(id) VALUES (?1)", [&profile])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO topics(profile_id, topic) VALUES (?1, ?2)",
+                params![profile, record.topic.as_str()],
+            )?;
+            let topic_id: i64 = tx.query_row(
+                "SELECT id FROM topics WHERE profile_id=?1 AND topic=?2",
+                params![profile, record.topic.as_str()],
+                |row| row.get(0),
+            )?;
+            let properties = record
+                .meta
+                .properties
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            tx.execute("INSERT INTO archived_messages(id,profile_id,topic_id,received_at_ns,qos,retain,dup,payload_len,properties_json,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![record.meta.id.0.to_string(), profile, topic_id, timestamp(record.meta.received_at)?, qos(record.meta.qos), record.meta.retain, record.meta.duplicate, i64::try_from(record.meta.payload_len).map_err(|_| Error::BatchLimit)?, properties, record.payload.as_ref()])?;
+            tx.execute(
+                "DELETE FROM tombstones WHERE id=?1",
+                [record.meta.id.0.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn payload(&self, id: MessageId) -> Result<PayloadLookup, Error> {
+        let id = id.0.to_string();
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT payload FROM archived_messages WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(bytes) = bytes {
+            return Ok(PayloadLookup::Present(Bytes::from(bytes)));
+        }
+        let expired: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tombstones WHERE id=?1)",
+            [&id],
+            |r| r.get(0),
+        )?;
+        Ok(if expired {
+            PayloadLookup::Expired
+        } else {
+            PayloadLookup::Unknown
+        })
+    }
+    /// Pages one connection/topic in descending (timestamp, UUID) order.
+    /// The caller supplies its current runtime topic ID; database topic IDs are distinct.
+    pub fn query_page(
+        &self,
+        connection: ConnectionId,
+        topic: &TopicName,
+        runtime_topic_id: TopicId,
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Result<Page, Error> {
+        if limit == 0 || limit > 1000 {
+            return Err(Error::InvalidData("page size must be 1..=1000"));
+        }
+        let mut statement = self.connection.prepare("SELECT m.id,m.topic_id,m.received_at_ns,m.qos,m.retain,m.dup,m.payload_len,m.properties_json FROM archived_messages m JOIN topics t ON t.id=m.topic_id WHERE m.profile_id=?1 AND t.topic=?2 AND (?3 IS NULL OR m.received_at_ns < ?3 OR (m.received_at_ns=?3 AND m.id < ?4)) ORDER BY m.received_at_ns DESC,m.id DESC LIMIT ?5")?;
+        let rows = statement.query_map(
+            params![
+                connection.0.to_string(),
+                topic.as_str(),
+                cursor.map(|c| c.received_at_ns),
+                cursor.map(|c| c.id.0.to_string()),
+                (limit + 1) as i64
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let (id, _persistent_topic_id, ns, quality, retain, duplicate, len, properties) = row?;
+            messages.push(ArchivedMessage {
+                topic: topic.clone(),
+                meta: MessageMeta {
+                    id: MessageId(Uuid::parse_str(&id)?),
+                    connection_id: connection,
+                    topic_id: runtime_topic_id,
+                    received_at: time(ns)?,
+                    qos: parse_qos(quality)?,
+                    retain,
+                    duplicate,
+                    payload_len: u64::try_from(len)
+                        .map_err(|_| Error::InvalidData("payload length"))?,
+                    properties: properties
+                        .map(|v| serde_json::from_str::<PublishProperties>(&v))
+                        .transpose()?,
+                    payload_state: PayloadState::Archived,
+                },
+            });
+        }
+        let has_more = messages.len() > limit;
+        messages.truncate(limit);
+        let next = if has_more {
+            messages
+                .last()
+                .map(|m| {
+                    Ok::<_, Error>(Cursor {
+                        received_at_ns: timestamp(m.meta.received_at)?,
+                        id: m.meta.id,
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(Page { messages, next })
+    }
+    /// Recent metadata across a connection, bounded and ordered newest first.
+    pub fn recent(
+        &self,
+        connection: ConnectionId,
+        limit: usize,
+    ) -> Result<Vec<(TopicName, MessageMeta)>, Error> {
+        if limit == 0 || limit > 1000 {
+            return Err(Error::InvalidData("page size must be 1..=1000"));
+        }
+        let mut statement=self.connection.prepare("SELECT t.topic,m.id,m.received_at_ns,m.qos,m.retain,m.dup,m.payload_len,m.properties_json FROM archived_messages m JOIN topics t ON t.id=m.topic_id WHERE m.profile_id=?1 ORDER BY m.received_at_ns DESC,m.id DESC LIMIT ?2")?;
+        let rows = statement.query_map(params![connection.0.to_string(), limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, bool>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            let (topic, id, ns, quality, retain, duplicate, len, properties) = row?;
+            result.push((
+                TopicName::new(topic).map_err(|_| Error::InvalidData("topic"))?,
+                MessageMeta {
+                    id: MessageId(Uuid::parse_str(&id)?),
+                    connection_id: connection,
+                    topic_id: TopicId(0),
+                    received_at: time(ns)?,
+                    qos: parse_qos(quality)?,
+                    retain,
+                    duplicate,
+                    payload_len: u64::try_from(len)
+                        .map_err(|_| Error::InvalidData("payload length"))?,
+                    properties: properties.map(|s| serde_json::from_str(&s)).transpose()?,
+                    payload_state: PayloadState::Archived,
+                },
+            ));
+        }
+        Ok(result)
+    }
+    pub fn topic_count(&self, connection: ConnectionId, topic: &TopicName) -> Result<u64, Error> {
+        let count: i64 = self.connection.query_row("SELECT COUNT(*) FROM archived_messages m JOIN topics t ON t.id=m.topic_id WHERE m.profile_id=?1 AND t.topic=?2", params![connection.0.to_string(),topic.as_str()], |r|r.get(0))?;
+        u64::try_from(count).map_err(|_| Error::InvalidData("topic count"))
+    }
+    /// Bounded descending keyset page across all topics in a connection.
+    pub fn recent_before(
+        &self,
+        connection: ConnectionId,
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Result<Vec<(TopicName, MessageMeta)>, Error> {
+        if limit == 0 || limit > 1000 {
+            return Err(Error::InvalidData("page size must be 1..=1000"));
+        }
+        let mut statement=self.connection.prepare("SELECT t.topic,m.id,m.received_at_ns,m.qos,m.retain,m.dup,m.payload_len,m.properties_json FROM archived_messages m JOIN topics t ON t.id=m.topic_id WHERE m.profile_id=?1 AND (?2 IS NULL OR m.received_at_ns < ?2 OR (m.received_at_ns=?2 AND m.id < ?3)) ORDER BY m.received_at_ns DESC,m.id DESC LIMIT ?4")?;
+        let rows = statement.query_map(
+            params![
+                connection.0.to_string(),
+                cursor.map(|c| c.received_at_ns),
+                cursor.map(|c| c.id.0.to_string()),
+                limit as i64
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )?;
+        let mut result = Vec::new();
+        for row in rows {
+            let (topic, id, ns, quality, retain, duplicate, len, properties) = row?;
+            result.push((
+                TopicName::new(topic).map_err(|_| Error::InvalidData("topic"))?,
+                MessageMeta {
+                    id: MessageId(Uuid::parse_str(&id)?),
+                    connection_id: connection,
+                    topic_id: TopicId(0),
+                    received_at: time(ns)?,
+                    qos: parse_qos(quality)?,
+                    retain,
+                    duplicate,
+                    payload_len: u64::try_from(len)
+                        .map_err(|_| Error::InvalidData("payload length"))?,
+                    properties: properties.map(|s| serde_json::from_str(&s)).transpose()?,
+                    payload_state: PayloadState::Archived,
+                },
+            ));
+        }
+        Ok(result)
+    }
+    /// Enumerate persisted topic names in binary order with bounded keyset pages.
+    pub fn list_topics(
+        &self,
+        connection: ConnectionId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TopicName>, Error> {
+        if limit == 0 || limit > 1000 {
+            return Err(Error::InvalidData("topic page size must be 1..=1000"));
+        }
+        let mut statement = self.connection.prepare("SELECT topic FROM topics WHERE profile_id=?1 AND (?2 IS NULL OR topic > ?2 COLLATE BINARY) ORDER BY topic COLLATE BINARY LIMIT ?3")?;
+        let rows = statement.query_map(
+            params![connection.0.to_string(), after, limit as i64],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut topics = Vec::new();
+        for row in rows {
+            topics.push(TopicName::new(row?).map_err(|_| Error::InvalidData("topic"))?);
+        }
+        Ok(topics)
+    }
+    pub fn logical_bytes(&self) -> Result<u64, Error> {
+        let n: i64 = self.connection.query_row(
+            "SELECT COALESCE(SUM(payload_len),0) FROM archived_messages",
+            [],
+            |r| r.get(0),
+        )?;
+        u64::try_from(n).map_err(|_| Error::InvalidData("logical byte count"))
+    }
+    pub fn prune(&mut self, policy: RetentionPolicy) -> Result<PruneStats, Error> {
+        let before = policy.before.map(timestamp).transpose()?;
+        let tx = self.connection.transaction()?;
+        let (mut count, mut bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(payload_len),0) FROM archived_messages",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut result = PruneStats::default();
+        loop {
+            let oldest: Option<(String,String,i64,i64)> = tx.query_row("SELECT id,profile_id,received_at_ns,payload_len FROM archived_messages ORDER BY received_at_ns,id LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+            let Some((id, profile, ns, len)) = oldest else {
+                break;
+            };
+            let over = policy.max_messages.is_some_and(|v| count as u64 > v)
+                || policy.max_logical_bytes.is_some_and(|v| bytes as u64 > v)
+                || before.is_some_and(|v| ns < v);
+            if !over {
+                break;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO tombstones(id,profile_id,received_at_ns) VALUES (?1,?2,?3)",
+                params![id, profile, ns],
+            )?;
+            tx.execute("DELETE FROM archived_messages WHERE id=?1", [&id])?;
+            count -= 1;
+            bytes -= len;
+            result.messages += 1;
+            result.logical_bytes += len as u64;
+        }
+        tx.execute("DELETE FROM tombstones WHERE id IN (SELECT id FROM tombstones ORDER BY received_at_ns DESC,id DESC LIMIT -1 OFFSET ?1)", [i64::try_from(policy.max_tombstones).unwrap_or(i64::MAX)])?;
+        tx.commit()?;
+        Ok(result)
+    }
+    pub fn clear_connection(&mut self, id: ConnectionId) -> Result<(), Error> {
+        let tx = self.connection.transaction()?;
+        let id = id.0.to_string();
+        tx.execute("DELETE FROM tombstones WHERE profile_id=?1", [&id])?;
+        tx.execute("DELETE FROM profiles WHERE id=?1", [&id])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn file_sizes(&self) -> Result<FileSizes, Error> {
+        fn len(path: &Path, suffix: &str) -> Result<u64, std::io::Error> {
+            let mut p = path.as_os_str().to_os_string();
+            p.push(suffix);
+            match std::fs::metadata(p) {
+                Ok(m) => Ok(m.len()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                Err(e) => Err(e),
+            }
+        }
+        Ok(FileSizes {
+            database: len(&self.path, "")?,
+            wal: len(&self.path, "-wal")?,
+            shm: len(&self.path, "-shm")?,
+        })
+    }
+    pub fn checkpoint(&self) -> Result<(i64, i64, i64), Error> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?)
+    }
+    /// Explicit, potentially expensive space reclamation; call during idle on the blocking worker.
+    pub fn vacuum(&self) -> Result<(), Error> {
+        self.connection.execute_batch("VACUUM")?;
+        Ok(())
+    }
+}

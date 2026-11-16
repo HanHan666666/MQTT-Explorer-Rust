@@ -1,0 +1,11 @@
+# Configuration and credentials
+
+ConfigStore is a synchronous, versioned SQLite configuration database separate from message history. Call it on a dedicated blocking worker. It stores profile metadata, subscriptions and validated application settings; deletion cascades subscriptions. Upserts reject WebSocket URLs containing user information. Profile password, proxy password and key-passphrase fields are credential references, never intended to contain secrets. Reference values must be generated opaque identifiers; callers must not put secrets in other strings such as URLs, usernames, paths or profile names. This module cannot recognize every possible secret embedded in arbitrary user text.
+
+AppSettings defaults to a 256 MiB hot budget, 2 GiB archive budget and 16 MiB maximum payload, with independent metadata and read-cache limits. Validation rejects zero and inconsistent limits. These are configuration values; enforcement, physical disk monitoring and quota behavior belong to the storage/worker components.
+
+CredentialVault exposes synchronous set/get/delete operations. OsCredentialVault uses the platform keyring under the mqtt-explorer-next service namespace; missing entries read as None and deletion is idempotent. Backend errors are deliberately redacted. The caller owns the lifecycle of reference IDs and must coordinate profile edits/deletion with vault changes; database and OS credential storage cannot be committed as one transaction. The module does not log credentials, but secret Strings remain in process memory until dropped and are not zeroized.
+
+Tests use only an in-memory fake vault and a temporary SQLite database. They never write to the user's OS keychain. Native keychain availability, permissions and behavior still require explicit platform validation. The Linux backend requires an accessible Secret Service and D-Bus; build prerequisites depend on the selected keyring features. Message history remains local plaintext.
+
+Each serialized profile, settings value and complete subscription set is capped at 64 KiB; all profile JSON totals are capped at 1 MiB. These limits bound API results and reject oversized updates atomically. Metadata count is limited to one million entries. The input data is already allocated by callers, and JSON limits do not represent an overall process RSS bound.

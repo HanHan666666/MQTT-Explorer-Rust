@@ -1,0 +1,11 @@
+[package]
+name = "decoder"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+serde-transcode = "1.1.1"
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

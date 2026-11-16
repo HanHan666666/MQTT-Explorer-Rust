@@ -128,3 +128,6 @@ mod tests {
         }
     }
 }
+
+/// Transactional SQLite message archive; all calls are blocking.
+pub mod repository;

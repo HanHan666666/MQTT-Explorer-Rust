@@ -1,0 +1,380 @@
+use app_core::{ConnectionState, CoreHandle, PayloadLookup};
+use bytes::Bytes;
+use domain::{
+    ConnectionId, ConnectionProfile, ProtocolVersion, QoS, TopicFilter, TopicName, Transport,
+};
+use std::{path::PathBuf, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
+
+async fn packet(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let header = stream.read_u8().await.unwrap();
+    let mut length = 0usize;
+    let mut multiplier = 1usize;
+    loop {
+        let b = stream.read_u8().await.unwrap();
+        length += usize::from(b & 127) * multiplier;
+        if b & 128 == 0 {
+            break;
+        }
+        multiplier *= 128;
+        assert!(multiplier <= 128 * 128 * 128);
+    }
+    let mut data = vec![0; length];
+    stream.read_exact(&mut data).await.unwrap();
+    (header, data)
+}
+
+fn profile(port: u16) -> ConnectionProfile {
+    ConnectionProfile {
+        id: ConnectionId::new(),
+        name: "loopback".into(),
+        protocol: ProtocolVersion::V311,
+        client_id: "core-workflow".into(),
+        transport: Transport::Tcp {
+            host: "127.0.0.1".into(),
+            port,
+        },
+        username: None,
+        password: None,
+        proxy: None,
+        keep_alive_seconds: 30,
+        clean_start: true,
+        session_expiry_seconds: None,
+    }
+}
+fn temp_path() -> PathBuf {
+    std::env::temp_dir().join(format!("mqtt-core-workflow-{}", uuid::Uuid::new_v4()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_ingest_archive_and_restart() {
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (suback_tx, suback_rx) = tokio::sync::oneshot::channel::<()>();
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0x10);
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            let (header, data) = packet(&mut stream).await;
+            assert_eq!(header, 0x82);
+            stream.write_all(&[0x90, 3, data[0], data[1], 1]).await.unwrap();
+            suback_tx.send(()).unwrap();
+            let (header, data) = packet(&mut stream).await;
+            assert_eq!(header, 0x32);
+            let len = usize::from(u16::from_be_bytes([data[0], data[1]]));
+            let pkid = [data[2 + len], data[3 + len]];
+            assert_eq!(&data[4 + len..], br#"{"value":42}"#);
+            stream.write_all(&[0x40, 2, pkid[0], pkid[1]]).await.unwrap();
+            // Echo on a distinct broker packet ID to test inbound ingestion and ACK.
+            let mut frame = vec![0x32, data.len() as u8, data[0], data[1]];
+            frame.extend_from_slice(&data[2..2+len]); frame.extend_from_slice(&[0, 44]); frame.extend_from_slice(&data[4+len..]);
+            stream.write_all(&frame).await.unwrap();
+            let (header, data) = packet(&mut stream).await;
+            assert_eq!(header, 0x40); assert_eq!(&data[..2], &[0, 44]);
+        });
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        let p = profile(port); let id = p.id;
+        core.upsert_profile_with_password(p.clone(), None).await.unwrap();
+        core.connect(id).await.unwrap();
+        loop {
+            let s = core.snapshot(Some(id), None, String::new()).await.unwrap();
+            if s.connections.iter().any(|c| c.id == id && c.state == ConnectionState::Connected) { break; }
+            sleep(Duration::from_millis(20)).await;
+        }
+        core.subscribe(id, TopicFilter::new("test/+").unwrap(), QoS::AtLeastOnce).await.unwrap();
+        timeout(Duration::from_secs(5), suback_rx).await.expect("broker did not receive subscribe").unwrap();
+        core.publish(id, TopicName::new("test/topic").unwrap(), Bytes::from_static(br#"{"value":42}"#), QoS::AtLeastOnce, false).await.unwrap();
+        let message = timeout(Duration::from_secs(5), async { loop {
+            let s = core.snapshot(Some(id), None, String::new()).await.unwrap();
+            if let Some(m) = s.messages.first() { break m.clone(); }
+            sleep(Duration::from_millis(20)).await;
+        }}).await.expect("ingested message did not appear");
+        let held1 = match core.payload(message.id).await.unwrap() { PayloadLookup::Present(b) => b, _ => panic!("missing first payload") };
+        let held2 = match core.payload(message.id).await.unwrap() { PayloadLookup::Present(b) => b, _ => panic!("missing second payload") };
+        let clone = held1.clone();
+        assert!(matches!(core.payload(message.id).await, Err(app_core::CoreError::Busy)));
+        drop(held1);
+        assert!(matches!(core.payload(message.id).await, Err(app_core::CoreError::Busy)));
+        drop(clone);
+        assert!(matches!(core.payload(message.id).await.unwrap(), PayloadLookup::Present(_)));
+        drop(held2);
+        assert!(matches!(core.payload(message.id).await.unwrap(), PayloadLookup::Present(b) if b.as_ref() == br#"{"value":42}"#));
+        // Exercise decoding from a non-Tokio GUI-style executor using actual data.
+        let external_core = core.clone();
+        let message_id = message.id;
+        let preview = tokio::task::spawn_blocking(move || futures_lite::future::block_on(external_core.decode(message_id, app_core::Format::Json))).await.unwrap().unwrap();
+        assert!(matches!(preview.content, app_core::Content::Text(ref text) if text.contains("42")));
+        core.flush().await.unwrap();
+        core.shutdown().await.unwrap();
+        broker.await.unwrap();
+        let reopened = CoreHandle::open(path.clone()).unwrap();
+        assert_eq!(reopened.profiles().await.unwrap(), vec![p]);
+        assert!(matches!(reopened.payload(message.id).await.unwrap(), PayloadLookup::Present(b) if b.as_ref() == br#"{"value":42}"#));
+        let restored = reopened.snapshot(Some(id), None, String::new()).await.unwrap();
+        let root = restored.topics.iter().find(|topic| topic.name == "test").expect("archived root is browsable without reconnecting");
+        assert!(root.has_children);
+        reopened.expand_topic(id, root.id, true).await.unwrap();
+        let restored = reopened.snapshot(Some(id), None, String::new()).await.unwrap();
+        let topic = restored.topics.iter().find(|topic| topic.name == "test/topic").expect("archived topic is browsable after expansion");
+        assert_eq!(topic.count, 1);
+        let selected = reopened.snapshot(Some(id), Some(topic.id), String::new()).await.unwrap();
+        assert!(selected.messages.iter().any(|m| m.id == message.id));
+        reopened.shutdown().await.unwrap();
+        // Each test owns a unique directory and removes it after all workers shut down.
+        let _ = std::fs::remove_dir_all(path);
+    }).await.unwrap();
+}
+
+#[test]
+fn core_futures_work_without_a_tokio_runtime_on_caller_thread() {
+    // A GUI executor need not enter Tokio. Guard the whole workflow with a
+    // channel deadline so a stopped worker cannot hang the test indefinitely.
+    let (done, result) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        futures_lite::future::block_on(async {
+            assert!(core.profiles().await.unwrap().is_empty());
+            // An unknown message should be reported without requiring the
+            // caller thread to own a Tokio reactor.
+            assert!(
+                core.decode(domain::MessageId::new(), app_core::Format::Json)
+                    .await
+                    .is_err()
+            );
+            core.shutdown().await.unwrap();
+        });
+        let _ = std::fs::remove_dir_all(path);
+        done.send(()).unwrap();
+    });
+    result.recv_timeout(Duration::from_secs(10)).unwrap();
+    worker.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_hot_budget_archives_messages_without_truncating() {
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap(); packet(&mut stream).await;
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            for i in 0..3u8 {
+                // Broker sends exactly one message at a time and waits for its
+                // manual ACK, so the test exercises accepted storage in order.
+                stream.write_all(&[0x32, 9, 0, 1, b't', 0, i + 1, i, 0, 255, i]).await.unwrap();
+                let (header, data) = packet(&mut stream).await;
+                assert_eq!(header, 0x40); assert_eq!(&data[..2], &[0, i + 1]);
+            }
+        });
+        let path = temp_path(); let core = CoreHandle::open(path.clone()).unwrap();
+        let settings = app_core::config::AppSettings { hot_bytes: 8, max_payload_bytes: 4, metadata_count: 10, archive_bytes: 1024 * 1024, read_cache_bytes: 8, ..Default::default() };
+        core.set_settings(settings).await.unwrap();
+        let p = profile(port); let id = p.id;
+        core.upsert_profile_with_password(p, None).await.unwrap(); core.connect(id).await.unwrap();
+        timeout(Duration::from_secs(10), broker).await.unwrap().unwrap();
+        let snapshot = core.snapshot(Some(id), None, String::new()).await.unwrap();
+        assert_eq!(snapshot.messages.len(), 3);
+        assert!(snapshot.hot_bytes <= 8);
+        for message in &snapshot.messages {
+            assert!(matches!(core.payload(message.id).await.unwrap(), PayloadLookup::Present(ref b) if b.len() == 4 && b[1] == 0 && b[2] == 255 && b[0] == b[3]));
+        }
+        assert!(snapshot.messages.iter().any(|m| m.payload_state == domain::PayloadState::Archived));
+        for (format, filename) in [(app_core::ExportFormat::Jsonl, "messages.jsonl"), (app_core::ExportFormat::Csv, "messages.csv")] {
+            let destination = path.join(filename);
+            let stats = core.export_messages(id, None, destination.clone(), format).await.unwrap();
+            assert_eq!(stats.messages, 3);
+            let content = std::fs::read_to_string(&destination).unwrap();
+            assert_eq!(stats.bytes as usize, content.len());
+            assert!(content.contains("AAD/AA=="));
+            assert!(content.contains("AQD/AQ=="));
+            assert!(content.contains("AgD/Ag=="));
+            assert!(core.export_messages(id, None, destination.clone(), format).await.is_err());
+            assert_eq!(std::fs::read_to_string(destination).unwrap(), content);
+        }
+        core.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(path);
+    }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_cursor_stays_stable_during_new_arrivals() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (advance, advance_rx) = tokio::sync::oneshot::channel::<()>();
+        let (first_done, first_rx) = tokio::sync::oneshot::channel::<()>();
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            packet(&mut stream).await;
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            for i in 0..205u16 {
+                let id = (i + 1).to_be_bytes();
+                let value = i.to_be_bytes();
+                stream
+                    .write_all(&[
+                        0x32, 9, 0, 1, b't', id[0], id[1], value[0], value[1], 0, 255,
+                    ])
+                    .await
+                    .unwrap();
+                let (header, ack) = packet(&mut stream).await;
+                assert_eq!(header, 0x40);
+                assert_eq!(&ack[..2], &id);
+            }
+            first_done.send(()).unwrap();
+            advance_rx.await.unwrap();
+            stream
+                .write_all(&[0x32, 9, 0, 1, b't', 0, 206, 0, 205, 0, 255])
+                .await
+                .unwrap();
+            let (header, ack) = packet(&mut stream).await;
+            assert_eq!(header, 0x40);
+            assert_eq!(&ack[..2], &[0, 206]);
+        });
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        core.set_settings(app_core::config::AppSettings {
+            hot_bytes: 32,
+            max_payload_bytes: 4,
+            metadata_count: 1000,
+            archive_bytes: 2 * 1024 * 1024,
+            read_cache_bytes: 8,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let p = profile(port);
+        let id = p.id;
+        core.upsert_profile_with_password(p, None).await.unwrap();
+        core.connect(id).await.unwrap();
+        first_rx.await.unwrap();
+        let snapshot = core.snapshot(Some(id), None, String::new()).await.unwrap();
+        let topic = snapshot.topics.iter().find(|t| t.name == "t").unwrap();
+        assert_eq!(topic.count, 205);
+        let page1 = core.history(id, topic.id, None, 200).await.unwrap();
+        assert_eq!(page1.messages.len(), 200);
+        let cursor = page1.next.expect("older history must have a cursor");
+        advance.send(()).unwrap();
+        broker.await.unwrap();
+        let page2 = core.history(id, topic.id, Some(cursor), 200).await.unwrap();
+        assert_eq!(page2.messages.len(), 5);
+        assert!(page2.next.is_none());
+        let unique: std::collections::HashSet<_> = page1
+            .messages
+            .iter()
+            .chain(&page2.messages)
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(unique.len(), 205);
+        let newest = core.history(id, topic.id, None, 200).await.unwrap();
+        assert_eq!(newest.messages.len(), 200);
+        assert!(newest.messages.iter().any(|m| !unique.contains(&m.id)));
+        assert!(
+            core.snapshot(Some(id), None, String::new())
+                .await
+                .unwrap()
+                .hot_bytes
+                <= 32
+        );
+        core.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(path);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_quota_exposes_eviction_or_degradation() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
+        let (advance_tx, advance_rx) = tokio::sync::oneshot::channel::<()>();
+        let broker = tokio::spawn(async move {
+            let mut first_tx = Some(first_tx);
+            let mut advance_rx = Some(advance_rx);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            packet(&mut stream).await;
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            for i in 0..160u16 {
+                let id = (i + 1).to_be_bytes();
+                // Remaining length 1029 = topic prefix + packet ID + 1 KiB.
+                let mut frame = vec![0x32, 0x85, 0x08, 0, 1, b't', id[0], id[1]];
+                frame.extend(std::iter::repeat_n((i % 251) as u8, 1024));
+                stream.write_all(&frame).await.unwrap();
+                let read =
+                    timeout(Duration::from_secs(5), async { packet(&mut stream).await }).await;
+                let Ok((header, ack)) = read else {
+                    return false;
+                };
+                if header != 0x40 || &ack[..2] != id.as_slice() {
+                    return false;
+                }
+                if i == 0 {
+                    first_tx.take().unwrap().send(()).unwrap();
+                    advance_rx.take().unwrap().await.unwrap();
+                }
+            }
+            true
+        });
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        const QUOTA: u64 = 128 * 1024;
+        core.set_settings(app_core::config::AppSettings {
+            hot_bytes: 2048,
+            max_payload_bytes: 1024,
+            metadata_count: 500,
+            archive_bytes: QUOTA,
+            read_cache_bytes: 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let p = profile(port);
+        let id = p.id;
+        core.upsert_profile_with_password(p, None).await.unwrap();
+        core.connect(id).await.unwrap();
+        first_rx.await.unwrap();
+        let initial = core.snapshot(Some(id), None, String::new()).await.unwrap();
+        let oldest = initial.messages.first().expect("first accepted message").id;
+        advance_tx.send(()).unwrap();
+        let completed = broker.await.unwrap();
+        let flushed = core.flush().await;
+        let snapshot = core.snapshot(Some(id), None, String::new()).await.unwrap();
+        let oldest_payload = core.payload(oldest).await.unwrap();
+        if completed && flushed.is_ok() {
+            assert!(
+                matches!(
+                    oldest_payload,
+                    PayloadLookup::Expired | PayloadLookup::Unknown
+                ),
+                "quota maintenance must expose eviction"
+            );
+            // SQLite file growth can temporarily exceed the target by a batch;
+            // this test does not assert a strict filesystem quota.
+            assert!(
+                snapshot.archive_bytes <= QUOTA + 64 * 1024,
+                "archive did not stabilize near quota"
+            );
+        } else {
+            assert!(
+                snapshot.degraded
+                    || snapshot
+                        .connections
+                        .iter()
+                        .any(|c| c.unacknowledged_rejected > 0),
+                "failed admission must be visible"
+            );
+        }
+        let _ = core.shutdown().await;
+        let _ = std::fs::remove_dir_all(path);
+    })
+    .await
+    .unwrap();
+}

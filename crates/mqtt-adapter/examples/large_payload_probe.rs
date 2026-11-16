@@ -42,6 +42,8 @@ async fn run(protocol: Protocol, ip: IpAddr, port: u16) -> Result<(), Box<dyn Er
         capacity: NonZeroUsize::new(2).unwrap(),
         max_packet_bytes: NonZeroUsize::new(17 * 1024 * 1024).unwrap(),
         manual_ack: true,
+        clean_start: true,
+        session_expiry_seconds: None,
     })?;
     // Carry at most one payload event. The poller never awaits this queue or
     // any ACK request; a full queue fails visibly instead of accumulating data.

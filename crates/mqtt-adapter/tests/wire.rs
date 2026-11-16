@@ -103,6 +103,8 @@ async fn exercise(protocol: Protocol) {
         capacity: NonZeroUsize::new(4).unwrap(),
         max_packet_bytes: NonZeroUsize::new(17 * 1024 * 1024).unwrap(),
         manual_ack: true,
+        clean_start: true,
+        session_expiry_seconds: None,
     })
     .unwrap();
     let (events, mut incoming) = mpsc::channel(16);
@@ -160,6 +162,88 @@ async fn mqtt5_subscribe_publish_and_manual_ack() {
 }
 
 #[tokio::test]
+async fn mqtt5_properties_round_trip_on_wire() {
+    timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            packet(&mut stream).await;
+            stream.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
+            let (header, data) = packet(&mut stream).await;
+            assert_eq!(header, 0x30);
+            // Topic 't', property length 9, Content Type = "json".
+            assert_eq!(
+                &data[..],
+                &[0, 1, b't', 7, 3, 0, 4, b'j', b's', b'o', b'n', b'x']
+            );
+            stream
+                .write_all(&[
+                    0x30, 12, 0, 1, b't', 7, 3, 0, 4, b'j', b's', b'o', b'n', b'y',
+                ])
+                .await
+                .unwrap();
+            let _ = finished.await;
+        });
+        let (client, mut driver) = build(Options {
+            protocol: Protocol::V5,
+            client_id: "properties".into(),
+            transport: Transport::Tcp {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            credentials: None,
+            proxy: None,
+            keep_alive_seconds: 30,
+            capacity: NonZeroUsize::new(2).unwrap(),
+            max_packet_bytes: NonZeroUsize::new(1024).unwrap(),
+            manual_ack: true,
+            clean_start: true,
+            session_expiry_seconds: None,
+        })
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let poller = tokio::spawn(async move {
+            loop {
+                match driver.poll().await {
+                    Ok(Event::Publish(p)) => {
+                        let _ = tx.try_send(p);
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let props = domain::PublishProperties {
+            content_type: Some("json".into()),
+            ..Default::default()
+        };
+        client
+            .publish_with_properties(
+                "t",
+                Bytes::from_static(b"x"),
+                QoS::AtMostOnce,
+                false,
+                Some(props),
+            )
+            .await
+            .unwrap();
+        let publish = rx.recv().await.unwrap();
+        assert_eq!(
+            publish.properties.unwrap().content_type.as_deref(),
+            Some("json")
+        );
+        assert_eq!(&publish.payload[..], b"y");
+        done.send(()).unwrap();
+        broker.await.unwrap();
+        poller.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn qos2_manual_ack_delays_pubrec_until_application_approval() {
     timeout(Duration::from_secs(10), async {
         for protocol in [Protocol::V311, Protocol::V5] {
@@ -212,6 +296,8 @@ async fn qos2_manual_ack_delays_pubrec_until_application_approval() {
                 capacity: NonZeroUsize::new(2).unwrap(),
                 max_packet_bytes: NonZeroUsize::new(17 * 1024 * 1024).unwrap(),
                 manual_ack: true,
+                clean_start: true,
+                session_expiry_seconds: None,
             })
             .unwrap();
             let (events, mut rx) = mpsc::channel(1);
@@ -276,6 +362,8 @@ async fn bounded_request_queue_waits_until_driver_polls() {
                 capacity: NonZeroUsize::new(1).unwrap(),
                 max_packet_bytes: NonZeroUsize::new(17 * 1024 * 1024).unwrap(),
                 manual_ack: true,
+                clean_start: true,
+                session_expiry_seconds: None,
             })
             .unwrap();
             // With the driver paused, one request occupies the only slot.
@@ -345,6 +433,8 @@ async fn rejects_acknowledgement_from_another_session() {
                 capacity: NonZeroUsize::new(4).unwrap(),
                 max_packet_bytes: NonZeroUsize::new(17 * 1024 * 1024).unwrap(),
                 manual_ack: true,
+                clean_start: true,
+                session_expiry_seconds: None,
             };
             let (_client, mut driver) = build(opts()).unwrap();
             let (other, _other_driver) = build(opts()).unwrap();
@@ -380,6 +470,8 @@ async fn packet_limit_rejects_outbound_overhead() {
             capacity: NonZeroUsize::new(2).unwrap(),
             max_packet_bytes: NonZeroUsize::new(12_000).unwrap(),
             manual_ack: false,
+            clean_start: true,
+            session_expiry_seconds: None,
         })
         .unwrap();
         assert!(matches!(
@@ -453,6 +545,8 @@ async fn receives_binary_payload_above_default_limit() {
                 capacity: NonZeroUsize::new(1).unwrap(),
                 max_packet_bytes: NonZeroUsize::new(12_000).unwrap(),
                 manual_ack: false,
+                clean_start: true,
+                session_expiry_seconds: None,
             })
             .unwrap();
             loop {
@@ -512,6 +606,8 @@ async fn rejects_oversized_incoming_packet() {
                 capacity: NonZeroUsize::new(1).unwrap(),
                 max_packet_bytes: NonZeroUsize::new(100).unwrap(),
                 manual_ack: false,
+                clean_start: true,
+                session_expiry_seconds: None,
             })
             .unwrap();
             loop {
@@ -544,6 +640,8 @@ fn constructs_transports_and_rejects_mismatched_websocket_schemes() {
             capacity: NonZeroUsize::new(1).unwrap(),
             max_packet_bytes: NonZeroUsize::new(17 * 1024 * 1024).unwrap(),
             manual_ack: false,
+            clean_start: true,
+            session_expiry_seconds: None,
         };
         // Construction checks routing and URL types only. Placeholder PEM is
         // not evidence of a TLS handshake or certificate validation.

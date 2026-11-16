@@ -16,6 +16,8 @@ The GPUI thread owns windows, input, drawing and UI state. Each broker has an in
 
 The pipeline is MQTT event loop → bounded ingestion → processor → topic index and message repository → coalesced lightweight UI deltas → GPUI. Preserve order within a session; no global ordering across brokers is required. UI deltas contain stable IDs, counts and metadata, not payloads; initial refresh window is 16–33 ms, subject to measurement. Decouple reception from repaint, preserve selected rows and scroll anchors during arrivals, and allow auto-scroll to pause.
 
+The current core includes a bounded session actor and protocol-neutral domain types; see [session behavior and limits](core/sessions.md). Manual acknowledgements occur only after the application accepts an envelope. Overload can require a driver rebuild, which does not provide restart-safe MQTT protocol state or guarantee broker redelivery. These partial implementations do not satisfy the later integration and release gates.
+
 ### Module boundaries
 
 | Component | Responsibility | Boundary |

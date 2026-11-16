@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["apps/desktop", "crates/ui-gpui", "crates/mqtt-adapter", "crates/archive-sqlite"]
-default-members = ["crates/mqtt-adapter", "crates/archive-sqlite"]
+members = ["apps/desktop", "crates/ui-gpui", "crates/mqtt-adapter", "crates/archive-sqlite", "crates/domain", "crates/topic-engine", "crates/decoder", "crates/session-manager", "crates/message-store", "crates/app-core"]
+default-members = ["crates/app-core"]
 
 [workspace.package]
 version = "0.1.0"

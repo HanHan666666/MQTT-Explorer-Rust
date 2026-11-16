@@ -1,49 +1,75 @@
-use gpui_kit::base::StyledExt as _;
-use std::rc::Rc;
-
+//! Native GPUI presentation over the application facade.
+use app_core::{Content, CoreHandle, Format, Snapshot};
+use bytes::Bytes;
+use domain::{
+    ConnectionId, ConnectionProfile, MessageId, MessageMeta, ProtocolVersion, ProxyKind,
+    ProxyOptions, QoS, TlsOptions, TopicFilter, TopicId, TopicName, Transport,
+};
 use gpui_kit::{
+    base::{Disableable as _, StyledExt as _},
     component::{
-        ActiveTheme, VirtualListScrollHandle,
+        ActiveTheme, VirtualListScrollHandle, WindowExt as _,
         button::Button,
-        input::{Input, InputState},
-        table::{Column, DataTable, TableDelegate, TableState},
+        checkbox::Checkbox,
+        input::{Input, InputState, Textarea, TextareaState},
+        table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_virtual_list,
     },
+    prelude::FluentBuilder as _,
     *,
 };
+use std::{collections::HashMap, rc::Rc, time::Duration};
 
-const SAMPLE_COUNT: usize = 100_000;
-
-// The row number is the stable synthetic ID in this fixed, immutable dataset.
-// A real session must supply domain IDs independent of sort or viewport position.
-struct SampleTable;
-
-impl SampleTable {
-    fn cell(row: usize, col: usize) -> String {
+// All rendering and input state stays on GPUI; application I/O is delegated
+// to the core worker through bounded async requests.
+struct MessageTable {
+    rows: Vec<MessageMeta>,
+    topics: HashMap<TopicId, String>,
+}
+impl MessageTable {
+    fn text(&self, row: usize, col: usize) -> String {
+        let Some(m) = self.rows.get(row) else {
+            return String::new();
+        };
         match col {
-            0 => format!("{:06}", row + 1),
-            1 => format!("sample/devices/{:05}/temperature", row),
-            2 => format!("{}.{:02} °C", 18 + row % 10, row % 100),
-            3 => (row % 3).to_string(),
-            _ => "Synthetic".to_owned(),
+            0 => m
+                .received_at
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|v| format!("{}.{:03}", v.as_secs(), v.subsec_millis()))
+                .unwrap_or_else(|_| "Before epoch".into()),
+            1 => self
+                .topics
+                .get(&m.topic_id)
+                .cloned()
+                .unwrap_or_else(|| "Unknown topic".into()),
+            2 => format!("{:?}", m.qos),
+            3 => {
+                if m.retain {
+                    "Yes".into()
+                } else {
+                    "No".into()
+                }
+            }
+            4 => m.payload_len.to_string(),
+            _ => format!("{:?}", m.payload_state),
         }
     }
 }
-
-impl TableDelegate for SampleTable {
+impl TableDelegate for MessageTable {
     fn columns_count(&self, _: &App) -> usize {
-        5
+        6
     }
     fn rows_count(&self, _: &App) -> usize {
-        SAMPLE_COUNT
+        self.rows.len()
     }
     fn column(&self, col: usize, _: &App) -> Column {
         match col {
-            0 => Column::new("id", "ID").width(80.),
-            1 => Column::new("topic", "Topic").width(280.),
-            2 => Column::new("value", "Sample value").width(140.),
-            3 => Column::new("qos", "QoS").width(70.),
-            _ => Column::new("source", "Source").width(120.),
+            0 => Column::new("time", "Received (UTC epoch)").width(190.),
+            1 => Column::new("topic", "Topic").width(260.),
+            2 => Column::new("qos", "QoS").width(120.),
+            3 => Column::new("retain", "Retain").width(80.),
+            4 => Column::new("length", "Bytes").width(90.),
+            _ => Column::new("storage", "Payload").width(130.),
         }
     }
     fn render_td(
@@ -53,112 +79,1740 @@ impl TableDelegate for SampleTable {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        Self::cell(row, col)
+        self.text(row, col)
     }
     fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
-        Some(Self::cell(row, col).into())
+        Some(self.text(row, col).into())
     }
 }
 
-pub struct Explorer {
-    sizes: Rc<Vec<Size<Pixels>>>,
-    list_scroll: VirtualListScrollHandle,
-    table: Entity<TableState<SampleTable>>,
-    input: Entity<InputState>,
-    picker_status: String,
-    picker_task: Option<Task<()>>,
+struct Fields {
+    name: Entity<InputState>,
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    client: Entity<InputState>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
+    search: Entity<InputState>,
+    filter: Entity<InputState>,
+    topic: Entity<InputState>,
+    payload: Entity<TextareaState>,
+    preview: Entity<TextareaState>,
+    ca: Entity<InputState>,
+    cert: Entity<InputState>,
+    key: Entity<InputState>,
+    proxy_host: Entity<InputState>,
+    proxy_port: Entity<InputState>,
+    expiry: Entity<InputState>,
+    hot_limit: Entity<InputState>,
+    archive_limit: Entity<InputState>,
 }
-
-impl Explorer {
-    pub fn new(sizes: Vec<Size<Pixels>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+impl Fields {
+    fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
         Self {
-            sizes: Rc::new(sizes),
-            list_scroll: VirtualListScrollHandle::new(),
-            picker_status: "No file selected".into(),
-            picker_task: None,
-            table: cx.new(|cx| TableState::new(SampleTable, window, cx)),
-            input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Type here to test input and clipboard")
+            name: cx.new(|cx| InputState::new(window, cx).placeholder("Connection name")),
+            host: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Broker host or WebSocket URL")),
+            port: cx.new(|cx| InputState::new(window, cx).default_value("1883")),
+            client: cx.new(|cx| InputState::new(window, cx).placeholder("Client ID")),
+            username: cx.new(|cx| InputState::new(window, cx).placeholder("Username (optional)")),
+            password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Password (optional)")
+                    .masked(true)
             }),
+            search: cx.new(|cx| InputState::new(window, cx).placeholder("Search topics")),
+            filter: cx.new(|cx| InputState::new(window, cx).default_value("#")),
+            topic: cx.new(|cx| InputState::new(window, cx).placeholder("Publish topic")),
+            payload: cx.new(|cx| TextareaState::new(window, cx).placeholder("Payload text")),
+            preview: cx.new(|cx| TextareaState::new(window, cx).placeholder("Select a message")),
+            ca: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("CA certificate path (optional)")
+            }),
+            cert: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Client certificate path (optional)")
+            }),
+            key: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Client private key path (optional)")
+            }),
+            proxy_host: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Proxy host (optional)")),
+            proxy_port: cx.new(|cx| InputState::new(window, cx).placeholder("Proxy port")),
+            expiry: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Session expiry seconds (optional)")
+            }),
+            hot_limit: cx.new(|cx| InputState::new(window, cx)),
+            archive_limit: cx.new(|cx| InputState::new(window, cx)),
         }
     }
 }
 
+pub struct Explorer {
+    core: Option<CoreHandle>,
+    error: Option<String>,
+    notice: String,
+    snapshot: Option<Snapshot>,
+    selected_connection: Option<ConnectionId>,
+    selected_topic: Option<TopicId>,
+    selected_message: Option<MessageId>,
+    editing: bool,
+    edit_id: Option<ConnectionId>,
+    editor_generation: u64,
+    protocol: ProtocolVersion,
+    transport: usize,
+    proxy_kind: usize,
+    clean_start: bool,
+    qos: QoS,
+    retain: bool,
+    format: Format,
+    settings_open: bool,
+    settings: Option<app_core::config::AppSettings>,
+    paused: bool,
+    history_loading: bool,
+    history_cursor: Option<app_core::HistoryCursor>,
+    search: String,
+    revision: u64,
+    decode_revision: u64,
+    sizes: Rc<Vec<Size<Pixels>>>,
+    list_scroll: VirtualListScrollHandle,
+    table: Entity<TableState<MessageTable>>,
+    fields: Fields,
+    _subscriptions: Vec<Subscription>,
+    _poll: Task<()>,
+}
 impl Explorer {
-    fn select_file(&mut self, cx: &mut Context<Self>) {
-        // The native dialog returns a path asynchronously. This probe never
-        // opens or reads the selected file, and cancellation is an ordinary result.
-        let response = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select a file for the dialog probe".into()),
+    pub fn new(
+        core: Result<CoreHandle, app_core::CoreError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (core, error) = match core {
+            Ok(core) => (Some(core), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let table = cx.new(|cx| {
+            TableState::new(
+                MessageTable {
+                    rows: Vec::new(),
+                    topics: HashMap::new(),
+                },
+                window,
+                cx,
+            )
+            .row_selectable(true)
         });
-        self.picker_status = "Waiting for file selection…".into();
-        cx.notify();
-        self.picker_task = Some(cx.spawn(async move |view, cx| {
-            let status = match response.await {
-                Ok(Ok(Some(paths))) => paths
-                    .first()
-                    .and_then(|path| path.file_name())
-                    .map(|name| format!("Selected: {}", name.to_string_lossy()))
-                    .unwrap_or_else(|| "No file selected".into()),
-                Ok(Ok(None)) => "Selection cancelled".into(),
-                Ok(Err(error)) => format!("File dialog failed: {error}"),
-                Err(_) => "File dialog closed unexpectedly".into(),
-            };
-            let _ = view.update(cx, |this, cx| {
-                this.picker_status = status;
+        let selection = cx.subscribe_in(&table, window, |view, table, event, window, cx| {
+            if let TableEvent::SelectRow(row) = event
+                && let Some(id) = table.read(cx).delegate().rows.get(*row).map(|m| m.id)
+            {
+                view.select_message(id, window, cx);
+            }
+        });
+        let fields = Fields::new(window, cx);
+        // One coalesced poll is in flight at a time. The revision rejects
+        // results from an older connection, topic, or search selection.
+        if let Some(settings_core) = core.clone() {
+            cx.spawn(async move |view, cx| {
+                let result = settings_core.settings().await;
+                let _ = view.update(cx, |this, cx| {
+                    match result {
+                        Ok(settings) => match settings.theme {
+                            app_core::config::ThemeMode::Light => {
+                                gpui_kit::component::theme::Theme::change(
+                                    gpui_kit::component::theme::ThemeMode::Light,
+                                    None,
+                                    cx,
+                                )
+                            }
+                            app_core::config::ThemeMode::Dark => {
+                                gpui_kit::component::theme::Theme::change(
+                                    gpui_kit::component::theme::ThemeMode::Dark,
+                                    None,
+                                    cx,
+                                )
+                            }
+                            app_core::config::ThemeMode::System => {
+                                gpui_kit::component::theme::Theme::sync_system_appearance(None, cx)
+                            }
+                        },
+                        Err(error) => this.error = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let poll = cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let query = weak.update(cx, |view, _| {
+                    view.core.clone().map(|core| {
+                        (
+                            core,
+                            view.selected_connection,
+                            view.selected_topic,
+                            view.search.clone(),
+                            view.revision,
+                        )
+                    })
+                });
+                let Ok(Some((core, connection, topic, search, revision))) = query else {
+                    break;
+                };
+                let result = core.snapshot(connection, topic, search).await;
+                if weak
+                    .update_in(cx, |view, window, cx| {
+                        if revision != view.revision {
+                            return;
+                        }
+                        match result {
+                            Ok(snapshot) => view.apply_snapshot(snapshot, window, cx),
+                            Err(error) => {
+                                view.error = Some(error.to_string());
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            core,
+            error,
+            notice: String::new(),
+            snapshot: None,
+            selected_connection: None,
+            selected_topic: None,
+            selected_message: None,
+            editing: false,
+            edit_id: None,
+            editor_generation: 0,
+            protocol: ProtocolVersion::V5,
+            transport: 0,
+            proxy_kind: 0,
+            clean_start: true,
+            settings_open: false,
+            settings: None,
+            paused: false,
+            history_loading: false,
+            history_cursor: None,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            format: Format::Utf8,
+            search: String::new(),
+            revision: 0,
+            decode_revision: 0,
+            sizes: Rc::new(Vec::new()),
+            list_scroll: VirtualListScrollHandle::new(),
+            table,
+            fields,
+            _subscriptions: vec![selection],
+            _poll: poll,
+        }
+    }
+    fn apply_snapshot(&mut self, snapshot: Snapshot, _window: &mut Window, cx: &mut Context<Self>) {
+        self.sizes = Rc::new(vec![size(px(220.), px(30.)); snapshot.topics.len()]);
+        let selected = self.selected_message;
+        if !self.paused {
+            self.table.update(cx, |table, cx| {
+                table.delegate_mut().rows = snapshot.messages.clone();
+                table.delegate_mut().topics = snapshot.message_topics.clone();
+                table.refresh(cx);
+                if let Some(row) =
+                    selected.and_then(|id| table.delegate().rows.iter().position(|m| m.id == id))
+                    && table.selected_row() != Some(row)
+                {
+                    table.set_selected_row(row, cx);
+                }
                 cx.notify();
             });
-        }));
+        }
+        self.snapshot = Some(snapshot);
+        cx.notify();
+    }
+    fn select_message(&mut self, id: MessageId, window: &mut Window, cx: &mut Context<Self>) {
+        // Freeze the displayed page while inspecting a message so arrivals do
+        // not displace the selected row or move the user's scroll position.
+        self.paused = true;
+        self.selected_message = Some(id);
+        self.decode_revision = self.decode_revision.wrapping_add(1);
+        let revision = self.decode_revision;
+        self.fields
+            .preview
+            .update(cx, |state, cx| state.set_value("Loading…", window, cx));
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let format = self.format;
+        cx.spawn_in(window, async move |view, cx| {
+            let format = if format == Format::Raw {
+                Format::Hex
+            } else {
+                format
+            };
+            let result = core.decode(id, format).await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                if this.decode_revision != revision || this.selected_message != Some(id) {
+                    return;
+                }
+                let text = match result {
+                    Ok(preview) => {
+                        let content = match preview.content {
+                            Content::Text(text) => text,
+                            Content::Bytes(bytes) => bytes
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        };
+                        if preview.truncated {
+                            format!(
+                                "{content}\n\n[Preview truncated; original {} bytes]",
+                                preview.total_input_bytes
+                            )
+                        } else {
+                            content
+                        }
+                    }
+                    Err(error) => format!("Unable to load payload: {error}"),
+                };
+                this.fields
+                    .preview
+                    .update(cx, |state, cx| state.set_value(text, window, cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn action(
+        &mut self,
+        future: impl std::future::Future<Output = Result<(), app_core::CoreError>> + 'static,
+        success: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |view, cx| {
+            let result = future.await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.notice = success.into();
+                        this.error = None
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn select_connection(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_connection = Some(id);
+        self.selected_topic = None;
+        self.reset_selection(window, cx);
+    }
+    fn select_topic(&mut self, id: TopicId, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_topic = Some(id);
+        self.reset_selection(window, cx);
+    }
+    fn reset_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_message = None;
+        self.paused = false;
+        self.history_loading = false;
+        self.history_cursor = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.decode_revision = self.decode_revision.wrapping_add(1);
+        self.fields
+            .preview
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().rows.clear();
+            table.delegate_mut().topics.clear();
+            cx.notify();
+        });
+        cx.notify();
+    }
+    fn export(
+        &mut self,
+        format: app_core::ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(core), Some(connection)) = (self.core.clone(), self.selected_connection) else {
+            return;
+        };
+        let topic = self.selected_topic;
+        let weak = cx.weak_entity();
+        let name = match format {
+            app_core::ExportFormat::Csv => "messages.csv",
+            app_core::ExportFormat::Jsonl => "messages.jsonl",
+        };
+        let response = cx.prompt_for_new_path(std::path::Path::new("."), Some(name));
+        cx.spawn_in(window, async move |_, cx| {
+            let destination = match response.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.error = Some(format!("Save dialog failed: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let result = core
+                .export_messages(connection, topic, destination, format)
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match result {
+                    Ok(stats) => {
+                        this.notice = format!(
+                            "Exported {} messages ({} bytes)",
+                            stats.messages, stats.bytes
+                        );
+                        this.error = None;
+                    }
+                    Err(error) => this.error = Some(format!("Export failed: {error}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn confirm_clear(&mut self, delete_profile: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(core), Some(id)) = (self.core.clone(), self.selected_connection) else {
+            return;
+        };
+        let name = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.profiles.iter().find(|p| p.id == id))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "connection".into());
+        let weak = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let core = core.clone();
+            let weak = weak.clone();
+            alert
+                .title(if delete_profile {
+                    format!("Delete {name}?")
+                } else {
+                    format!("Clear history for {name}?")
+                })
+                .description(if delete_profile {
+                    "The connection profile will be removed."
+                } else {
+                    "Stored messages for this connection will be removed."
+                })
+                .confirm()
+                .ok_text(if delete_profile {
+                    "Delete"
+                } else {
+                    "Clear history"
+                })
+                .on_ok(move |_, _, cx| {
+                    let core = core.clone();
+                    let weak = weak.clone();
+                    cx.spawn(async move |cx| {
+                        let result = if delete_profile {
+                            core.delete_profile(id).await
+                        } else {
+                            core.clear_history(id).await
+                        };
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            match result {
+                                Ok(()) => {
+                                    if this.selected_connection == Some(id) {
+                                        if delete_profile {
+                                            this.selected_connection = None;
+                                        }
+                                        this.selected_topic = None;
+                                        this.reset_selection(window, cx);
+                                    }
+                                    this.notice = if delete_profile {
+                                        "Connection deleted".into()
+                                    } else {
+                                        "History cleared".into()
+                                    };
+                                }
+                                Err(error) => this.error = Some(error.to_string()),
+                            };
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    true
+                })
+        });
+    }
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let (Some(core), Some(connection), Some(topic)) = (
+            self.core.clone(),
+            self.selected_connection,
+            self.selected_topic,
+        ) else {
+            return;
+        };
+        if self.history_loading {
+            return;
+        }
+        if self.table.read(cx).delegate().rows.len() >= 500 {
+            self.notice = "Display limit reached; resume live view to reset".into();
+            cx.notify();
+            return;
+        }
+        let cursor = self.history_cursor.clone().or_else(|| {
+            self.table
+                .read(cx)
+                .delegate()
+                .rows
+                .last()
+                .map(|m| app_core::HistoryCursor {
+                    received_at: m.received_at,
+                    id: m.id,
+                })
+        });
+        let Some(cursor) = cursor else {
+            return;
+        };
+        self.paused = true;
+        self.history_loading = true;
+        let revision = self.revision;
+        let remaining = 500 - self.table.read(cx).delegate().rows.len();
+        cx.spawn(async move |view, cx| {
+            let result = core
+                .history(connection, topic, Some(cursor), remaining.min(200))
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if revision != this.revision || !this.paused {
+                    return;
+                }
+                this.history_loading = false;
+                match result {
+                    Ok(page) => {
+                        this.history_cursor = page.next;
+                        this.table.update(cx, |table, cx| {
+                            for message in page.messages {
+                                if !table.delegate().rows.iter().any(|old| old.id == message.id) {
+                                    table.delegate_mut().rows.push(message);
+                                }
+                            }
+                            cx.notify();
+                        });
+                        this.notice =
+                            "History paused; select Resume live to follow new messages".into();
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        cx.spawn_in(window, async move |view, cx| {
+            let result = core.settings().await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(settings) => {
+                        this.fields.hot_limit.update(cx, |s, cx| {
+                            s.set_value(settings.hot_bytes.to_string(), window, cx)
+                        });
+                        this.fields.archive_limit.update(cx, |s, cx| {
+                            s.set_value(settings.archive_bytes.to_string(), window, cx)
+                        });
+                        this.settings = Some(settings);
+                        this.settings_open = true;
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(mut settings) = self.settings.clone() else {
+            return;
+        };
+        let (Ok(hot), Ok(archive)) = (
+            self.fields.hot_limit.read(cx).value().parse::<u64>(),
+            self.fields.archive_limit.read(cx).value().parse::<u64>(),
+        ) else {
+            self.error = Some("Enter byte limits as whole numbers".into());
+            cx.notify();
+            return;
+        };
+        settings.hot_bytes = hot;
+        settings.archive_bytes = archive;
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        cx.spawn(async move |view, cx| {
+            let theme = settings.theme;
+            let result = core.set_settings(settings).await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.settings_open = false;
+                        this.notice = "Settings saved; reconnect sessions to apply changes".into();
+                        this.error = None;
+                        match theme {
+                            app_core::config::ThemeMode::Light => {
+                                gpui_kit::component::theme::Theme::change(
+                                    gpui_kit::component::theme::ThemeMode::Light,
+                                    None,
+                                    cx,
+                                )
+                            }
+                            app_core::config::ThemeMode::Dark => {
+                                gpui_kit::component::theme::Theme::change(
+                                    gpui_kit::component::theme::ThemeMode::Dark,
+                                    None,
+                                    cx,
+                                )
+                            }
+                            app_core::config::ThemeMode::System => {
+                                gpui_kit::component::theme::Theme::sync_system_appearance(None, cx)
+                            }
+                        }
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.fields.name.read(cx).value().trim().to_owned();
+        let host = self.fields.host.read(cx).value().trim().to_owned();
+        let client = self.fields.client.read(cx).value().trim().to_owned();
+        let user = self.fields.username.read(cx).value().trim().to_owned();
+        let password = self.fields.password.read(cx).value().to_string();
+        if name.is_empty() || host.is_empty() || client.is_empty() {
+            self.error = Some("Name, host and client ID are required".into());
+            cx.notify();
+            return;
+        }
+        let port = match self.fields.port.read(cx).value().parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                self.error = Some("Enter a valid port".into());
+                cx.notify();
+                return;
+            }
+        };
+        let id = self.edit_id.unwrap_or_default();
+        let old = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.profiles.iter().find(|p| p.id == id));
+        let path = |state: &Entity<InputState>| {
+            let value = state.read(cx).value().trim().to_owned();
+            (!value.is_empty()).then(|| std::path::PathBuf::from(value))
+        };
+        let tls = || TlsOptions {
+            ca_certificate: path(&self.fields.ca),
+            client_certificate: path(&self.fields.cert),
+            client_key: path(&self.fields.key),
+            key_passphrase: old.and_then(|p| match &p.transport {
+                Transport::Tls { tls, .. } | Transport::SecureWebSocket { tls, .. } => {
+                    tls.key_passphrase.clone()
+                }
+                _ => None,
+            }),
+        };
+        let transport = match self.transport {
+            0 => Transport::Tcp { host, port },
+            1 => Transport::Tls {
+                host,
+                port,
+                tls: tls(),
+            },
+            2 => Transport::WebSocket { url: host },
+            _ => Transport::SecureWebSocket {
+                url: host,
+                tls: tls(),
+            },
+        };
+        let proxy_host = self.fields.proxy_host.read(cx).value().trim().to_owned();
+        let proxy = if proxy_host.is_empty() {
+            None
+        } else {
+            let proxy_port = match self.fields.proxy_port.read(cx).value().parse::<u16>() {
+                Ok(port) if port > 0 => port,
+                _ => {
+                    self.error = Some("Enter a valid proxy port".into());
+                    cx.notify();
+                    return;
+                }
+            };
+            Some(ProxyOptions {
+                kind: match self.proxy_kind {
+                    0 => ProxyKind::Http,
+                    1 => ProxyKind::Https,
+                    _ => ProxyKind::Socks5,
+                },
+                host: proxy_host,
+                port: proxy_port,
+                username: old.and_then(|p| p.proxy.as_ref()?.username.clone()),
+                password: old.and_then(|p| p.proxy.as_ref()?.password.clone()),
+            })
+        };
+        let expiry = self.fields.expiry.read(cx).value().trim().to_owned();
+        let session_expiry_seconds = if expiry.is_empty() {
+            None
+        } else {
+            match expiry.parse::<u32>() {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    self.error = Some("Enter a valid session expiry".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let profile = ConnectionProfile {
+            id,
+            name,
+            protocol: self.protocol,
+            client_id: client,
+            transport,
+            username: (!user.is_empty()).then_some(user),
+            password: old.and_then(|p| p.password.clone()),
+            proxy,
+            keep_alive_seconds: old.map_or(30, |p| p.keep_alive_seconds),
+            clean_start: self.clean_start,
+            session_expiry_seconds,
+        };
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        self.revision = self.revision.wrapping_add(1);
+        self.history_loading = false;
+        self.history_cursor = None;
+        let revision = self.revision;
+        let editor_generation = self.editor_generation;
+        let selected_connection = self.selected_connection;
+        let edit_id = self.edit_id;
+        cx.spawn_in(window, async move |view, cx| {
+            let result = core
+                .upsert_profile_with_password(profile, (!password.is_empty()).then_some(password))
+                .await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) => {
+                        // A save still persists if the user moves on, but must not
+                        // replace a newer selection or close another draft.
+                        if this.revision == revision
+                            && this.selected_connection == selected_connection
+                            && this.editor_generation == editor_generation
+                            && this.edit_id == edit_id
+                        {
+                            this.editing = false;
+                            this.select_connection(id, window, cx);
+                        }
+                        this.error = None;
+                        this.notice = "Connection saved".into();
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn edit(&mut self, existing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_generation = self.editor_generation.wrapping_add(1);
+        let profile = if existing {
+            self.selected_connection.and_then(|id| {
+                self.snapshot
+                    .as_ref()?
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .cloned()
+            })
+        } else {
+            None
+        };
+        self.edit_id = profile.as_ref().map(|p| p.id);
+        let mut ca = String::new();
+        let mut cert = String::new();
+        let mut key = String::new();
+        let mut proxy_host = String::new();
+        let mut proxy_port = String::new();
+        let mut expiry = String::new();
+        let (name, host, port, client, user) = if let Some(p) = profile {
+            self.protocol = p.protocol;
+            self.clean_start = p.clean_start;
+            expiry = p
+                .session_expiry_seconds
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            if let Some(proxy) = p.proxy {
+                proxy_host = proxy.host;
+                proxy_port = proxy.port.to_string();
+                self.proxy_kind = match proxy.kind {
+                    ProxyKind::Http => 0,
+                    ProxyKind::Https => 1,
+                    ProxyKind::Socks5 => 2,
+                };
+            }
+            let mut unpack = |tls: TlsOptions| {
+                ca = tls
+                    .ca_certificate
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                cert = tls
+                    .client_certificate
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                key = tls
+                    .client_key
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            };
+            let (host, port, transport) = match p.transport {
+                Transport::Tcp { host, port } => (host, port.to_string(), 0),
+                Transport::Tls { host, port, tls } => {
+                    unpack(tls);
+                    (host, port.to_string(), 1)
+                }
+                Transport::WebSocket { url } => (url, "80".into(), 2),
+                Transport::SecureWebSocket { url, tls } => {
+                    unpack(tls);
+                    (url, "443".into(), 3)
+                }
+            };
+            self.transport = transport;
+            (
+                p.name,
+                host,
+                port,
+                p.client_id,
+                p.username.unwrap_or_default(),
+            )
+        } else {
+            self.protocol = ProtocolVersion::V5;
+            self.transport = 0;
+            self.proxy_kind = 0;
+            self.clean_start = true;
+            (
+                String::new(),
+                String::new(),
+                "1883".into(),
+                format!("mqtt-explorer-{}", ConnectionId::new().0),
+                String::new(),
+            )
+        };
+        for (state, value) in [
+            (&self.fields.name, name),
+            (&self.fields.host, host),
+            (&self.fields.port, port),
+            (&self.fields.client, client),
+            (&self.fields.username, user),
+            (&self.fields.password, String::new()),
+            (&self.fields.ca, ca),
+            (&self.fields.cert, cert),
+            (&self.fields.key, key),
+            (&self.fields.proxy_host, proxy_host),
+            (&self.fields.proxy_port, proxy_port),
+            (&self.fields.expiry, expiry),
+        ] {
+            state.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+        self.editing = true;
+        cx.notify();
     }
 }
 
 impl Render for Explorer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let background = theme.background;
-        let foreground = theme.foreground;
+        let bg = theme.background;
+        let fg = theme.foreground;
         let muted = theme.muted_foreground;
-        let surface = theme.sidebar;
         let border = theme.border;
+        let surface = theme.sidebar;
         let accent = theme.accent;
-        div().flex().flex_col().size_full().bg(background).text_color(foreground)
-            .child(div().flex().items_center().justify_between().h(px(58.)).px_5().border_b_1().border_color(border)
-                .child(div().font_semibold().text_lg().child("MQTT Explorer Next"))
-                .child(div().text_sm().text_color(muted).child("PHASE 0  /  NATIVE UI SPIKE")))
-            .child(div().flex().flex_1().min_h_0()
-                .child(div().flex().flex_col().w(px(280.)).flex_shrink_0().h_full().bg(surface).border_r_1().border_color(border)
-                    .child(div().px_4().pt_5().pb_3().text_xs().text_color(muted).child("WORKSPACE"))
-                    .child(div().mx_3().p_3().rounded_md().bg(accent)
-                        .child(div().font_semibold().child("Sample workspace"))
-                        .child(div().text_sm().text_color(muted).child("No broker connected")))
-                    .child(div().px_4().pt_5().child(Input::new(&self.input).aria_label("Input and clipboard test")))
-                    .child(div().px_4().pt_2().text_xs().text_color(muted).child("Input probe · filtering is not implemented"))
-                    .child(div().px_4().pt_3().child(Button::new("choose-file").outline().label("Test file picker").on_click(cx.listener(|this, _, _, cx| this.select_file(cx)))))
-                    .child(div().px_4().pt_1().text_xs().text_color(muted).child(self.picker_status.clone()))
-                    .child(div().px_4().pt_6().pb_2().text_xs().text_color(muted).child("SYNTHETIC TOPICS · 100,000"))
-                    .child(div().flex_1().min_h_0().child(
-                        // GPUI supplies the visible range plus any measurement row.
-                        // Only that range becomes elements; size metadata is retained.
-                        v_virtual_list(cx.entity().clone(), "sample-topics", self.sizes.clone(), |_, range, _, cx| {
-                            let muted = cx.theme().muted_foreground;
-                            range.map(|ix| div().w_full().h(px(30.)).px_4().flex().items_center().text_sm()
-                                .child(div().text_color(muted).child("›  "))
-                                .child(format!("device / {:05}", ix))).collect()
-                        }).track_scroll(&self.list_scroll)
-                    )))
-                .child(div().flex().flex_col().flex_1().min_w_0().h_full()
-                    .child(div().px_6().pt_6().pb_4()
-                        .child(div().text_xs().text_color(muted).child("SAMPLE WORKSPACE  /  MESSAGES"))
-                        .child(div().pt_2().font_semibold().text_xl().child("Message explorer"))
-                        .child(div().pt_1().text_sm().text_color(muted).child("Generated data for virtualization testing. No network connection is active.")))
-                    .child(div().mx_6().mb_4().p_3().rounded_md().bg(accent).text_sm()
-                        .child("100,000 synthetic rows  ·  Scroll the topic list and message table to inspect virtualization"))
-                    .child(div().flex_1().min_h_0().mx_6().mb_6().border_1().border_color(border).rounded_md()
-                        .child(DataTable::new(&self.table).accessibility_label("Synthetic messages").bordered(false)))))
-            .child(div().h(px(30.)).px_4().flex().items_center().border_t_1().border_color(border).text_xs().text_color(muted)
-                .child("OFFLINE  ·  Synthetic data only"))
+        let selected = self.selected_connection;
+        let selected_topic = self.selected_topic;
+        let profiles = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.profiles.clone())
+            .unwrap_or_default();
+        let topics = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.topics.clone())
+            .unwrap_or_default();
+        let connection_state = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| selected.and_then(|id| s.connections.iter().find(|c| c.id == id)))
+            .map(|s| format!("{:?}", s.state))
+            .unwrap_or_else(|| "Disconnected".into());
+        let stats = self
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                let (dropped, rejected, oversized, received, received_bytes) =
+                    s.connections
+                        .iter()
+                        .fold((0u64, 0u64, 0u64, 0u64, 0u64), |(a, b, c, d, e), s| {
+                            (
+                                a.saturating_add(s.qos0_dropped),
+                                b.saturating_add(s.unacknowledged_rejected),
+                                c.saturating_add(s.oversized),
+                                d.saturating_add(s.received_messages),
+                                e.saturating_add(s.received_bytes),
+                            )
+                        });
+                format!(
+                    "Received {} ({} B)  ·  Hot {} B  ·  Archive {} B  ·  Dropped {}  ·  Rejected {}  ·  Oversized {}  ·  Evicted {}{}{}",
+                    received,
+                    received_bytes,
+                    s.hot_bytes,
+                    s.archive_bytes,
+                    dropped,
+                    rejected,
+                    oversized,
+                    s.evicted_messages,
+                    match s.quota_level { app_core::QuotaLevel::Normal => "", app_core::QuotaLevel::Warning => "  ·  Archive quota warning (80%)", app_core::QuotaLevel::Critical => "  ·  ARCHIVE QUOTA CRITICAL (95%)" },
+                    if s.degraded {
+                        "  ·  Storage degraded"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .unwrap_or_else(|| "Waiting for application service".into());
+        let topics_truncated = self.snapshot.as_ref().is_some_and(|s| s.topics_truncated);
+        let messages_truncated = self.snapshot.as_ref().is_some_and(|s| s.messages_truncated);
+        let sidebar =
+            div()
+                .flex()
+                .flex_col()
+                .w(px(285.))
+                .flex_shrink_0()
+                .h_full()
+                .bg(surface)
+                .border_r_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_4()
+                        .pt_4()
+                        .pb_2()
+                        .child(div().text_xs().text_color(muted).child("CONNECTIONS"))
+                        .child(Button::new("new-connection").label("Add").on_click(
+                            cx.listener(|this, _, window, cx| this.edit(false, window, cx)),
+                        )),
+                )
+                .children(profiles.into_iter().map(|profile| {
+                    let id = profile.id;
+                    let active = Some(id) == selected;
+                    div()
+                        .id(SharedString::from(format!("connection-{}", id.0)))
+                        .focusable()
+                        .tab_stop(true)
+                        .role(Role::Button)
+                        .aria_label(profile.name.clone())
+                        .mx_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .when(active, |d| d.bg(accent))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_connection(id, window, cx)
+                        }))
+                        .child(profile.name)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .px_4()
+                        .pt_3()
+                        .child(
+                            Button::new("edit")
+                                .label("Edit")
+                                .disabled(selected.is_none())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.edit(true, window, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("connect")
+                                .label("Connect")
+                                .disabled(selected.is_none())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let (Some(core), Some(id)) =
+                                        (this.core.clone(), this.selected_connection)
+                                    {
+                                        this.action(
+                                            async move { core.connect(id).await },
+                                            "Connect requested",
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("disconnect")
+                                .label("Stop")
+                                .disabled(selected.is_none())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let (Some(core), Some(id)) =
+                                        (this.core.clone(), this.selected_connection)
+                                    {
+                                        this.action(
+                                            async move { core.disconnect(id).await },
+                                            "Disconnected",
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_4()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(connection_state),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .px_4()
+                        .pt_2()
+                        .child(
+                            Button::new("delete-profile")
+                                .label("Delete connection")
+                                .disabled(selected.is_none())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_clear(true, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("clear-history")
+                                .label("Clear history")
+                                .disabled(selected.is_none())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_clear(false, window, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_4()
+                        .pt_5()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("TOPICS"),
+                )
+                .child(
+                    div()
+                        .px_4()
+                        .pt_2()
+                        .child(Input::new(&self.fields.search).aria_label("Topic search")),
+                )
+                .child(
+                    div()
+                        .px_4()
+                        .pt_2()
+                        .child(Button::new("search").label("Search").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.search = this.fields.search.read(cx).value().to_string();
+                                this.revision = this.revision.wrapping_add(1);
+                                this.history_loading = false;
+                                this.history_cursor = None;
+                                cx.notify();
+                            },
+                        ))),
+                )
+                .when(topics_truncated, |d| {
+                    d.child(
+                        div()
+                            .px_4()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Showing first results; refine search"),
+                    )
+                })
+                .child(
+                    div().flex_1().min_h_0().child(
+                        v_virtual_list(
+                            cx.entity().clone(),
+                            "topics",
+                            self.sizes.clone(),
+                            move |_, range, _, cx| {
+                                range
+                                    .filter_map(|i| topics.get(i))
+                                    .map(|topic| {
+                                        let id = topic.id;
+                                        let active = Some(id) == selected_topic;
+                                        div()
+                                            .id(("topic", id.0))
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .role(Role::Button)
+                                            .aria_label(format!(
+                                                "{}: {} messages",
+                                                if topic.name.is_empty() {
+                                                    "(empty level)"
+                                                } else {
+                                                    &topic.name
+                                                },
+                                                topic.count
+                                            ))
+                                            .h(px(30.))
+                                            .w_full()
+                                            .pl(px(12. + (topic.depth.min(16) as f32 * 12.)))
+                                            .pr_2()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .when(active, |d| d.bg(accent))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.select_topic(id, window, cx)
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .when(topic.has_children, |row| {
+                                                        let expanded = topic.expanded;
+                                                        row.child(
+                                                            Button::new(("expand-topic", id.0))
+                                                                .label(if expanded {
+                                                                    "▾"
+                                                                } else {
+                                                                    "▸"
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, event, _, cx| {
+                                                                        // The expansion control must not also select the row.
+                                                                        cx.stop_propagation();
+                                                                        let _ = event;
+                                                                        if let (
+                                                                        Some(core),
+                                                                        Some(connection),
+                                                                    ) = (
+                                                                        this.core.clone(),
+                                                                        this.selected_connection,
+                                                                    ) {
+                                                                        this.action(
+                                                                            async move {
+                                                                                core.expand_topic(
+                                                                                    connection, id,
+                                                                                    !expanded,
+                                                                                )
+                                                                                .await
+                                                                            },
+                                                                            "Topic updated",
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .child(div().text_sm().truncate().child(
+                                                        if topic.name.is_empty() {
+                                                            "(empty level)".to_string()
+                                                        } else {
+                                                            topic.name.clone()
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(topic.count.to_string()),
+                                            )
+                                    })
+                                    .collect()
+                            },
+                        )
+                        .track_scroll(&self.list_scroll),
+                    ),
+                )
+                .into_any_element();
+        let editor = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .border_b_1()
+            .border_color(border)
+            .child(div().font_semibold().child(if self.edit_id.is_some() {
+                "Edit connection"
+            } else {
+                "New connection"
+            }))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.fields.name).aria_label("Connection name")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.fields.client).aria_label("Client ID")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().flex_1().child(
+                        Input::new(&self.fields.host).aria_label("Broker host or WebSocket URL"),
+                    ))
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .child(Input::new(&self.fields.port).aria_label("Port")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.fields.username).aria_label("Username")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.fields.password).aria_label("Password")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.fields.ca).aria_label("CA certificate path")),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.fields.cert).aria_label("Client certificate path"),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.fields.key).aria_label("Client private key path"),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.fields.proxy_host).aria_label("Proxy host")),
+                    )
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .child(Input::new(&self.fields.proxy_port).aria_label("Proxy port")),
+                    )
+                    .child(
+                        Button::new("proxy-kind")
+                            .label(match self.proxy_kind {
+                                0 => "HTTP",
+                                1 => "HTTPS",
+                                _ => "SOCKS5",
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.proxy_kind = (this.proxy_kind + 1) % 3;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1().child(
+                        Input::new(&self.fields.expiry).aria_label("Session expiry seconds"),
+                    ))
+                    .child(
+                        Checkbox::new("clean-start")
+                            .label("Clean start")
+                            .checked(self.clean_start)
+                            .on_change(cx.listener(|this, value, _, cx| {
+                                this.clean_start = *value;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("protocol")
+                            .label(format!("Protocol: {:?}", self.protocol))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.protocol = if this.protocol == ProtocolVersion::V5 {
+                                    ProtocolVersion::V311
+                                } else {
+                                    ProtocolVersion::V5
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("transport")
+                            .label(match self.transport {
+                                0 => "Transport: TCP",
+                                1 => "Transport: TLS",
+                                2 => "Transport: WebSocket",
+                                _ => "Transport: Secure WebSocket",
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.transport = (this.transport + 1) % 4;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("save")
+                            .label("Save connection")
+                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                    )
+                    .child(Button::new("cancel").label("Cancel").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.editing = false;
+                            this.editor_generation = this.editor_generation.wrapping_add(1);
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .into_any_element();
+        let commands = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_5()
+            .pb_3()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.fields.filter).aria_label("Subscription filter"),
+                        ),
+                    )
+                    .child(
+                        Button::new("subscribe")
+                            .label("Subscribe")
+                            .disabled(selected.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let filter = this.fields.filter.read(cx).value().to_string();
+                                match TopicFilter::new(filter) {
+                                    Ok(filter) => {
+                                        if let (Some(core), Some(id)) =
+                                            (this.core.clone(), this.selected_connection)
+                                        {
+                                            let qos = this.qos;
+                                            this.action(
+                                                        async move {
+                                                            core.subscribe(id, filter, qos).await
+                                                        },
+                                                        "Subscription requested",
+                                                        cx,
+                                                    )
+                                        }
+                                    }
+                                    Err(error) => {
+                                        this.error = Some(error.to_string());
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("unsubscribe")
+                            .label("Unsubscribe")
+                            .disabled(selected.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let filter = this.fields.filter.read(cx).value().to_string();
+                                match TopicFilter::new(filter) {
+                                    Ok(filter) => {
+                                        if let (Some(core), Some(id)) =
+                                            (this.core.clone(), this.selected_connection)
+                                        {
+                                            this.action(
+                                                async move { core.unsubscribe(id, filter).await },
+                                                "Unsubscribe requested",
+                                                cx,
+                                            )
+                                        }
+                                    }
+                                    Err(error) => {
+                                        this.error = Some(error.to_string());
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.fields.topic).aria_label("Publish topic")),
+                    )
+                    .child(
+                        Button::new("qos")
+                            .label(format!("QoS: {:?}", self.qos))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.qos = match this.qos {
+                                    QoS::AtMostOnce => QoS::AtLeastOnce,
+                                    QoS::AtLeastOnce => QoS::ExactlyOnce,
+                                    QoS::ExactlyOnce => QoS::AtMostOnce,
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("retain")
+                            .label("Retain")
+                            .checked(self.retain)
+                            .on_change(cx.listener(|this, value, _, cx| {
+                                this.retain = *value;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("publish")
+                            .label("Publish")
+                            .disabled(selected.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let topic = this.fields.topic.read(cx).value().to_string();
+                                let payload = Bytes::copy_from_slice(
+                                    this.fields.payload.read(cx).value().as_bytes(),
+                                );
+                                match TopicName::new(topic) {
+                                    Ok(topic) => {
+                                        if let (Some(core), Some(id)) =
+                                            (this.core.clone(), this.selected_connection)
+                                        {
+                                            let qos = this.qos;
+                                            let retain = this.retain;
+                                            this.action(
+                                                async move {
+                                                    core.publish(id, topic, payload, qos, retain)
+                                                        .await
+                                                },
+                                                "Publish queued",
+                                                cx,
+                                            )
+                                        }
+                                    }
+                                    Err(error) => {
+                                        this.error = Some(error.to_string());
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                Textarea::new(&self.fields.payload)
+                    .h(px(60.))
+                    .aria_label("Publish payload"),
+            )
+            .into_any_element();
+        let settings =
+            div()
+                .flex()
+                .gap_2()
+                .items_center()
+                .p_3()
+                .border_b_1()
+                .border_color(border)
+                .child("Hot bytes")
+                .child(
+                    div()
+                        .w(px(140.))
+                        .child(Input::new(&self.fields.hot_limit).aria_label("Hot budget bytes")),
+                )
+                .child("Archive bytes")
+                .child(div().w(px(140.)).child(
+                    Input::new(&self.fields.archive_limit).aria_label("Archive quota bytes"),
+                ))
+                .child(
+                    Button::new("theme")
+                        .label(format!(
+                            "Theme: {:?}",
+                            self.settings
+                                .as_ref()
+                                .map(|s| s.theme)
+                                .unwrap_or(app_core::config::ThemeMode::System)
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(settings) = &mut this.settings {
+                                settings.theme = match settings.theme {
+                                    app_core::config::ThemeMode::System => {
+                                        app_core::config::ThemeMode::Light
+                                    }
+                                    app_core::config::ThemeMode::Light => {
+                                        app_core::config::ThemeMode::Dark
+                                    }
+                                    app_core::config::ThemeMode::Dark => {
+                                        app_core::config::ThemeMode::System
+                                    }
+                                };
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("save-settings")
+                        .label("Save settings")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                )
+                .child(
+                    Button::new("cancel-settings")
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_open = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        let formats = [
+            ("Raw", Format::Raw),
+            ("Text", Format::Utf8),
+            ("JSON", Format::Json),
+            ("Hex", Format::Hex),
+            ("Base64", Format::Base64),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .child(
+                div()
+                    .h(px(52.))
+                    .px_5()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(div().text_lg().font_semibold().child("MQTT Explorer Next"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_sm().text_color(muted).child(stats))
+                            .child(Button::new("settings").label("Settings").on_click(
+                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                            )),
+                    ),
+            )
+            .child(
+                div().flex().flex_1().min_h_0().child(sidebar).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .when(self.editing, |d| d.child(editor))
+                        .when(self.settings_open, |d| d.child(settings))
+                        .child(
+                            div()
+                                .px_5()
+                                .pt_4()
+                                .pb_2()
+                                .flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().font_semibold().child("Messages"))
+                                .child(
+                                    Button::new("export-csv")
+                                        .label("Export CSV")
+                                        .disabled(selected.is_none())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.export(app_core::ExportFormat::Csv, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("export-jsonl")
+                                        .label("Export JSONL")
+                                        .disabled(selected.is_none())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.export(app_core::ExportFormat::Jsonl, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("live-toggle")
+                                        .label(if self.paused {
+                                            "Resume live"
+                                        } else {
+                                            "Pause live"
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.paused = !this.paused;
+                                            this.history_loading = false;
+                                            this.revision = this.revision.wrapping_add(1);
+                                            this.history_cursor = None;
+                                            if !this.paused {
+                                                this.selected_message = None;
+                                                this.decode_revision =
+                                                    this.decode_revision.wrapping_add(1);
+                                                this.fields.preview.update(cx, |state, cx| {
+                                                    state.set_value("", window, cx)
+                                                });
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("older")
+                                        .label("Load older")
+                                        .disabled(selected_topic.is_none())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.load_older(cx)),
+                                        ),
+                                ),
+                        )
+                        .when(messages_truncated, |d| {
+                            d.child(
+                                div()
+                                    .px_5()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Showing recent messages"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .mx_5()
+                                .border_1()
+                                .border_color(border)
+                                .child(
+                                    DataTable::new(&self.table)
+                                        .accessibility_label("Messages")
+                                        .bordered(false),
+                                ),
+                        )
+                        .child(div().flex().gap_2().px_5().pt_3().children(
+                            formats.into_iter().map(|(label, format)| {
+                                Button::new(label).label(label).on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.format = format;
+                                        if let Some(id) = this.selected_message {
+                                            this.select_message(id, window, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .px_5()
+                                .py_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("Preview · Raw displays hexadecimal bytes"),
+                                        )
+                                        .child(
+                                            Button::new("copy-preview")
+                                                .label("Copy preview")
+                                                .disabled(self.selected_message.is_none())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let value = this
+                                                        .fields
+                                                        .preview
+                                                        .read(cx)
+                                                        .value()
+                                                        .to_string();
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(value),
+                                                    );
+                                                    this.notice = "Preview copied".into();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    Textarea::new(&self.fields.preview)
+                                        .readonly(true)
+                                        .h(px(100.))
+                                        .aria_label("Message payload preview"),
+                                ),
+                        )
+                        .child(commands),
+                ),
+            )
+            .child(
+                div()
+                    .h(px(30.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(self.error.clone().unwrap_or_else(|| {
+                        if self.notice.is_empty() {
+                            "Ready".into()
+                        } else {
+                            self.notice.clone()
+                        }
+                    })),
+            )
     }
 }

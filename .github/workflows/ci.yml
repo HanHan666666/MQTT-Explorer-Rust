@@ -22,7 +22,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libfontconfig1-dev libfreetype-dev libxkbcommon-x11-dev libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-xcb-dev libssl-dev libclang-dev libvulkan-dev mesa-vulkan-drivers xvfb xauth dbus-x11 fonts-dejavu-core
+          sudo apt-get install -y libasound2-dev libfontconfig1-dev libfreetype-dev libxkbcommon-x11-dev libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-xcb-dev libssl-dev libclang-dev libvulkan-dev libdbus-1-dev pkg-config mesa-vulkan-drivers xvfb xauth dbus-x11 fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.1

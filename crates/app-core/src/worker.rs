@@ -1,0 +1,1707 @@
+use crate::config::{AppSettings, ConfigStore, CredentialVault, OsCredentialVault};
+use archive_sqlite::repository::{ArchiveRecord, PayloadLookup, Repository};
+use bytes::Bytes;
+use domain::{
+    ConnectionId, ConnectionProfile, CredentialReference, MessageId, MessageMeta, PayloadState,
+    QoS, Subscription, TopicFilter, TopicId, TopicName, Transport,
+};
+use message_store::{HotStore, StoragePolicy};
+use session_manager::{SecretConnectOptions, SessionHandle, SessionManager, State};
+use std::{
+    collections::HashMap,
+    num::NonZeroUsize,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+use thiserror::Error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use topic_engine::{Limits as TopicLimits, TopicTrie};
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("application worker is busy")]
+    Busy,
+    #[error("application worker stopped")]
+    Stopped,
+    #[error("configuration operation failed")]
+    Configuration,
+    #[error("storage operation failed or capacity exhausted")]
+    Storage,
+    #[error("connection operation failed")]
+    Connection,
+    #[error("credential operation failed")]
+    Credential,
+    #[error("item not found")]
+    NotFound,
+    #[error("decoder operation failed")]
+    Decode,
+    #[error("export failed; a partial file may remain")]
+    Export,
+}
+#[derive(Clone, Debug)]
+pub struct ConnectionSummary {
+    pub id: ConnectionId,
+    pub state: State,
+    pub qos0_dropped: u64,
+    pub unacknowledged_rejected: u64,
+    pub oversized: u64,
+    pub received_messages: u64,
+    pub received_bytes: u64,
+}
+#[derive(Clone, Debug)]
+pub struct TopicRow {
+    pub id: TopicId,
+    pub name: String,
+    pub count: u64,
+    pub depth: usize,
+    pub has_children: bool,
+    pub expanded: bool,
+}
+#[derive(Clone, Debug)]
+pub struct HistoryCursor {
+    pub received_at: SystemTime,
+    pub id: MessageId,
+}
+pub struct HistoryPage {
+    pub messages: Vec<MessageMeta>,
+    pub next: Option<HistoryCursor>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaLevel {
+    Normal,
+    Warning,
+    Critical,
+}
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub profiles: Vec<ConnectionProfile>,
+    pub connections: Vec<ConnectionSummary>,
+    pub topics: Vec<TopicRow>,
+    pub topics_truncated: bool,
+    pub messages: Vec<MessageMeta>,
+    pub messages_truncated: bool,
+    /// Resolved topic names for the bounded message page, including collapsed branches.
+    pub message_topics: HashMap<TopicId, String>,
+    pub hot_bytes: usize,
+    pub archive_bytes: u64,
+    pub quota_level: QuotaLevel,
+    pub evicted_messages: u64,
+    pub degraded: bool,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum ExportFormat {
+    Jsonl,
+    Csv,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct ExportStats {
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
+enum Request {
+    Profiles(Reply<Vec<ConnectionProfile>>),
+    Upsert(ConnectionProfile, Option<String>, Reply<()>),
+    Delete(ConnectionId, Reply<()>),
+    Settings(Reply<AppSettings>),
+    SetSettings(AppSettings, Reply<()>),
+    Connect(ConnectionId, Reply<()>),
+    Disconnect(ConnectionId, Reply<()>),
+    Subscribe(ConnectionId, Subscription, OwnedSemaphorePermit, Reply<()>),
+    Unsubscribe(ConnectionId, TopicFilter, OwnedSemaphorePermit, Reply<()>),
+    Publish(
+        ConnectionId,
+        TopicName,
+        Bytes,
+        QoS,
+        bool,
+        OwnedSemaphorePermit,
+        OwnedSemaphorePermit,
+        Reply<()>,
+    ),
+    Snapshot(
+        Option<ConnectionId>,
+        Option<TopicId>,
+        String,
+        Reply<Snapshot>,
+    ),
+    Expand(ConnectionId, TopicId, bool, Reply<()>),
+    History(
+        ConnectionId,
+        TopicId,
+        Option<HistoryCursor>,
+        usize,
+        Reply<HistoryPage>,
+    ),
+    Payload(MessageId, Reply<PayloadLookup>),
+    ExportPage(
+        ConnectionId,
+        Option<TopicId>,
+        Option<HistoryCursor>,
+        Reply<Vec<(String, MessageMeta)>>,
+    ),
+    Ingest(
+        ConnectionId,
+        u64,
+        session_manager::ReceivedEnvelope,
+        oneshot::Sender<(bool, session_manager::ReceivedEnvelope)>,
+    ),
+    Clear(ConnectionId, Reply<()>),
+    Flush(Reply<()>),
+    Shutdown(Reply<()>),
+}
+struct PayloadOwner {
+    bytes: Bytes,
+    _permit: OwnedSemaphorePermit,
+}
+impl AsRef<[u8]> for PayloadOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+struct Owner {
+    stop: tokio::sync::watch::Sender<bool>,
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+    }
+}
+#[derive(Clone)]
+pub struct CoreHandle {
+    tx: mpsc::Sender<Request>,
+    decoder: decoder::DecoderPool,
+    publish_budget: Arc<Semaphore>,
+    runtime: tokio::runtime::Handle,
+    _owner: Arc<Owner>,
+    requests: Arc<Semaphore>,
+    decode_slots: Arc<Semaphore>,
+    read_budget: Arc<Semaphore>,
+    export_slot: Arc<Semaphore>,
+}
+impl CoreHandle {
+    pub fn open_default() -> Result<Self, CoreError> {
+        let dirs =
+            directories::ProjectDirs::from("org", "mqtt-explorer-next", "MQTT Explorer Next")
+                .ok_or(CoreError::Configuration)?;
+        Self::open(dirs.data_dir().to_path_buf())
+    }
+    /// Startup opens databases on a newly created worker. Invoke away from the UI thread.
+    pub fn open(data_dir: PathBuf) -> Result<Self, CoreError> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|_| CoreError::Stopped)?;
+        let decoder =
+            decoder::DecoderPool::new(2, 72 * 1024 * 1024).map_err(|_| CoreError::Decode)?;
+        let runtime_handle = runtime.handle().clone();
+        let export_slot = Arc::new(Semaphore::new(1));
+        let worker_export_slot = export_slot.clone();
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let (tx, rx) = mpsc::channel(128);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let sender = tx.downgrade();
+        std::thread::Builder::new()
+            .name("mqtt-core".into())
+            .spawn(move || {
+                let result = Worker::open(data_dir, sender, runtime, worker_export_slot);
+                match result {
+                    Ok(mut worker) => {
+                        let _ = ready_tx.send(Ok(()));
+                        let shutdown = worker.run(rx, stop_rx);
+                        // Release SQLite connections and the runtime before
+                        // reporting that shutdown is complete.
+                        drop(worker);
+                        if let Some((reply, result)) = shutdown {
+                            let _ = reply.send(result);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|_| CoreError::Stopped)?;
+        ready_rx.recv().map_err(|_| CoreError::Stopped)??;
+        Ok(Self {
+            tx,
+            decoder,
+            publish_budget: Arc::new(Semaphore::new(32 * 1024 * 1024)),
+            runtime: runtime_handle,
+            _owner: Arc::new(Owner { stop }),
+            requests: Arc::new(Semaphore::new(128)),
+            decode_slots: Arc::new(Semaphore::new(2)),
+            read_budget: Arc::new(Semaphore::new(32 * 1024 * 1024)),
+            export_slot,
+        })
+    }
+    fn admission(&self) -> Result<OwnedSemaphorePermit, CoreError> {
+        self.requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CoreError::Busy)
+    }
+    fn send(&self, req: Request) -> Result<(), CoreError> {
+        self.tx.try_send(req).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => CoreError::Busy,
+            mpsc::error::TrySendError::Closed(_) => CoreError::Stopped,
+        })
+    }
+    pub async fn profiles(&self) -> Result<Vec<ConnectionProfile>, CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Profiles(tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn upsert_profile_with_password(
+        &self,
+        p: ConnectionProfile,
+        password: Option<String>,
+    ) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Upsert(p, password, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn delete_profile(&self, id: ConnectionId) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Delete(id, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn settings(&self) -> Result<AppSettings, CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Settings(tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn set_settings(&self, s: AppSettings) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::SetSettings(s, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn connect(&self, id: ConnectionId) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Connect(id, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn disconnect(&self, id: ConnectionId) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Disconnect(id, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn subscribe(
+        &self,
+        id: ConnectionId,
+        filter: TopicFilter,
+        qos: QoS,
+    ) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Subscribe(
+            id,
+            Subscription { filter, qos },
+            self.requests
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| CoreError::Busy)?,
+            tx,
+        ))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn unsubscribe(
+        &self,
+        id: ConnectionId,
+        filter: TopicFilter,
+    ) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Unsubscribe(
+            id,
+            filter,
+            self.requests
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| CoreError::Busy)?,
+            tx,
+        ))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn publish(
+        &self,
+        id: ConnectionId,
+        topic: TopicName,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+    ) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        if payload.len() > 16 * 1024 * 1024 {
+            return Err(CoreError::Storage);
+        }
+        let permit = self
+            .publish_budget
+            .clone()
+            .try_acquire_many_owned(payload.len() as u32)
+            .map_err(|_| CoreError::Busy)?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Publish(
+            id,
+            topic,
+            payload,
+            qos,
+            retain,
+            permit,
+            self.requests
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| CoreError::Busy)?,
+            tx,
+        ))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn snapshot(
+        &self,
+        id: Option<ConnectionId>,
+        topic: Option<TopicId>,
+        search: String,
+    ) -> Result<Snapshot, CoreError> {
+        let _admission = self.admission()?;
+        if search.len() > 65535 {
+            return Err(CoreError::Configuration);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Snapshot(id, topic, search, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn expand_topic(
+        &self,
+        id: ConnectionId,
+        topic: TopicId,
+        expanded: bool,
+    ) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Expand(id, topic, expanded, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn history(
+        &self,
+        id: ConnectionId,
+        topic: TopicId,
+        cursor: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::History(id, topic, cursor, limit, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn payload(&self, id: MessageId) -> Result<PayloadLookup, CoreError> {
+        let _admission = self.admission()?;
+        // Reserve a full maximum payload before the worker performs a cold read.
+        let permit = self
+            .read_budget
+            .clone()
+            .try_acquire_many_owned(16 * 1024 * 1024)
+            .map_err(|_| CoreError::Busy)?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Payload(id, tx))?;
+        match rx.await.map_err(|_| CoreError::Stopped)?? {
+            PayloadLookup::Present(bytes) => {
+                Ok(PayloadLookup::Present(Bytes::from_owner(PayloadOwner {
+                    bytes,
+                    _permit: permit,
+                })))
+            }
+            other => Ok(other),
+        }
+    }
+    pub async fn decode(
+        &self,
+        id: MessageId,
+        format: decoder::Format,
+    ) -> Result<decoder::Preview, CoreError> {
+        let slot = self
+            .decode_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CoreError::Busy)?;
+        let data = match self.payload(id).await? {
+            PayloadLookup::Present(b) => b,
+            _ => return Err(CoreError::NotFound),
+        };
+        let pool = self.decoder.clone();
+        {
+            let _permit = self
+                .requests
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| CoreError::Busy)?;
+            self.runtime
+                .spawn(async move {
+                    let _permit = _permit;
+                    let _slot = slot;
+                    let bytes = tokio::task::spawn_blocking(move || data.to_vec())
+                        .await
+                        .map_err(|_| CoreError::Decode)?;
+                    pool.decode(
+                        bytes,
+                        format,
+                        decoder::Limits {
+                            max_input_bytes: 16 * 1024 * 1024,
+                            max_output_bytes: 1024 * 1024,
+                        },
+                    )
+                    .await
+                    .map_err(|_| CoreError::Decode)
+                })
+                .await
+                .map_err(|_| CoreError::Stopped)?
+        }
+    }
+    /// Exports full payloads to a newly created file; errors may leave a partial file.
+    pub async fn export_messages(
+        &self,
+        connection: ConnectionId,
+        topic: Option<TopicId>,
+        destination: PathBuf,
+        format: ExportFormat,
+    ) -> Result<ExportStats, CoreError> {
+        let slot = self
+            .export_slot
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CoreError::Busy)?;
+        let handle = self.clone();
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("mqtt-export".into())
+            .spawn(move || {
+                let _slot = slot;
+                let result = export_file(&handle, connection, topic, destination, format, &tx);
+                let _ = tx.send(result);
+            })
+            .map_err(|_| CoreError::Export)?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn clear_history(&self, id: ConnectionId) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Clear(id, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn flush(&self) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Flush(tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    pub async fn shutdown(&self) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Shutdown(tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+}
+
+struct Worker {
+    config: ConfigStore,
+    archive: Repository,
+    hot: HotStore,
+    settings: AppSettings,
+    tries: HashMap<ConnectionId, TopicTrie>,
+    visible: HashMap<ConnectionId, topic_engine::VisibleRowIndex>,
+    sessions: SessionManager,
+    handles: HashMap<ConnectionId, SessionHandle>,
+    generations: HashMap<ConnectionId, u64>,
+    next_generation: u64,
+    sender: mpsc::WeakSender<Request>,
+    runtime: tokio::runtime::Runtime,
+    degraded: bool,
+    export_slot: Arc<Semaphore>,
+    evicted_messages: u64,
+    received: HashMap<ConnectionId, (u64, u64)>,
+    dirty_views: std::collections::HashSet<ConnectionId>,
+}
+impl Worker {
+    fn open(
+        dir: PathBuf,
+        sender: mpsc::WeakSender<Request>,
+        runtime: tokio::runtime::Runtime,
+        export_slot: Arc<Semaphore>,
+    ) -> Result<Self, CoreError> {
+        std::fs::create_dir_all(&dir).map_err(|_| CoreError::Storage)?;
+        let config =
+            ConfigStore::open(dir.join("config.sqlite")).map_err(|_| CoreError::Configuration)?;
+        let settings = config.settings().map_err(|_| CoreError::Configuration)?;
+        let hot = HotStore::new(StoragePolicy {
+            hot_bytes: usize::try_from(settings.hot_bytes).map_err(|_| CoreError::Configuration)?,
+            hard_payload_bytes: usize::try_from(settings.max_payload_bytes)
+                .map_err(|_| CoreError::Configuration)?,
+            metadata_count: usize::try_from(settings.metadata_count)
+                .map_err(|_| CoreError::Configuration)?,
+            read_cache_bytes: usize::try_from(settings.read_cache_bytes)
+                .map_err(|_| CoreError::Configuration)?,
+            archive_batch_count: 100,
+            archive_batch_bytes: 4 * 1024 * 1024,
+        })
+        .map_err(|_| CoreError::Configuration)?;
+        let archive =
+            Repository::open(dir.join("history.sqlite")).map_err(|_| CoreError::Storage)?;
+        Ok(Self {
+            config,
+            archive,
+            hot,
+            settings,
+            tries: HashMap::new(),
+            visible: HashMap::new(),
+            sessions: SessionManager::new(NonZeroUsize::new(10).unwrap()),
+            handles: HashMap::new(),
+            generations: HashMap::new(),
+            next_generation: 0,
+            sender,
+            runtime,
+            degraded: false,
+            export_slot,
+            evicted_messages: 0,
+            received: HashMap::new(),
+            dirty_views: std::collections::HashSet::new(),
+        })
+    }
+    fn trie(&mut self, id: ConnectionId) -> Result<&mut TopicTrie, CoreError> {
+        if !self.tries.contains_key(&id) && self.tries.len() >= 10 {
+            // Topic IDs in an export remain valid until the export finishes.
+            if self.export_slot.available_permits() == 0 {
+                return Err(CoreError::Busy);
+            }
+            let idle = self
+                .tries
+                .keys()
+                .copied()
+                .find(|candidate| !self.handles.contains_key(candidate))
+                .ok_or(CoreError::Busy)?;
+            // Hot metadata uses the old topic IDs. Persist it before dropping
+            // that index, then reload it from the archive if needed later.
+            self.flush_all()?;
+            self.hot
+                .clear_connection(idle)
+                .map_err(|_| CoreError::Storage)?;
+            self.tries.remove(&idle);
+            self.visible.remove(&idle);
+            self.dirty_views.remove(&idle);
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.tries.entry(id) {
+            let trie = TopicTrie::new(TopicLimits {
+                max_nodes: 100_001,
+                max_segments: 100_000,
+                max_segment_bytes: 8 * 1024 * 1024,
+            })
+            .map_err(|_| CoreError::Storage)?;
+            entry.insert(trie);
+        }
+        self.tries.get_mut(&id).ok_or(CoreError::Storage)
+    }
+    fn flush_one(&mut self) -> Result<bool, CoreError> {
+        let Some(batch) = self.hot.prepare_archive().map_err(|_| CoreError::Storage)? else {
+            return Ok(false);
+        };
+        let ids: Vec<_> = batch.records.iter().map(|r| r.meta.id).collect();
+        let records: Result<Vec<_>, CoreError> = batch
+            .records
+            .iter()
+            .map(|r| {
+                let topic = self
+                    .tries
+                    .get(&r.meta.connection_id)
+                    .and_then(|t| t.topic(r.meta.topic_id))
+                    .ok_or(CoreError::Storage)?;
+                Ok(ArchiveRecord {
+                    meta: r.meta.clone(),
+                    topic: TopicName::new(topic).map_err(|_| CoreError::Storage)?,
+                    payload: r.payload.clone(),
+                })
+            })
+            .collect();
+        let result = records.and_then(|r| {
+            let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
+            let batch_bytes = r
+                .iter()
+                .try_fold(0u64, |n, v| n.checked_add(v.payload.len() as u64))
+                .ok_or(CoreError::Storage)?;
+            if sizes
+                .database
+                .saturating_add(sizes.wal)
+                .saturating_add(sizes.shm)
+                .saturating_add(batch_bytes)
+                > self.settings.archive_bytes
+            {
+                if self.export_slot.available_permits() == 0 {
+                    return Err(CoreError::Storage);
+                }
+                let stats = self
+                    .archive
+                    .prune(archive_sqlite::repository::RetentionPolicy {
+                        max_logical_bytes: Some(
+                            self.settings
+                                .archive_bytes
+                                .saturating_sub(batch_bytes)
+                                .saturating_mul(3)
+                                / 4,
+                        ),
+                        max_messages: None,
+                        before: None,
+                        max_tombstones: 10_000,
+                    })
+                    .map_err(|_| CoreError::Storage)?;
+                self.evicted_messages = self.evicted_messages.saturating_add(stats.messages);
+                self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
+                self.archive.vacuum().map_err(|_| CoreError::Storage)?;
+                self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
+                let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
+                if sizes
+                    .database
+                    .saturating_add(sizes.wal)
+                    .saturating_add(sizes.shm)
+                    .saturating_add(batch_bytes)
+                    > self.settings.archive_bytes
+                {
+                    return Err(CoreError::Storage);
+                }
+            }
+            self.archive
+                .append_batch(&r)
+                .map_err(|_| CoreError::Storage)
+        });
+        if result.is_ok() {
+            self.hot
+                .commit_archive(batch.token, &ids)
+                .map_err(|_| CoreError::Storage)?;
+            // Commit is final. Any subsequent maintenance failure must never
+            // return this batch to Hot and retry its already committed IDs.
+            if self.enforce_quota().is_err() {
+                self.degraded = true;
+                return Err(CoreError::Storage);
+            }
+        } else {
+            self.hot
+                .fail_archive(batch.token, &ids)
+                .map_err(|_| CoreError::Storage)?;
+            self.degraded = true;
+        }
+        result.map(|_| true)
+    }
+    fn enforce_quota(&mut self) -> Result<(), CoreError> {
+        let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
+        let physical = sizes
+            .database
+            .saturating_add(sizes.wal)
+            .saturating_add(sizes.shm);
+        if physical <= self.settings.archive_bytes {
+            return Ok(());
+        }
+        if self.export_slot.available_permits() == 0 {
+            return Err(CoreError::Storage);
+        }
+        let logical = self
+            .archive
+            .logical_bytes()
+            .map_err(|_| CoreError::Storage)?;
+        let target = logical
+            .saturating_sub(physical - self.settings.archive_bytes)
+            .saturating_mul(3)
+            / 4;
+        let pruned = self
+            .archive
+            .prune(archive_sqlite::repository::RetentionPolicy {
+                max_logical_bytes: Some(target),
+                max_messages: None,
+                before: None,
+                max_tombstones: 10_000,
+            })
+            .map_err(|_| CoreError::Storage)?;
+        self.evicted_messages = self.evicted_messages.saturating_add(pruned.messages);
+        self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
+        self.archive.vacuum().map_err(|_| CoreError::Storage)?;
+        self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
+        let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
+        if sizes
+            .database
+            .saturating_add(sizes.wal)
+            .saturating_add(sizes.shm)
+            > self.settings.archive_bytes
+        {
+            return Err(CoreError::Storage);
+        }
+        Ok(())
+    }
+    fn flush_all(&mut self) -> Result<(), CoreError> {
+        while self.flush_one()? {}
+        self.degraded = false;
+        Ok(())
+    }
+    fn flush_bounded(&mut self) -> Result<(), CoreError> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.hot.unarchived_count() > 0 {
+            if std::time::Instant::now() >= deadline {
+                self.degraded = true;
+                return Err(CoreError::Storage);
+            }
+            if !self.flush_one()? {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn ingest(
+        &mut self,
+        id: ConnectionId,
+        envelope: session_manager::ReceivedEnvelope,
+    ) -> (bool, session_manager::ReceivedEnvelope) {
+        let message = &envelope.message;
+        let message_id = MessageId::new();
+        // Capacity checks and archive failure happen before acknowledging this envelope.
+        if self.hot.hot_bytes().saturating_add(message.payload.len()) > self.hot.policy().hot_bytes
+            || self.hot.metadata_len() >= self.hot.policy().metadata_count
+        {
+            if self.flush_one().is_err() {
+                return (false, envelope);
+            }
+            self.hot.forget_archived(100);
+        }
+        if self.hot.metadata_len() >= self.hot.policy().metadata_count
+            || self.hot.hot_bytes().saturating_add(message.payload.len())
+                > self.hot.policy().hot_bytes
+        {
+            return (false, envelope);
+        }
+        let topic = message.topic.clone();
+        let payload = message.payload.clone();
+        let qos = message.qos;
+        let retain = message.retain;
+        let duplicate = message.duplicate;
+        let properties = message.properties.clone();
+        let at = SystemTime::now();
+        let prior_nodes = self
+            .tries
+            .get(&id)
+            .map_or(0, |trie| trie.stats().node_count);
+        let topic_id = match self
+            .trie(id)
+            .and_then(|t| t.ensure(&topic).map_err(|_| CoreError::Storage))
+        {
+            Ok(v) => v,
+            Err(_) => return (false, envelope),
+        };
+        let meta = MessageMeta {
+            id: message_id,
+            connection_id: id,
+            topic_id,
+            received_at: at,
+            qos,
+            retain,
+            duplicate,
+            payload_len: payload.len() as u64,
+            properties,
+            payload_state: PayloadState::Hot,
+        };
+        if self.hot.insert(meta, payload).is_err() {
+            self.degraded = true;
+            return (false, envelope);
+        }
+        if self
+            .trie(id)
+            .and_then(|t| {
+                t.record_existing(topic_id, message_id, at)
+                    .map_err(|_| CoreError::Storage)
+            })
+            .is_err()
+        {
+            self.degraded = true;
+            return (false, envelope);
+        }
+        if self
+            .tries
+            .get(&id)
+            .is_some_and(|trie| trie.stats().node_count != prior_nodes)
+        {
+            self.dirty_views.insert(id);
+        }
+        let counters = self.received.entry(id).or_default();
+        counters.0 = counters.0.saturating_add(1);
+        counters.1 = counters
+            .1
+            .saturating_add(envelope.message.payload.len() as u64);
+        if self.hot.hot_bytes() >= self.hot.policy().hot_bytes.saturating_mul(4) / 5
+            && self.flush_one().is_err()
+        {
+            self.degraded = true;
+        }
+        (true, envelope)
+    }
+    fn snapshot(
+        &self,
+        id: Option<ConnectionId>,
+        topic: Option<TopicId>,
+        search: &str,
+    ) -> Result<Snapshot, CoreError> {
+        let profiles = self
+            .config
+            .profiles()
+            .map_err(|_| CoreError::Configuration)?;
+        let connections = self
+            .handles
+            .iter()
+            .map(|(&id, h)| {
+                let status = h.status.borrow();
+                ConnectionSummary {
+                    id,
+                    state: status.state,
+                    qos0_dropped: status.qos0_dropped,
+                    unacknowledged_rejected: status.unacknowledged_rejected,
+                    oversized: status.oversized,
+                    received_messages: self.received.get(&id).map_or(0, |v| v.0),
+                    received_bytes: self.received.get(&id).map_or(0, |v| v.1),
+                }
+            })
+            .collect();
+        let mut topics = Vec::new();
+        let mut topics_truncated = false;
+        if let Some(trie) = id.and_then(|id| self.tries.get(&id)) {
+            let (rows, truncated): (Vec<(TopicId, usize)>, bool) = if search.is_empty() {
+                let view = self
+                    .visible
+                    .get(&id.expect("trie selected"))
+                    .ok_or(CoreError::Storage)?;
+                (
+                    view.rows()
+                        .iter()
+                        .take(500)
+                        .map(|r| (r.id, r.depth))
+                        .collect(),
+                    view.rows().len() > 500,
+                )
+            } else {
+                let (ids, truncated) = trie.terminal_topics(search, 500);
+                (ids.into_iter().map(|id| (id, 0)).collect(), truncated)
+            };
+            topics_truncated = truncated;
+            let mut hot_counts = HashMap::<TopicId, u64>::new();
+            self.hot.visit_metadata(|m| {
+                if Some(m.connection_id) == id
+                    && matches!(
+                        m.payload_state,
+                        PayloadState::Hot | PayloadState::PendingArchive
+                    )
+                {
+                    let n = hot_counts.entry(m.topic_id).or_default();
+                    *n = n.saturating_add(1)
+                }
+            });
+            for (tid, depth) in rows {
+                let name = trie.topic(tid).unwrap_or_default();
+                // A leading slash creates an empty intermediate level, which is
+                // visible in the tree but cannot itself be an MQTT topic name.
+                let count = if name.is_empty() {
+                    0
+                } else {
+                    let parsed = TopicName::new(name.clone()).map_err(|_| CoreError::Storage)?;
+                    self.archive
+                        .topic_count(id.expect("trie selected"), &parsed)
+                        .map_err(|_| CoreError::Storage)?
+                        .saturating_add(hot_counts.get(&tid).copied().unwrap_or(0))
+                };
+                topics.push(TopicRow {
+                    id: tid,
+                    name,
+                    count,
+                    depth,
+                    has_children: trie.has_children(tid),
+                    expanded: self
+                        .visible
+                        .get(&id.expect("trie selected"))
+                        .is_some_and(|v| v.is_expanded(tid)),
+                });
+            }
+        }
+        let (messages, messages_truncated) = if let (Some(id), Some(topic)) = (id, topic) {
+            let page = self.history(id, topic, None, 200)?;
+            (page.messages, page.next.is_some())
+        } else if let Some(id) = id {
+            let mut rows = Vec::new();
+            if let Some(trie) = self.tries.get(&id) {
+                for (topic, mut meta) in self
+                    .archive
+                    .recent(id, 201)
+                    .map_err(|_| CoreError::Storage)?
+                {
+                    if let Some(tid) = trie.find(&topic) {
+                        meta.topic_id = tid;
+                        rows.push(meta);
+                    }
+                }
+            }
+            rows.sort_unstable_by_key(|m| std::cmp::Reverse((m.received_at, m.id)));
+            self.hot.visit_metadata(|m| {
+                if m.connection_id == id && m.payload_state != PayloadState::Archived {
+                    let index = rows
+                        .partition_point(|old| (old.received_at, old.id) > (m.received_at, m.id));
+                    if index <= 200 {
+                        rows.insert(index, m.clone());
+                        rows.truncate(201);
+                    }
+                }
+            });
+            rows.sort_unstable_by_key(|m| std::cmp::Reverse((m.received_at, m.id)));
+            let more = rows.len() > 200;
+            rows.truncate(200);
+            (rows, more)
+        } else {
+            (Vec::new(), false)
+        };
+        let message_topics = messages
+            .iter()
+            .filter_map(|message| {
+                self.tries
+                    .get(&message.connection_id)
+                    .and_then(|trie| trie.topic(message.topic_id))
+                    .map(|name| (message.topic_id, name))
+            })
+            .collect();
+        let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
+        Ok(Snapshot {
+            profiles,
+            connections,
+            topics,
+            topics_truncated,
+            messages,
+            messages_truncated,
+            message_topics,
+            hot_bytes: self.hot.hot_bytes(),
+            archive_bytes: sizes
+                .database
+                .saturating_add(sizes.wal)
+                .saturating_add(sizes.shm),
+            quota_level: {
+                let used = sizes
+                    .database
+                    .saturating_add(sizes.wal)
+                    .saturating_add(sizes.shm);
+                if used.saturating_mul(100) >= self.settings.archive_bytes.saturating_mul(95) {
+                    QuotaLevel::Critical
+                } else if used.saturating_mul(100) >= self.settings.archive_bytes.saturating_mul(80)
+                {
+                    QuotaLevel::Warning
+                } else {
+                    QuotaLevel::Normal
+                }
+            },
+            evicted_messages: self.evicted_messages,
+            degraded: self.degraded,
+        })
+    }
+    fn history(
+        &self,
+        id: ConnectionId,
+        topic_id: TopicId,
+        cursor: Option<&HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, CoreError> {
+        if limit == 0 || limit > 200 {
+            return Err(CoreError::Configuration);
+        }
+        let topic = self
+            .tries
+            .get(&id)
+            .and_then(|t| t.topic(topic_id))
+            .ok_or(CoreError::NotFound)?;
+        if topic.is_empty() {
+            return Ok(HistoryPage {
+                messages: Vec::new(),
+                next: None,
+            });
+        }
+        let topic = TopicName::new(topic).map_err(|_| CoreError::Storage)?;
+        let archive_cursor = cursor
+            .map(|c| {
+                let ns = c
+                    .received_at
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_err(|_| CoreError::Storage)?
+                    .as_nanos();
+                Ok::<_, CoreError>(archive_sqlite::repository::Cursor {
+                    received_at_ns: i64::try_from(ns).map_err(|_| CoreError::Storage)?,
+                    id: c.id,
+                })
+            })
+            .transpose()?;
+        let page = self
+            .archive
+            .query_page(id, &topic, topic_id, archive_cursor.as_ref(), limit + 1)
+            .map_err(|_| CoreError::Storage)?;
+        let mut all: Vec<MessageMeta> = page.messages.into_iter().map(|m| m.meta).collect();
+        all.sort_unstable_by_key(|m| std::cmp::Reverse((m.received_at, m.id)));
+        self.hot.visit_metadata(|meta| {
+            if meta.connection_id != id
+                || meta.topic_id != topic_id
+                || meta.payload_state == PayloadState::Archived
+            {
+                return;
+            }
+            if cursor.is_some_and(|c| (meta.received_at, meta.id) >= (c.received_at, c.id)) {
+                return;
+            }
+            let key = (meta.received_at, meta.id);
+            let index = all.partition_point(|m| (m.received_at, m.id) > key);
+            if index <= limit {
+                all.insert(index, meta.clone());
+                all.truncate(limit + 1);
+            }
+        });
+        all.sort_unstable_by_key(|m| std::cmp::Reverse((m.received_at, m.id)));
+        all.dedup_by_key(|m| m.id);
+        let more = all.len() > limit || page.next.is_some();
+        all.truncate(limit);
+        let next = if more {
+            all.last().map(|m| HistoryCursor {
+                received_at: m.received_at,
+                id: m.id,
+            })
+        } else {
+            None
+        };
+        Ok(HistoryPage {
+            messages: all,
+            next,
+        })
+    }
+    fn export_page(
+        &self,
+        id: ConnectionId,
+        topic: Option<TopicId>,
+        cursor: Option<&HistoryCursor>,
+    ) -> Result<Vec<(String, MessageMeta)>, CoreError> {
+        const LIMIT: usize = 100;
+        let trie = self.tries.get(&id).ok_or(CoreError::NotFound)?;
+        let archive_cursor = cursor
+            .map(|c| {
+                let ns = c
+                    .received_at
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_err(|_| CoreError::Storage)?
+                    .as_nanos();
+                Ok::<_, CoreError>(archive_sqlite::repository::Cursor {
+                    received_at_ns: i64::try_from(ns).map_err(|_| CoreError::Storage)?,
+                    id: c.id,
+                })
+            })
+            .transpose()?;
+        let mut rows: Vec<(String, MessageMeta)> = if let Some(tid) = topic {
+            let name = trie.topic(tid).ok_or(CoreError::NotFound)?;
+            if name.is_empty() {
+                return Ok(Vec::new());
+            }
+            let parsed = TopicName::new(name.clone()).map_err(|_| CoreError::Storage)?;
+            self.archive
+                .query_page(id, &parsed, tid, archive_cursor.as_ref(), LIMIT)
+                .map_err(|_| CoreError::Storage)?
+                .messages
+                .into_iter()
+                .map(|m| (name.clone(), m.meta))
+                .collect()
+        } else {
+            self.archive
+                .recent_before(id, archive_cursor.as_ref(), LIMIT)
+                .map_err(|_| CoreError::Storage)?
+                .into_iter()
+                .filter_map(|(name, mut meta)| {
+                    meta.topic_id = trie.find(&name)?;
+                    Some((name.as_str().to_owned(), meta))
+                })
+                .collect()
+        };
+        rows.sort_unstable_by_key(|(_, m)| std::cmp::Reverse((m.received_at, m.id)));
+        self.hot.visit_metadata(|m| {
+            if m.connection_id != id
+                || topic.is_some_and(|t| t != m.topic_id)
+                || m.payload_state == PayloadState::Archived
+                || cursor.is_some_and(|c| (m.received_at, m.id) >= (c.received_at, c.id))
+            {
+                return;
+            }
+            let Some(name) = trie.topic(m.topic_id) else {
+                return;
+            };
+            let index =
+                rows.partition_point(|(_, old)| (old.received_at, old.id) > (m.received_at, m.id));
+            if index < LIMIT {
+                rows.insert(index, (name, m.clone()));
+                rows.truncate(LIMIT);
+            }
+        });
+        Ok(rows)
+    }
+    fn restore(&mut self, id: ConnectionId) -> Result<(), CoreError> {
+        let mut after = None;
+        loop {
+            let page = self
+                .archive
+                .list_topics(id, after.as_deref(), 500)
+                .map_err(|_| CoreError::Storage)?;
+            if page.is_empty() {
+                break;
+            }
+            for topic in &page {
+                self.trie(id)?
+                    .ensure(topic)
+                    .map_err(|_| CoreError::Storage)?;
+            }
+            after = page.last().map(|t| t.as_str().to_owned());
+            if page.len() < 500 {
+                break;
+            }
+        }
+        let trie = self.trie(id)?;
+        let view = topic_engine::VisibleRowIndex::new(trie);
+        self.visible.insert(id, view);
+        Ok(())
+    }
+    fn connect(&mut self, id: ConnectionId) -> Result<(), CoreError> {
+        let profile = self
+            .config
+            .profile(id)
+            .map_err(|_| CoreError::Configuration)?
+            .ok_or(CoreError::NotFound)?;
+        if !self.tries.contains_key(&id) {
+            self.restore(id)?;
+        }
+        let vault = OsCredentialVault;
+        let password = profile
+            .password
+            .as_ref()
+            .map(|r| {
+                vault
+                    .get(r)
+                    .map_err(|_| CoreError::Credential)?
+                    .ok_or(CoreError::Credential)
+            })
+            .transpose()?;
+        let proxy_password = profile
+            .proxy
+            .as_ref()
+            .and_then(|p| p.password.as_ref())
+            .map(|r| {
+                vault
+                    .get(r)
+                    .map_err(|_| CoreError::Credential)?
+                    .ok_or(CoreError::Credential)
+            })
+            .transpose()?;
+        fn read(path: &Option<PathBuf>) -> Result<Option<Vec<u8>>, CoreError> {
+            path.as_ref()
+                .map(|p| {
+                    let mut file = std::fs::File::open(p).map_err(|_| CoreError::Credential)?;
+                    let mut buf = Vec::new();
+                    use std::io::Read;
+                    file.by_ref()
+                        .take(1024 * 1024 + 1)
+                        .read_to_end(&mut buf)
+                        .map_err(|_| CoreError::Credential)?;
+                    if buf.len() > 1024 * 1024 {
+                        return Err(CoreError::Credential);
+                    }
+                    Ok(buf)
+                })
+                .transpose()
+        }
+        let tls = match &profile.transport {
+            Transport::Tls { tls, .. } | Transport::SecureWebSocket { tls, .. } => Some(tls),
+            _ => None,
+        };
+        let secret = SecretConnectOptions {
+            password,
+            proxy_password,
+            ca_pem: read(&tls.and_then(|t| t.ca_certificate.clone()))?,
+            client_certificate_pem: read(&tls.and_then(|t| t.client_certificate.clone()))?,
+            client_key_pem: read(&tls.and_then(|t| t.client_key.clone()))?,
+        };
+        let max = usize::try_from(self.settings.max_payload_bytes)
+            .map_err(|_| CoreError::Configuration)?;
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let limits = session_manager::Limits {
+            commands: nz(64),
+            messages: nz(32),
+            payload_bytes: nz(max.saturating_mul(2)),
+            max_subscriptions: nz(1000),
+            max_payload_bytes: nz(max),
+            mqtt_requests: nz(64),
+            max_packet_bytes: nz(max + 65536),
+            retry_initial: Duration::from_secs(1),
+            retry_max: Duration::from_secs(30),
+        };
+        let subscriptions = self
+            .config
+            .subscriptions(id)
+            .map_err(|_| CoreError::Configuration)?;
+        let (handle, mut incoming) = {
+            let _guard = self.runtime.enter();
+            self.sessions
+                .start(profile, secret, limits, subscriptions)
+                .map_err(|_| CoreError::Connection)?
+        };
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.generations.insert(id, generation);
+        self.handles.insert(id, handle);
+        let sender = self.sender.clone();
+        self.runtime.spawn(async move {
+            while let Some(envelope) = incoming.recv().await {
+                let (tx, rx) = oneshot::channel();
+                let Some(sender) = sender.upgrade() else {
+                    break;
+                };
+                if sender
+                    .send(Request::Ingest(id, generation, envelope, tx))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                drop(sender);
+                match rx.await {
+                    Ok((true, envelope)) => {
+                        let _ = envelope.acknowledge().await;
+                    }
+                    Ok((false, envelope)) => envelope.reject(),
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(())
+    }
+    fn run(
+        &mut self,
+        mut rx: mpsc::Receiver<Request>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<(Reply<()>, Result<(), CoreError>)> {
+        loop {
+            let request = self.runtime.block_on(async {
+                tokio::select! { value=rx.recv()=>value, _=stop.changed()=>None }
+            });
+            let Some(request) = request else {
+                for h in self.handles.values() {
+                    h.stop();
+                }
+                let _ = self.flush_bounded();
+                return None;
+            };
+            match request {
+                Request::Profiles(tx) => {
+                    let _ = tx.send(self.config.profiles().map_err(|_| CoreError::Configuration));
+                }
+                Request::Upsert(mut p, password, tx) => {
+                    let result = (|| {
+                        if let Some(secret) = password.filter(|s| !s.is_empty()) {
+                            let reference = p.password.clone().unwrap_or_else(|| {
+                                CredentialReference(uuid::Uuid::new_v4().to_string())
+                            });
+                            OsCredentialVault
+                                .set(&reference, &secret)
+                                .map_err(|_| CoreError::Credential)?;
+                            p.password = Some(reference);
+                        } else if p.password.is_none() {
+                            p.password = self
+                                .config
+                                .profile(p.id)
+                                .map_err(|_| CoreError::Configuration)?
+                                .and_then(|old| old.password);
+                        }
+                        self.config
+                            .upsert_profile(&p)
+                            .map_err(|_| CoreError::Configuration)
+                    })();
+                    let _ = tx.send(result);
+                }
+                Request::Delete(id, tx) => {
+                    if self.export_slot.available_permits() == 0 {
+                        let _ = tx.send(Err(CoreError::Busy));
+                        continue;
+                    }
+                    self.generations.remove(&id);
+                    if self.handles.remove(&id).is_some() {
+                        let _ = self.runtime.block_on(self.sessions.stop(id));
+                    }
+                    let result = (|| {
+                        self.flush_all()?;
+                        self.config
+                            .delete_profile(id)
+                            .map_err(|_| CoreError::Configuration)?;
+                        self.hot
+                            .clear_connection(id)
+                            .map_err(|_| CoreError::Storage)?;
+                        self.tries.remove(&id);
+                        self.visible.remove(&id);
+                        self.dirty_views.remove(&id);
+                        self.received.remove(&id);
+                        Ok(())
+                    })();
+                    let _ = tx.send(result);
+                }
+                Request::Settings(tx) => {
+                    let _ = tx.send(Ok(self.settings.clone()));
+                }
+                Request::SetSettings(s, tx) => {
+                    let result = (|| {
+                        s.validate().map_err(|_| CoreError::Configuration)?;
+                        let replacement = HotStore::new(StoragePolicy {
+                            hot_bytes: usize::try_from(s.hot_bytes)
+                                .map_err(|_| CoreError::Configuration)?,
+                            hard_payload_bytes: usize::try_from(s.max_payload_bytes)
+                                .map_err(|_| CoreError::Configuration)?,
+                            metadata_count: usize::try_from(s.metadata_count)
+                                .map_err(|_| CoreError::Configuration)?,
+                            read_cache_bytes: usize::try_from(s.read_cache_bytes)
+                                .map_err(|_| CoreError::Configuration)?,
+                            archive_batch_count: 100,
+                            archive_batch_bytes: 4 * 1024 * 1024,
+                        })
+                        .map_err(|_| CoreError::Configuration)?;
+                        // Signal all sessions before waiting for each one, and
+                        // reject any relays queued by those generations.
+                        self.generations.clear();
+                        for handle in self.handles.values() {
+                            handle.stop();
+                        }
+                        let ids: Vec<_> = self.handles.drain().map(|(id, _)| id).collect();
+                        for id in ids {
+                            let _ = self.runtime.block_on(self.sessions.stop(id));
+                        }
+                        self.flush_all()?;
+                        self.config
+                            .set_settings(&s)
+                            .map_err(|_| CoreError::Configuration)?;
+                        self.hot = replacement;
+                        self.settings = s;
+                        Ok(())
+                    })();
+                    let _ = tx.send(result);
+                }
+                Request::Connect(id, tx) => {
+                    let result = self.connect(id);
+                    let _ = tx.send(result);
+                }
+                Request::Disconnect(id, tx) => {
+                    self.generations.remove(&id);
+                    let result = if self.handles.remove(&id).is_some() {
+                        // A missing manager entry means the actor has already stopped.
+                        let _ = self.runtime.block_on(self.sessions.stop(id));
+                        Ok(())
+                    } else {
+                        Err(CoreError::NotFound)
+                    };
+                    let _ = tx.send(result);
+                }
+                Request::Subscribe(id, sub, permit, tx) => {
+                    let result = (|| {
+                        let mut subscriptions = self
+                            .config
+                            .subscriptions(id)
+                            .map_err(|_| CoreError::Configuration)?;
+                        if subscriptions.len() >= crate::config::MAX_SUBSCRIPTIONS
+                            && !subscriptions.iter().any(|v| v.filter == sub.filter)
+                        {
+                            return Err(CoreError::Configuration);
+                        }
+                        subscriptions.retain(|v| v.filter != sub.filter);
+                        subscriptions.push(sub.clone());
+                        self.config
+                            .set_subscriptions(id, &subscriptions)
+                            .map_err(|_| CoreError::Configuration)?;
+                        Ok::<_, CoreError>(())
+                    })();
+                    if let Err(e) = result {
+                        let _ = tx.send(Err(e));
+                    } else if let Some(h) = self.handles.get(&id).cloned() {
+                        self.runtime.spawn(async move {
+                            let _permit = permit;
+                            let _ =
+                                tx.send(h.subscribe(sub).await.map_err(|_| CoreError::Connection));
+                        });
+                    } else {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+                Request::Unsubscribe(id, filter, permit, tx) => {
+                    let result = (|| {
+                        let mut subscriptions = self
+                            .config
+                            .subscriptions(id)
+                            .map_err(|_| CoreError::Configuration)?;
+                        subscriptions.retain(|v| v.filter != filter);
+                        self.config
+                            .set_subscriptions(id, &subscriptions)
+                            .map_err(|_| CoreError::Configuration)?;
+                        Ok::<_, CoreError>(())
+                    })();
+                    if let Err(e) = result {
+                        let _ = tx.send(Err(e));
+                    } else if let Some(h) = self.handles.get(&id).cloned() {
+                        self.runtime.spawn(async move {
+                            let _permit = permit;
+                            let _ = tx.send(
+                                h.unsubscribe(filter)
+                                    .await
+                                    .map_err(|_| CoreError::Connection),
+                            );
+                        });
+                    } else {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+                Request::Publish(id, topic, payload, qos, retain, permit, task_permit, tx) => {
+                    if let Some(h) = self.handles.get(&id).cloned() {
+                        self.runtime.spawn(async move {
+                            let _permit = permit;
+                            let _task_permit = task_permit;
+                            let _ = tx.send(
+                                h.publish(topic, payload, qos, retain)
+                                    .await
+                                    .map_err(|_| CoreError::Connection),
+                            );
+                        });
+                    } else {
+                        let _ = tx.send(Err(CoreError::NotFound));
+                    }
+                }
+                Request::Snapshot(id, topic, search, tx) => {
+                    if let Some(connection) = id
+                        && self.dirty_views.remove(&connection)
+                        && let Some(trie) = self.tries.get(&connection)
+                    {
+                        let view = self
+                            .visible
+                            .entry(connection)
+                            .or_insert_with(|| topic_engine::VisibleRowIndex::new(trie));
+                        if view.refresh(trie).is_err() {
+                            self.degraded = true;
+                        }
+                    }
+                    let result = if let Some(connection) = id {
+                        if !self.tries.contains_key(&connection) {
+                            self.restore(connection)
+                                .and_then(|_| self.snapshot(id, topic, &search))
+                        } else {
+                            self.snapshot(id, topic, &search)
+                        }
+                    } else {
+                        self.snapshot(id, topic, &search)
+                    };
+                    let _ = tx.send(result);
+                }
+                Request::Expand(id, topic, expanded, tx) => {
+                    if self.dirty_views.remove(&id)
+                        && let Some(trie) = self.tries.get(&id)
+                    {
+                        let view = self
+                            .visible
+                            .entry(id)
+                            .or_insert_with(|| topic_engine::VisibleRowIndex::new(trie));
+                        if view.refresh(trie).is_err() {
+                            self.degraded = true;
+                        }
+                    }
+                    let result = (|| {
+                        let trie = self.tries.get(&id).ok_or(CoreError::NotFound)?;
+                        let view = self
+                            .visible
+                            .entry(id)
+                            .or_insert_with(|| topic_engine::VisibleRowIndex::new(trie));
+                        if expanded {
+                            view.expand(trie, topic)
+                        } else {
+                            view.collapse(topic)
+                        }
+                        .map_err(|_| CoreError::NotFound)
+                    })();
+                    let _ = tx.send(result);
+                }
+                Request::History(id, topic, cursor, limit, tx) => {
+                    let result = self.history(id, topic, cursor.as_ref(), limit);
+                    let _ = tx.send(result);
+                }
+                Request::ExportPage(id, topic, cursor, tx) => {
+                    let result = if !self.tries.contains_key(&id) {
+                        self.restore(id)
+                            .and_then(|_| self.export_page(id, topic, cursor.as_ref()))
+                    } else {
+                        self.export_page(id, topic, cursor.as_ref())
+                    };
+                    let _ = tx.send(result);
+                }
+                Request::Payload(id, tx) => {
+                    let result = if let Some(bytes) = self
+                        .hot
+                        .hot_payload(id)
+                        .or_else(|| self.hot.cached_read(id))
+                    {
+                        Ok(PayloadLookup::Present(bytes))
+                    } else {
+                        self.archive.payload(id).map_err(|_| CoreError::Storage)
+                    };
+                    let _ = tx.send(result);
+                }
+                Request::Ingest(id, generation, envelope, tx) => {
+                    let result = if self.generations.get(&id) == Some(&generation) {
+                        self.ingest(id, envelope)
+                    } else {
+                        (false, envelope)
+                    };
+                    let _ = tx.send(result);
+                }
+                Request::Clear(id, tx) => {
+                    if self.export_slot.available_permits() == 0 {
+                        let _ = tx.send(Err(CoreError::Busy));
+                        continue;
+                    }
+                    let result = self
+                        .archive
+                        .clear_connection(id)
+                        .map_err(|_| CoreError::Storage)
+                        .and_then(|_| {
+                            self.hot
+                                .clear_connection(id)
+                                .map(|_| ())
+                                .map_err(|_| CoreError::Storage)
+                        });
+                    if result.is_ok() {
+                        self.tries.remove(&id);
+                        self.visible.remove(&id);
+                        self.dirty_views.remove(&id);
+                    }
+                    let _ = tx.send(result);
+                }
+                Request::Flush(tx) => {
+                    let result = self.flush_all();
+                    let _ = tx.send(result);
+                }
+                Request::Shutdown(tx) => {
+                    for h in self.handles.values() {
+                        h.stop();
+                    }
+                    let result = self.flush_bounded();
+                    return Some((tx, result));
+                }
+            }
+        }
+    }
+}
+
+fn export_file(
+    handle: &CoreHandle,
+    connection: ConnectionId,
+    topic: Option<TopicId>,
+    destination: PathBuf,
+    format: ExportFormat,
+    result: &Reply<ExportStats>,
+) -> Result<ExportStats, CoreError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::io::{BufWriter, Write};
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|_| CoreError::Export)?;
+    let mut writer = BufWriter::new(file);
+    let mut stats = ExportStats {
+        messages: 0,
+        bytes: 0,
+    };
+    if matches!(format, ExportFormat::Csv) {
+        let header = b"id,topic,received_at_ns,qos,retain,dup,payload_len,payload_base64\n";
+        writer.write_all(header).map_err(|_| CoreError::Export)?;
+        stats.bytes = header.len() as u64;
+    }
+    let mut cursor: Option<HistoryCursor> = None;
+    // A maximum cursor excludes messages recorded after the export starts.
+    let cutoff = HistoryCursor {
+        received_at: SystemTime::now(),
+        id: MessageId(uuid::Uuid::from_u128(u128::MAX)),
+    };
+    loop {
+        if result.is_closed() {
+            return Err(CoreError::Export);
+        }
+        let (tx, rx) = oneshot::channel();
+        handle.send(Request::ExportPage(
+            connection,
+            topic,
+            Some(cursor.clone().unwrap_or_else(|| cutoff.clone())),
+            tx,
+        ))?;
+        let rows = futures_lite::future::block_on(rx).map_err(|_| CoreError::Stopped)??;
+        if rows.is_empty() {
+            break;
+        }
+        for (name, meta) in rows {
+            if result.is_closed() {
+                return Err(CoreError::Export);
+            }
+            let payload = match futures_lite::future::block_on(handle.payload(meta.id))? {
+                PayloadLookup::Present(bytes) => bytes,
+                _ => return Err(CoreError::Export),
+            };
+            let encoded = STANDARD.encode(&payload);
+            let timestamp = meta
+                .received_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|_| CoreError::Export)?
+                .as_nanos();
+            let qos = match meta.qos {
+                QoS::AtMostOnce => 0,
+                QoS::AtLeastOnce => 1,
+                QoS::ExactlyOnce => 2,
+            };
+            let line = match format {
+                ExportFormat::Jsonl => {
+                    let mut text=serde_json::to_string(&serde_json::json!({"id":meta.id.0.to_string(),"topic":name,"received_at_ns":timestamp.to_string(),"qos":qos,"retain":meta.retain,"dup":meta.duplicate,"payload_len":meta.payload_len,"payload_base64":encoded,"properties":meta.properties})).map_err(|_|CoreError::Export)?;
+                    text.push('\n');
+                    text
+                }
+                ExportFormat::Csv => {
+                    let field = |v: &str| format!("\"{}\"", v.replace('\"', "\"\""));
+                    format!(
+                        "{},{},{},{},{},{},{},{}\n",
+                        field(&meta.id.0.to_string()),
+                        field(&name),
+                        timestamp,
+                        qos,
+                        meta.retain,
+                        meta.duplicate,
+                        meta.payload_len,
+                        field(&encoded)
+                    )
+                }
+            };
+            writer
+                .write_all(line.as_bytes())
+                .map_err(|_| CoreError::Export)?;
+            stats.bytes = stats
+                .bytes
+                .checked_add(line.len() as u64)
+                .ok_or(CoreError::Export)?;
+            stats.messages = stats.messages.checked_add(1).ok_or(CoreError::Export)?;
+            cursor = Some(HistoryCursor {
+                received_at: meta.received_at,
+                id: meta.id,
+            });
+        }
+    }
+    writer.flush().map_err(|_| CoreError::Export)?;
+    Ok(stats)
+}

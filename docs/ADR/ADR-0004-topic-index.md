@@ -18,4 +18,4 @@ Use a trie and segment interner with stable IDs, an independent expansion set an
 
 Verify MQTT wildcard and $ topic semantics, empty levels, Unicode, stable IDs and interner reuse with unit/property tests; benchmark 100K topics and visible rows.
 
-No validation result is claimed by this record. Update this ADR and [SPEC](../SPEC.md) together when evidence changes the decision.
+A Windows local run passed seven topic-engine tests, including generated filter cases, limit rejection and 100,000 topic search; [the synthetic benchmark](../benchmarks/2026-11-16-windows-topics.md) records one release-mode run and its limits. Broader platform, workload, memory and UI validation remains pending; this decision remains Proposed. Update this ADR and [SPEC](../SPEC.md) together when evidence changes the decision.

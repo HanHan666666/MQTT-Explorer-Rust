@@ -1,0 +1,503 @@
+//! Blocking configuration and credential interfaces. Keep calls off UI and async worker threads.
+use domain::{ConnectionId, ConnectionProfile, CredentialReference, Subscription, Transport};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use thiserror::Error;
+
+const MIB: u64 = 1024 * 1024;
+const MAX_PROFILES: i64 = 10_000;
+pub(crate) const MAX_SUBSCRIPTIONS: usize = 1_000;
+const MAX_JSON_BYTES: usize = 64 * 1024;
+
+// Cap serialization while it is written, rather than allocating an oversized JSON string.
+fn bounded_json<T: Serialize>(value: &T) -> Result<String, ConfigError> {
+    struct Writer(Vec<u8>);
+    impl std::io::Write for Writer {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if data.len() > MAX_JSON_BYTES.saturating_sub(self.0.len()) {
+                return Err(std::io::Error::other("configuration limit"));
+            }
+            self.0.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = Writer(Vec::new());
+    serde_json::to_writer(&mut writer, value).map_err(|e| {
+        if e.is_io() {
+            ConfigError::Limit
+        } else {
+            ConfigError::Data(e)
+        }
+    })?;
+    String::from_utf8(writer.0).map_err(|_| ConfigError::Limit)
+}
+fn bounded_parse<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, ConfigError> {
+    if value.len() > MAX_JSON_BYTES {
+        return Err(ConfigError::Limit);
+    }
+    Ok(serde_json::from_str(value)?)
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("configuration database error")]
+    Database(#[source] rusqlite::Error),
+    #[error("configuration data is invalid")]
+    Data(#[source] serde_json::Error),
+    #[error("unsupported configuration schema version {0}")]
+    SchemaVersion(i64),
+    #[error("invalid settings: {0}")]
+    Settings(&'static str),
+    #[error("invalid WebSocket URL or inline user information")]
+    WebSocketUrl,
+    #[error("configuration limit exceeded")]
+    Limit,
+    #[error("connection profile not found")]
+    ProfileNotFound,
+}
+impl From<rusqlite::Error> for ConfigError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Database(value)
+    }
+}
+impl From<serde_json::Error> for ConfigError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Data(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppSettings {
+    pub hot_bytes: u64,
+    pub archive_bytes: u64,
+    pub max_payload_bytes: u64,
+    pub metadata_count: u64,
+    pub read_cache_bytes: u64,
+    pub theme: ThemeMode,
+}
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            hot_bytes: 256 * MIB,
+            archive_bytes: 2 * 1024 * MIB,
+            max_payload_bytes: 16 * MIB,
+            metadata_count: 1_000_000,
+            read_cache_bytes: 32 * MIB,
+            theme: ThemeMode::System,
+        }
+    }
+}
+impl AppSettings {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_payload_bytes == 0 || self.max_payload_bytes > 16 * MIB {
+            return Err(ConfigError::Settings(
+                "payload limit must be 1 byte to 16 MiB",
+            ));
+        }
+        if self.hot_bytes < self.max_payload_bytes || self.hot_bytes > i64::MAX as u64 {
+            return Err(ConfigError::Settings(
+                "hot budget must cover one maximum payload",
+            ));
+        }
+        if self.archive_bytes == 0 || self.archive_bytes > i64::MAX as u64 {
+            return Err(ConfigError::Settings("archive budget out of range"));
+        }
+        if self.metadata_count == 0 || self.metadata_count > 1_000_000 {
+            return Err(ConfigError::Settings("metadata count out of range"));
+        }
+        if self.read_cache_bytes == 0 || self.read_cache_bytes > i64::MAX as u64 {
+            return Err(ConfigError::Settings("read cache budget out of range"));
+        }
+        Ok(())
+    }
+}
+fn validate_profile(profile: &ConnectionProfile) -> Result<(), ConfigError> {
+    let (text, expected) = match &profile.transport {
+        Transport::WebSocket { url } => (url, "ws"),
+        Transport::SecureWebSocket { url, .. } => (url, "wss"),
+        _ => return Ok(()),
+    };
+    if text.len() > MAX_JSON_BYTES {
+        return Err(ConfigError::Limit);
+    }
+    let url = url::Url::parse(text).map_err(|_| ConfigError::WebSocketUrl)?;
+    if url.scheme() != expected
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(ConfigError::WebSocketUrl);
+    }
+    Ok(())
+}
+/// Uses a separate SQLite configuration database, not the message archive.
+pub struct ConfigStore {
+    connection: Connection,
+}
+impl ConfigStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let mut connection = Connection::open(path)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > 1 {
+            return Err(ConfigError::SchemaVersion(version));
+        }
+        if version == 0 {
+            let transaction = connection.transaction()?;
+            transaction.execute_batch("CREATE TABLE profiles(id TEXT PRIMARY KEY NOT NULL, json TEXT NOT NULL); CREATE TABLE subscriptions(profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, filter TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(profile_id,filter)); CREATE TABLE settings(id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL); PRAGMA user_version=1;")?;
+            transaction.commit()?;
+        }
+        Ok(Self { connection })
+    }
+    pub fn upsert_profile(&mut self, profile: &ConnectionProfile) -> Result<(), ConfigError> {
+        validate_profile(profile)?;
+        let json = bounded_json(profile)?;
+        let tx = self.connection.transaction()?;
+        let existing_bytes: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(length(CAST(json AS BLOB))),0) FROM profiles WHERE id <> ?1",
+            [profile.id.0.to_string()],
+            |r| r.get(0),
+        )?;
+        if usize::try_from(existing_bytes)
+            .ok()
+            .and_then(|n| n.checked_add(json.len()))
+            .is_none_or(|n| n > MAX_JSON_BYTES * 16)
+        {
+            return Err(ConfigError::Limit);
+        }
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM profiles WHERE id=?1)",
+            [profile.id.0.to_string()],
+            |r| r.get(0),
+        )?;
+        if !exists && count >= MAX_PROFILES {
+            return Err(ConfigError::Limit);
+        }
+        tx.execute("INSERT INTO profiles(id,json) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET json=excluded.json", params![profile.id.0.to_string(), json])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn profile(&self, id: ConnectionId) -> Result<Option<ConnectionProfile>, ConfigError> {
+        let json: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT json FROM profiles WHERE id=?1",
+                [id.0.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|s| {
+            let value = bounded_parse(&s)?;
+            validate_profile(&value)?;
+            Ok(value)
+        })
+        .transpose()
+    }
+    pub fn profiles(&self) -> Result<Vec<ConnectionProfile>, ConfigError> {
+        let mut stmt = self
+            .connection
+            .prepare("SELECT json FROM profiles ORDER BY id LIMIT ?1")?;
+        let rows = stmt.query_map([MAX_PROFILES], |r| r.get::<_, String>(0))?;
+        let mut profiles = Vec::new();
+        let mut total = 0usize;
+        for row in rows {
+            let json = row?;
+            total = total.checked_add(json.len()).ok_or(ConfigError::Limit)?;
+            if total > MAX_JSON_BYTES * 16 {
+                return Err(ConfigError::Limit);
+            }
+            let profile = bounded_parse(&json)?;
+            validate_profile(&profile)?;
+            profiles.push(profile);
+        }
+        Ok(profiles)
+    }
+    pub fn delete_profile(&mut self, id: ConnectionId) -> Result<bool, ConfigError> {
+        Ok(self
+            .connection
+            .execute("DELETE FROM profiles WHERE id=?1", [id.0.to_string()])?
+            != 0)
+    }
+    pub fn set_subscriptions(
+        &mut self,
+        id: ConnectionId,
+        subscriptions: &[Subscription],
+    ) -> Result<(), ConfigError> {
+        if subscriptions.len() > MAX_SUBSCRIPTIONS {
+            return Err(ConfigError::Limit);
+        }
+        let mut encoded = Vec::with_capacity(subscriptions.len());
+        let mut total = 0usize;
+        for sub in subscriptions {
+            let json = bounded_json(sub)?;
+            total = total.checked_add(json.len()).ok_or(ConfigError::Limit)?;
+            if total > MAX_JSON_BYTES {
+                return Err(ConfigError::Limit);
+            }
+            encoded.push(json);
+        }
+        let tx = self.connection.transaction()?;
+        let id = id.0.to_string();
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM profiles WHERE id=?1)",
+            [&id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(ConfigError::ProfileNotFound);
+        }
+        tx.execute("DELETE FROM subscriptions WHERE profile_id=?1", [&id])?;
+        for (sub, json) in subscriptions.iter().zip(encoded) {
+            tx.execute(
+                "INSERT INTO subscriptions(profile_id,filter,json) VALUES (?1,?2,?3)",
+                params![id, sub.filter.as_str(), json],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn subscriptions(&self, id: ConnectionId) -> Result<Vec<Subscription>, ConfigError> {
+        let mut stmt = self.connection.prepare(
+            "SELECT json FROM subscriptions WHERE profile_id=?1 ORDER BY filter LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![id.0.to_string(), (MAX_SUBSCRIPTIONS + 1) as i64],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut result = Vec::new();
+        let mut total = 0usize;
+        for row in rows {
+            if result.len() == MAX_SUBSCRIPTIONS {
+                return Err(ConfigError::Limit);
+            }
+            let json = row?;
+            total = total.checked_add(json.len()).ok_or(ConfigError::Limit)?;
+            if total > MAX_JSON_BYTES {
+                return Err(ConfigError::Limit);
+            }
+            result.push(bounded_parse(&json)?);
+        }
+        Ok(result)
+    }
+    pub fn settings(&self) -> Result<AppSettings, ConfigError> {
+        let json: Option<String> = self
+            .connection
+            .query_row("SELECT json FROM settings WHERE id=1", [], |r| r.get(0))
+            .optional()?;
+        let settings: AppSettings = match json {
+            Some(s) => bounded_parse(&s)?,
+            None => AppSettings::default(),
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+    pub fn set_settings(&mut self, settings: &AppSettings) -> Result<(), ConfigError> {
+        settings.validate()?;
+        self.connection.execute("INSERT INTO settings(id,json) VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET json=excluded.json", [bounded_json(settings)?])?;
+        Ok(())
+    }
+}
+
+/// Errors deliberately omit backend details, which might contain sensitive data.
+#[derive(Debug, Error)]
+#[error("credential store operation failed")]
+pub struct VaultError;
+pub trait CredentialVault: Send + Sync {
+    fn set(&self, reference: &CredentialReference, secret: &str) -> Result<(), VaultError>;
+    fn get(&self, reference: &CredentialReference) -> Result<Option<String>, VaultError>;
+    fn delete(&self, reference: &CredentialReference) -> Result<(), VaultError>;
+}
+/// Platform credential store under a fixed service namespace.
+pub struct OsCredentialVault;
+impl OsCredentialVault {
+    fn entry(reference: &CredentialReference) -> Result<keyring::Entry, VaultError> {
+        keyring::Entry::new("mqtt-explorer-next", &reference.0).map_err(|_| VaultError)
+    }
+}
+impl CredentialVault for OsCredentialVault {
+    fn set(&self, reference: &CredentialReference, secret: &str) -> Result<(), VaultError> {
+        Self::entry(reference)?
+            .set_password(secret)
+            .map_err(|_| VaultError)
+    }
+    fn get(&self, reference: &CredentialReference) -> Result<Option<String>, VaultError> {
+        match Self::entry(reference)?.get_password() {
+            Ok(s) => Ok(Some(s)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(VaultError),
+        }
+    }
+    fn delete(&self, reference: &CredentialReference) -> Result<(), VaultError> {
+        match Self::entry(reference)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(VaultError),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::{ProtocolVersion, QoS, TopicFilter};
+    use std::{collections::HashMap, sync::Mutex};
+
+    #[derive(Default)]
+    struct MockVault(Mutex<HashMap<String, String>>);
+    impl CredentialVault for MockVault {
+        fn set(&self, reference: &CredentialReference, secret: &str) -> Result<(), VaultError> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(reference.0.clone(), secret.to_owned());
+            Ok(())
+        }
+        fn get(&self, reference: &CredentialReference) -> Result<Option<String>, VaultError> {
+            Ok(self.0.lock().unwrap().get(&reference.0).cloned())
+        }
+        fn delete(&self, reference: &CredentialReference) -> Result<(), VaultError> {
+            self.0.lock().unwrap().remove(&reference.0);
+            Ok(())
+        }
+    }
+    fn profile() -> ConnectionProfile {
+        ConnectionProfile {
+            id: ConnectionId::new(),
+            name: "local".into(),
+            protocol: ProtocolVersion::V5,
+            client_id: "client".into(),
+            transport: Transport::WebSocket {
+                url: "ws://localhost:8080/mqtt".into(),
+            },
+            username: Some("user".into()),
+            password: Some(CredentialReference("profile-password-reference".into())),
+            proxy: None,
+            keep_alive_seconds: 30,
+            clean_start: true,
+            session_expiry_seconds: None,
+        }
+    }
+    #[test]
+    fn profile_subscription_settings_and_mock_vault_round_trip() {
+        let path = std::env::temp_dir().join(format!("mqtt-config-{}.db", uuid::Uuid::new_v4()));
+        let p = profile();
+        let reference = p.password.as_ref().unwrap();
+        let vault = MockVault::default();
+        let secret = "sensitive-fixture-value-not-a-reference";
+        vault.set(reference, secret).unwrap();
+        {
+            let mut store = ConfigStore::open(&path).unwrap();
+            store.upsert_profile(&p).unwrap();
+            let sub = Subscription {
+                filter: TopicFilter::new("a/+").unwrap(),
+                qos: QoS::AtLeastOnce,
+            };
+            store
+                .set_subscriptions(p.id, std::slice::from_ref(&sub))
+                .unwrap();
+            let settings = AppSettings {
+                theme: ThemeMode::Dark,
+                ..Default::default()
+            };
+            store.set_settings(&settings).unwrap();
+            assert_eq!(store.profile(p.id).unwrap(), Some(p.clone()));
+            assert_eq!(store.profiles().unwrap(), vec![p.clone()]);
+            assert_eq!(store.subscriptions(p.id).unwrap(), vec![sub]);
+            assert_eq!(store.settings().unwrap(), settings);
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+        );
+        let mut store = ConfigStore::open(&path).unwrap();
+        assert_eq!(vault.get(reference).unwrap().as_deref(), Some(secret));
+        assert!(store.delete_profile(p.id).unwrap());
+        assert!(store.subscriptions(p.id).unwrap().is_empty());
+        vault.delete(reference).unwrap();
+        assert_eq!(vault.get(reference).unwrap(), None);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn invalid_settings_and_websocket_credentials_are_rejected() {
+        let mut store = ConfigStore::open(":memory:").unwrap();
+        let settings = AppSettings {
+            hot_bytes: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.set_settings(&settings),
+            Err(ConfigError::Settings(_))
+        ));
+        assert_eq!(store.settings().unwrap(), AppSettings::default());
+        let mut p = profile();
+        p.transport = Transport::WebSocket {
+            url: "ws://user:secret@localhost/mqtt".into(),
+        };
+        assert!(matches!(
+            store.upsert_profile(&p),
+            Err(ConfigError::WebSocketUrl)
+        ));
+        assert!(store.profiles().unwrap().is_empty());
+    }
+    #[test]
+    fn future_schema_is_rejected() {
+        let path =
+            std::env::temp_dir().join(format!("mqtt-config-future-{}.db", uuid::Uuid::new_v4()));
+        {
+            let db = Connection::open(&path).unwrap();
+            db.pragma_update(None, "user_version", 2).unwrap();
+        }
+        assert!(matches!(
+            ConfigStore::open(&path),
+            Err(ConfigError::SchemaVersion(2))
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn oversized_profile_and_subscription_set_leave_previous_values_unchanged() {
+        let mut store = ConfigStore::open(":memory:").unwrap();
+        let mut p = profile();
+        store.upsert_profile(&p).unwrap();
+        let original = p.clone();
+        p.name = "x".repeat(MAX_JSON_BYTES);
+        assert!(matches!(store.upsert_profile(&p), Err(ConfigError::Limit)));
+        assert_eq!(store.profile(p.id).unwrap(), Some(original));
+        let old = Subscription {
+            filter: TopicFilter::new("a").unwrap(),
+            qos: QoS::AtMostOnce,
+        };
+        store
+            .set_subscriptions(p.id, std::slice::from_ref(&old))
+            .unwrap();
+        let huge = Subscription {
+            filter: TopicFilter::new("a".repeat(60_000)).unwrap(),
+            qos: QoS::AtMostOnce,
+        };
+        assert!(matches!(
+            store.set_subscriptions(p.id, &[huge.clone(), huge]),
+            Err(ConfigError::Limit)
+        ));
+        assert_eq!(store.subscriptions(p.id).unwrap(), vec![old]);
+        let invalid = AppSettings {
+            metadata_count: 1_000_001,
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.set_settings(&invalid),
+            Err(ConfigError::Settings(_))
+        ));
+    }
+}
