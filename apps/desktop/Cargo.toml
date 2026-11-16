@@ -1,0 +1,8 @@
+[package]
+name = "desktop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+ui-gpui = { path = "../../crates/ui-gpui" }

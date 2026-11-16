@@ -1,0 +1,18 @@
+# Phase 0 build feasibility only; this does not exercise a graphical session.
+# The tag follows the repository's pinned Rust toolchain.
+FROM rust:1.98.1-bookworm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libasound2-dev libfontconfig1-dev libfreetype-dev libxkbcommon-x11-dev \
+    libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-xcb-dev \
+    libssl-dev libclang-dev libvulkan-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY apps/ apps/
+COPY crates/ crates/
+
+# The image owns its target directory; it never writes to the host checkout.
+ENV CARGO_TARGET_DIR=/tmp/linux-check-target
+RUN cargo check --locked -p desktop --all-targets -j 4

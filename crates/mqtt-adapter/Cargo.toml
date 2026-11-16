@@ -1,0 +1,16 @@
+[package]
+name = "mqtt-adapter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mqtt311.workspace = true
+mqtt5.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

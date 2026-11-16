@@ -1,0 +1,51 @@
+name: Desktop validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig1-dev libfreetype-dev libxkbcommon-x11-dev libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-xcb-dev libssl-dev libclang-dev libvulkan-dev mesa-vulkan-drivers xvfb xauth dbus-x11 fonts-dejavu-core
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace
+      - name: Build desktop
+        run: cargo build --locked -p desktop
+      - name: Native startup smoke test
+        timeout-minutes: 2
+        if: runner.os != 'Linux'
+        run: cargo run --locked -p desktop -- --smoke-test
+      - name: Native startup smoke test under X11
+        timeout-minutes: 2
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p /tmp/mqtt-explorer-runtime
+          chmod 700 /tmp/mqtt-explorer-runtime
+          XDG_RUNTIME_DIR=/tmp/mqtt-explorer-runtime dbus-run-session -- xvfb-run -a timeout 30 cargo run --locked -p desktop -- --smoke-test
+      - name: SQLite batch probe
+        run: cargo run --locked -p archive-sqlite --bin archive-bench -- ci-archive.db 10000 1024 250
