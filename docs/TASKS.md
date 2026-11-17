@@ -167,4 +167,6 @@ The later telemetry-alpha Windows release archive includes profile deletion and 
 
 The compact Publish composer now leads the right column, with MQTT 5 properties and Saved subscriptions folded by default. A Linux software-OpenGL Xvfb capture visually confirmed the toolbar, 60/40 split and stacked panels; the container Vulkan path remains black even for a minimal render probe and is recorded as an environment limitation.
 
+The final alpha package was rebuilt after these UI and recovery changes and passed Windows startup smoke. The project remains a functional alpha: cross-platform installation, physical Linux GPU/Wayland, macOS, full accessibility/input, endurance, licensing and installer gates are still open.
+
 Gate: all P0 acceptance cases pass, performance report is reproducible and known limitations are public. See [final acceptance](SPEC.md#phases-and-final-acceptance).
