@@ -89,6 +89,7 @@ Completed subtasks:
 - [x] Pass controlled broker and transport probes, and application-core MQTT 3.1.1/5.0 TCP ingest, archive and reopen workflows. See [validation](VALIDATION.md).
 - [x] Deliver a configured Last Will after transport closure against the controlled local broker using both MQTT 3.1.1 and 5.0.
 - [x] Increase the bounded inbound queue and archive batch within existing byte and repository limits; complete one short local 10,000/s, 128-byte release probe. The 1 KiB run failed, and sustained multi-scenario performance remains open.
+- [x] Expose bounded queue and archive batch metrics. A 1 KiB short run at a 64 KiB hot budget saturated the queue and reset; a separate 1 MiB hot-budget run completed at about 9,954/s actual offered rate with a queue peak of 843/1,024. See [the budget comparison](benchmarks/2026-11-17-core-budget-probe.md); endurance remains open.
 
 MQTT 5 Will properties, durable MQTT recovery and comprehensive broker interoperability and overload recovery remain open.
 
@@ -106,6 +107,7 @@ Completed subtasks:
 
 - [x] Implement bounded hot storage, a SQLite archive, post-commit release, cold reads and history paging through the application core.
 - [x] Exercise archive round trips, quota eviction and visible storage degradation in tests.
+- [x] Verify failed-batch rollback after reopen, future-schema preservation, and deletion of one profile's committed archive without affecting another profile.
 - [x] Check six local databases after the 2026-11-16 host power loss: integrity checks returned `ok` and foreign-key checks reported no errors. This observation does not replace systematic crash recovery tests.
 
 Physical DB/WAL quota is a soft target and can be exceeded transiently; exhaustive fault, recovery and sustained-load tests remain open. See [validation](VALIDATION.md).

@@ -95,19 +95,25 @@ async fn main() -> Result<()> {
 
 async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 5 {
-        return Err("usage: core-probe <new-data-directory> <seconds:1-60> <messages-per-second:1-10000> <payload-bytes:1-65536>".into());
+    if args.len() != 5 && args.len() != 6 {
+        return Err("usage: core-probe <new-data-directory> <seconds:1-60> <messages-per-second:1-10000> <payload-bytes:1-65536> [hot-budget-bytes:65536-268435456]".into());
     }
     let dir = PathBuf::from(&args[1]);
     let seconds: u64 = args[2].parse()?;
     let rate: u64 = args[3].parse()?;
     let payload_bytes: u64 = args[4].parse()?;
+    let hot_bytes = if args.len() == 6 {
+        args[5].parse::<u64>()?
+    } else {
+        (payload_bytes * 8).max(64 * 1024)
+    };
     if !(1..=60).contains(&seconds)
         || !(1..=10_000).contains(&rate)
         || !(1..=65_536).contains(&payload_bytes)
+        || !(64 * 1024..=256 * 1024 * 1024).contains(&hot_bytes)
         || seconds * rate * payload_bytes > MAX_LOGICAL_BYTES
     {
-        return Err("limits: seconds 1..60, rate 1..10000, payload 1..65536, total logical payload <=128 MiB".into());
+        return Err("limits: seconds 1..60, rate 1..10000, payload 1..65536, hot budget 64 KiB..256 MiB, total logical payload <=128 MiB".into());
     }
     // Refuse existing paths to avoid altering or deleting any user data.
     std::fs::create_dir(&dir)?;
@@ -160,7 +166,7 @@ async fn run() -> Result<()> {
     });
     let core = CoreHandle::open(dir.clone())?;
     core.set_settings(AppSettings {
-        hot_bytes: (payload_bytes * 8).max(64 * 1024),
+        hot_bytes,
         max_payload_bytes: payload_bytes,
         archive_bytes: 256 * 1024 * 1024,
         metadata_count: 100_000,
@@ -232,6 +238,7 @@ async fn run() -> Result<()> {
         serde_json::to_string_pretty(&json!({
             "fixture": "loopback MQTT 3.1.1 QoS 0", "requested_seconds": seconds,
             "requested_messages_per_second": rate, "payload_bytes": payload_bytes,
+            "hot_budget_bytes": hot_bytes,
             "sent_messages": sent, "send_seconds": send_seconds,
             "actual_send_messages_per_second": sent.zip(send_seconds).map(|(count, seconds)| count as f64 / seconds),
             "fixture_error": fixture_error,
