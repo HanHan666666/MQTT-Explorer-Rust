@@ -169,6 +169,50 @@ async fn deleting_profile_removes_its_committed_archive_and_keeps_other_profiles
 }
 
 #[tokio::test]
+async fn decoding_retained_tombstone_reports_expired_payload() {
+    let path = temp_path();
+    std::fs::create_dir_all(&path).unwrap();
+    let connection = profile();
+    let message = MessageId::new();
+    {
+        let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
+        archive
+            .append_batch(&[ArchiveRecord {
+                topic: TopicName::new("retention/check").unwrap(),
+                meta: MessageMeta {
+                    id: message,
+                    connection_id: connection.id,
+                    topic_id: TopicId(1),
+                    received_at: SystemTime::now(),
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    duplicate: false,
+                    payload_len: 1,
+                    properties: None,
+                    payload_state: PayloadState::PendingArchive,
+                },
+                payload: Bytes::from_static(b"x"),
+            }])
+            .unwrap();
+        archive
+            .prune(archive_sqlite::repository::RetentionPolicy {
+                max_logical_bytes: Some(0),
+                max_messages: None,
+                before: None,
+                max_tombstones: 10,
+            })
+            .unwrap();
+    }
+    let core = CoreHandle::open(path.clone()).unwrap();
+    assert!(matches!(
+        core.decode(message, app_core::Format::Utf8).await,
+        Err(app_core::CoreError::PayloadExpired)
+    ));
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn idle_topic_indexes_are_reclaimed_for_other_profiles() {
     let path = temp_path();
     let core = CoreHandle::open(path.clone()).unwrap();

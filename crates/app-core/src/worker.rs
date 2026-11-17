@@ -34,6 +34,8 @@ pub enum CoreError {
     Credential,
     #[error("item not found")]
     NotFound,
+    #[error("payload expired from local archive retention")]
+    PayloadExpired,
     #[error("decoder operation failed")]
     Decode,
     #[error("export failed; a partial file may remain")]
@@ -478,7 +480,8 @@ impl CoreHandle {
             .map_err(|_| CoreError::Busy)?;
         let data = match self.payload(id).await? {
             PayloadLookup::Present(b) => b,
-            _ => return Err(CoreError::NotFound),
+            PayloadLookup::Expired => return Err(CoreError::PayloadExpired),
+            PayloadLookup::Unknown => return Err(CoreError::NotFound),
         };
         let pool = self.decoder.clone();
         {
