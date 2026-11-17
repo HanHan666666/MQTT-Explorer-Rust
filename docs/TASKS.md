@@ -56,8 +56,8 @@ Completed subtasks:
 
 - [x] Establish the current Cargo workspace and pinned toolchain and dependency lockfile.
 - [x] Configure a three-platform CI workflow for fmt, clippy and tests; hosted execution remains unverified.
-- [x] Run Linux workspace tests and, on the current source, check all desktop targets, pass workspace Clippy, link the desktop and complete a headless X11/Mesa/D-Bus startup smoke test on 2026-11-16.
-- [x] Pass Windows workspace tests (58), formatting, Clippy and native startup on the current code.
+- [x] Run Linux workspace tests and check desktop targets, pass workspace Clippy, link the desktop and complete a headless X11/Mesa/D-Bus startup smoke test on 2026-11-16. These checks preceded the Will, properties and binary-input changes.
+- [x] Pass Windows workspace tests (65) and Clippy on the feature snapshot; formatting and native startup passed on an earlier snapshot.
 
 Gate: shell application builds, starts and passes tests on all three platforms.
 
@@ -87,8 +87,9 @@ Completed subtasks:
 
 - [x] Implement both protocol adapters, bounded per-profile session actors, reconnect behavior, subscribe, unsubscribe and publish commands.
 - [x] Pass controlled broker and transport probes, and application-core MQTT 3.1.1/5.0 TCP ingest, archive and reopen workflows. See [validation](VALIDATION.md).
+- [x] Deliver a configured Last Will after transport closure against the controlled local broker using both MQTT 3.1.1 and 5.0.
 
-Will, durable MQTT recovery and comprehensive broker interoperability and overload recovery remain open.
+MQTT 5 Will properties, durable MQTT recovery and comprehensive broker interoperability and overload recovery remain open.
 
 Gate: automated tests connect, exchange messages and recover without UI.
 
@@ -122,6 +123,7 @@ Completed subtasks:
 - [x] Integrate on-demand bounded payload decoding, profiles, settings, session commands, topic snapshots, history, search, archive and export through the application core.
 - [x] Test core workflows without a caller-owned Tokio runtime, with new arrivals during hot/cold paging, and binary payload export to JSONL and CSV without overwrite.
 - [x] Store credential references through a vault abstraction; configuration tests use a fake vault and native keychain behavior remains unverified.
+- [x] Expose a bounded query for persisted subscription filters and QoS while disconnected; test updates, removal, unknown IDs and worker reopen.
 
 Gate: core operates independently through mock UI and integration tests.
 
@@ -136,9 +138,12 @@ Gate: core operates independently through mock UI and integration tests.
 Completed subtasks:
 
 - [x] Implement the live-data GPUI workspace, connection editor, virtual topic list, message table, inspector, text publish, basic subscription controls, settings and export.
-- [x] Start and interact with the current UI on Windows: select a stored profile, view three archived rows with their topic column after the host power loss, load a QoS 2 JSON payload with live updates paused, clear selection and preview, and expand an accessible named topic button. An earlier binary was also used to format JSON, open and cancel settings, and exit with Alt+F4. A complete interaction and visual review remain pending.
+- [x] Implement a text Will editor, MQTT 5 publish properties editor and separate property inspector, and UTF-8, Hex and Base64 publish input. Parser tests pass; interactive verification of the new controls remains pending.
+- [x] Start and interact with the UI on Windows: select a stored profile, view three archived rows with their topic column after the host power loss, load a QoS 2 JSON payload with live updates paused, clear selection and preview, and expand an accessible named topic button. An earlier binary was also used to format JSON, open and cancel settings, and exit with Alt+F4. These checks preceded the Will, properties and binary-input changes; a complete interaction and visual review remain pending.
+- [x] Build and visually review the dense 60/40 GPUI layout on Windows; verify persisted topic selection, latest archived Value, history selection/pause, and loopback MQTT 5 connect, subscribe, text and binary publish/echo. The binary default preview uses a labeled Hex fallback.
+- [x] Add a searchable compact list of saved subscriptions for the selected profile, including offline filters and QoS; choosing a filter fills the editor. Live GUI review of this addition remains pending.
 
-Snapshots cap topic results at 500 and require explicit search; the UI displays at most 500 history rows. Binary publishing, complete MQTT 5 property and proxy credential editing, and complete subscription management remain open. See [desktop guide](UI.md).
+Snapshots cap topic results at 500 and require explicit search; the UI displays at most 500 history rows. Some MQTT 5 property fields, proxy credential editing and complete subscription management remain open. See [desktop guide](UI.md).
 
 Gate: input, scrolling, switching and history remain usable during high-frequency reception.
 
@@ -151,6 +156,6 @@ Gate: input, scrolling, switching and history remain usable during high-frequenc
 - [ ] Write release notes, user documentation and diagnostic guidance.
 - [ ] Run and save the final same-load comparison with the original.
 
-On 2026-11-16 the current Windows release binary rebuilt successfully, passed a startup smoke test and was assembled into an experimental portable archive for local evaluation. Installer and upgrade testing remain open; the original project's license conflict remains unresolved pending maintainer or legal clarification, and this project's license has not been selected. Current functional-alpha evidence and limitations are recorded in [validation](VALIDATION.md). No full release gate is claimed.
+On 2026-11-17 the updated Windows release binary, including saved subscriptions and ingestion-budget changes, passed startup smoke and was assembled into an experimental portable archive for local evaluation. A bounded integrated app-core loopback probe completed short 100/s and 1,000/s smoke runs, but sustained throughput, memory growth and the original-client comparison remain unmeasured. Installer and upgrade testing remain open; the original project's license conflict remains unresolved pending maintainer or legal clarification, and this project's license has not been selected. Current functional-alpha evidence and limitations are recorded in [validation](VALIDATION.md). No full release gate is claimed.
 
 Gate: all P0 acceptance cases pass, performance report is reproducible and known limitations are public. See [final acceptance](SPEC.md#phases-and-final-acceptance).

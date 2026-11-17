@@ -1,5 +1,9 @@
 # MQTT Explorer Next for Windows
 
-Extract the archive to a directory you can write to and run `desktop.exe`. Application data uses the operating system's application data directory; removing the extracted files does not remove your saved data. Use `desktop.exe --data-dir PATH` to select a separate data directory. See USER-GUIDE.md for connection and usage instructions.
+Extract the archive to a directory you can write to and run `desktop.exe`. See `USER-GUIDE.md` for connection and usage instructions.
+
+Application data is stored in the Windows application data directory by default, not beside the executable. To choose a different directory, start the executable with `desktop.exe --data-dir "PATH"`. The directory contains separate `config.sqlite` and `history.sqlite` databases and may also contain SQLite sidecar files. Removing the extracted application files does not remove these databases or credentials saved in the Windows credential store.
+
+Message history and configuration are stored locally without encryption. Configuration includes profile information and any Last Will text; exported messages contain complete payloads encoded as Base64, which is not encryption. Protect these files and exports as appropriate for their contents. Passwords are intended to be stored in the operating system credential service, but native credential-store behavior has not yet been validated. Changing the data directory does not select a separate credential store.
 
 This is an experimental portable build, not an installer or a validated upgrade package. It does not register file associations or uninstall itself. The project and third-party license review remains open; this archive is for local evaluation and is not a redistribution-ready release.
