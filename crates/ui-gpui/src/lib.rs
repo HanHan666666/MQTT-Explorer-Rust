@@ -1,9 +1,11 @@
 //! Native GPUI presentation over the application facade.
+mod publish_payload;
+
 use app_core::{Content, CoreHandle, Format, Snapshot};
-use bytes::Bytes;
 use domain::{
     ConnectionId, ConnectionProfile, MessageId, MessageMeta, ProtocolVersion, ProxyKind,
-    ProxyOptions, QoS, TlsOptions, TopicFilter, TopicId, TopicName, Transport,
+    ProxyOptions, PublishProperties, QoS, TlsOptions, TopicFilter, TopicId, TopicName, Transport,
+    WillConfig,
 };
 use gpui_kit::{
     base::{Disableable as _, StyledExt as _},
@@ -18,7 +20,60 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+use publish_payload::{PayloadInputMode, parse_payload};
 use std::{collections::HashMap, rc::Rc, time::Duration};
+
+const MAX_PROPERTIES_INPUT: usize = 16 * 1024;
+const MAX_PROPERTIES_PREVIEW: usize = 64 * 1024;
+
+fn parse_properties(text: &str) -> Result<Option<PublishProperties>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    if text.len() > MAX_PROPERTIES_INPUT {
+        return Err("Publish properties must be at most 16 KiB".into());
+    }
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| format!("Invalid publish properties JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or("Publish properties must be a JSON object")?;
+    let mut defaults =
+        serde_json::to_value(PublishProperties::default()).map_err(|error| error.to_string())?;
+    let fields = defaults
+        .as_object_mut()
+        .expect("properties serialize as an object");
+    for (key, value) in object {
+        if !fields.contains_key(key) {
+            return Err(format!("Unknown publish property: {key}"));
+        }
+        fields.insert(key.clone(), value.clone());
+    }
+    serde_json::from_value(defaults)
+        .map(Some)
+        .map_err(|error| format!("Invalid publish properties: {error}"))
+}
+
+fn properties_preview(properties: &PublishProperties) -> String {
+    struct LimitedWriter(Vec<u8>);
+    impl std::io::Write for LimitedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > MAX_PROPERTIES_PREVIEW.saturating_sub(self.0.len()) {
+                return Err(std::io::Error::other("properties preview exceeds limit"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut output = LimitedWriter(Vec::new());
+    match serde_json::to_writer_pretty(&mut output, properties) {
+        Ok(()) => String::from_utf8(output.0).unwrap_or_default(),
+        Err(_) => "Properties exceed the 64 KiB display limit".into(),
+    }
+}
 
 // All rendering and input state stays on GPUI; application I/O is delegated
 // to the core worker through bounded async requests.
@@ -97,7 +152,11 @@ struct Fields {
     filter: Entity<InputState>,
     topic: Entity<InputState>,
     payload: Entity<TextareaState>,
+    publish_properties: Entity<TextareaState>,
     preview: Entity<TextareaState>,
+    properties_preview: Entity<TextareaState>,
+    will_topic: Entity<InputState>,
+    will_payload: Entity<InputState>,
     ca: Entity<InputState>,
     cert: Entity<InputState>,
     key: Entity<InputState>,
@@ -125,7 +184,13 @@ impl Fields {
             filter: cx.new(|cx| InputState::new(window, cx).default_value("#")),
             topic: cx.new(|cx| InputState::new(window, cx).placeholder("Publish topic")),
             payload: cx.new(|cx| TextareaState::new(window, cx).placeholder("Payload text")),
+            publish_properties: cx.new(|cx| TextareaState::new(window, cx).placeholder(
+                r#"Optional MQTT 5 JSON, e.g. {"content_type":"application/json","message_expiry_interval":60,"user_properties":[["source","explorer"]]}"#,
+            )),
             preview: cx.new(|cx| TextareaState::new(window, cx).placeholder("Select a message")),
+            properties_preview: cx.new(|cx| TextareaState::new(window, cx).placeholder("Select a message")),
+            will_topic: cx.new(|cx| InputState::new(window, cx).placeholder("Will topic (optional)")),
+            will_payload: cx.new(|cx| InputState::new(window, cx).placeholder("Will payload text")),
             ca: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("CA certificate path (optional)")
             }),
@@ -155,6 +220,8 @@ pub struct Explorer {
     selected_connection: Option<ConnectionId>,
     selected_topic: Option<TopicId>,
     selected_message: Option<MessageId>,
+    saved_subscriptions: Vec<domain::Subscription>,
+    subscription_revision: u64,
     editing: bool,
     edit_id: Option<ConnectionId>,
     editor_generation: u64,
@@ -164,8 +231,18 @@ pub struct Explorer {
     clean_start: bool,
     qos: QoS,
     retain: bool,
+    payload_mode: PayloadInputMode,
+    will_qos: QoS,
+    will_retain: bool,
     format: Format,
     settings_open: bool,
+    drawer_open: bool,
+    topic_open: bool,
+    value_open: bool,
+    publish_open: bool,
+    stats_open: bool,
+    history_open: bool,
+    publish_history_open: bool,
     settings: Option<app_core::config::AppSettings>,
     paused: bool,
     history_loading: bool,
@@ -289,6 +366,8 @@ impl Explorer {
             selected_connection: None,
             selected_topic: None,
             selected_message: None,
+            saved_subscriptions: Vec::new(),
+            subscription_revision: 0,
             editing: false,
             edit_id: None,
             editor_generation: 0,
@@ -297,12 +376,22 @@ impl Explorer {
             proxy_kind: 0,
             clean_start: true,
             settings_open: false,
+            drawer_open: false,
+            topic_open: true,
+            value_open: true,
+            publish_open: true,
+            stats_open: true,
+            history_open: false,
+            publish_history_open: false,
             settings: None,
             paused: false,
             history_loading: false,
             history_cursor: None,
             qos: QoS::AtMostOnce,
             retain: false,
+            payload_mode: PayloadInputMode::Utf8,
+            will_qos: QoS::AtMostOnce,
+            will_retain: false,
             format: Format::Utf8,
             search: String::new(),
             revision: 0,
@@ -315,24 +404,30 @@ impl Explorer {
             _poll: poll,
         }
     }
-    fn apply_snapshot(&mut self, snapshot: Snapshot, _window: &mut Window, cx: &mut Context<Self>) {
-        self.sizes = Rc::new(vec![size(px(220.), px(30.)); snapshot.topics.len()]);
-        let selected = self.selected_message;
+    fn apply_snapshot(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        self.sizes = Rc::new(vec![size(px(220.), px(20.)); snapshot.topics.len()]);
         if !self.paused {
             self.table.update(cx, |table, cx| {
                 table.delegate_mut().rows = snapshot.messages.clone();
                 table.delegate_mut().topics = snapshot.message_topics.clone();
                 table.refresh(cx);
-                if let Some(row) =
-                    selected.and_then(|id| table.delegate().rows.iter().position(|m| m.id == id))
-                    && table.selected_row() != Some(row)
-                {
-                    table.set_selected_row(row, cx);
-                }
                 cx.notify();
             });
         }
+        let newest = if self.selected_topic.is_some() && !self.paused {
+            snapshot
+                .messages
+                .first()
+                .map(|message| message.id)
+                .filter(|id| Some(*id) != self.selected_message)
+        } else {
+            None
+        };
         self.snapshot = Some(snapshot);
+        if let Some(id) = newest {
+            self.select_message(id, window, cx);
+            self.paused = false;
+        }
         cx.notify();
     }
     fn select_message(&mut self, id: MessageId, window: &mut Window, cx: &mut Context<Self>) {
@@ -340,6 +435,19 @@ impl Explorer {
         // not displace the selected row or move the user's scroll position.
         self.paused = true;
         self.selected_message = Some(id);
+        let properties = self
+            .table
+            .read(cx)
+            .delegate()
+            .rows
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.properties.as_ref())
+            .map(properties_preview)
+            .unwrap_or_else(|| "No MQTT 5 properties".into());
+        self.fields
+            .properties_preview
+            .update(cx, |state, cx| state.set_value(properties, window, cx));
         self.decode_revision = self.decode_revision.wrapping_add(1);
         let revision = self.decode_revision;
         self.fields
@@ -356,6 +464,14 @@ impl Explorer {
                 format
             };
             let result = core.decode(id, format).await;
+            // UTF-8 is the default inspector view, but MQTT payloads are raw
+            // bytes. Fall back to a lossless hexadecimal preview for binary
+            // values instead of presenting a generic decoder error.
+            let (result, binary_fallback) = if result.is_err() && format == Format::Utf8 {
+                (core.decode(id, Format::Hex).await, true)
+            } else {
+                (result, false)
+            };
             let _ = view.update_in(cx, |this, window, cx| {
                 if this.decode_revision != revision || this.selected_message != Some(id) {
                     return;
@@ -369,6 +485,11 @@ impl Explorer {
                                 .map(|b| format!("{b:02x}"))
                                 .collect::<Vec<_>>()
                                 .join(" "),
+                        };
+                        let content = if binary_fallback {
+                            format!("[Binary payload shown as Hex]\n{content}")
+                        } else {
+                            content
                         };
                         if preview.truncated {
                             format!(
@@ -414,9 +535,69 @@ impl Explorer {
         self.selected_connection = Some(id);
         self.selected_topic = None;
         self.reset_selection(window, cx);
+        self.refresh_subscriptions(cx);
+    }
+    fn refresh_subscriptions(&mut self, cx: &mut Context<Self>) {
+        self.subscription_revision = self.subscription_revision.wrapping_add(1);
+        let revision = self.subscription_revision;
+        let (Some(core), Some(id)) = (self.core.clone(), self.selected_connection) else {
+            self.saved_subscriptions.clear();
+            cx.notify();
+            return;
+        };
+        // A profile switch invalidates an in-flight query. Saved filters are
+        // useful even while the broker is disconnected.
+        cx.spawn(async move |view, cx| {
+            let result = core.subscriptions(id).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.subscription_revision != revision || this.selected_connection != Some(id) {
+                    return;
+                }
+                match result {
+                    Ok(filters) => this.saved_subscriptions = filters,
+                    Err(error) => {
+                        this.error = Some(format!("Unable to list subscriptions: {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn subscription_action(
+        &mut self,
+        future: impl std::future::Future<Output = Result<(), app_core::CoreError>> + 'static,
+        success: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |view, cx| {
+            let result = future.await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.notice = success.into();
+                        this.error = None;
+                        this.refresh_subscriptions(cx);
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn select_topic(&mut self, id: TopicId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_topic = Some(id);
+        if let Some(name) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.topics.iter().find(|t| t.id == id))
+            .map(|t| t.name.clone())
+        {
+            self.fields
+                .topic
+                .update(cx, |state, cx| state.set_value(name, window, cx));
+        }
         self.reset_selection(window, cx);
     }
     fn reset_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -428,6 +609,9 @@ impl Explorer {
         self.decode_revision = self.decode_revision.wrapping_add(1);
         self.fields
             .preview
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.fields
+            .properties_preview
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.table.update(cx, |table, cx| {
             table.delegate_mut().rows.clear();
@@ -781,6 +965,30 @@ impl Explorer {
                 }
             }
         };
+        let will_topic = self.fields.will_topic.read(cx).value().to_string();
+        let will_payload = self.fields.will_payload.read(cx).value().to_string();
+        let will = if will_topic.is_empty() {
+            if !will_payload.is_empty() {
+                self.error = Some("Enter a will topic or clear the will payload".into());
+                cx.notify();
+                return;
+            }
+            None
+        } else {
+            match TopicName::new(will_topic) {
+                Ok(topic) => Some(WillConfig {
+                    topic,
+                    payload: will_payload,
+                    qos: self.will_qos,
+                    retain: self.will_retain,
+                }),
+                Err(error) => {
+                    self.error = Some(format!("Invalid will topic: {error}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         let profile = ConnectionProfile {
             id,
             name,
@@ -793,6 +1001,7 @@ impl Explorer {
             keep_alive_seconds: old.map_or(30, |p| p.keep_alive_seconds),
             clean_start: self.clean_start,
             session_expiry_seconds,
+            will,
         };
         let Some(core) = self.core.clone() else {
             return;
@@ -852,9 +1061,19 @@ impl Explorer {
         let mut proxy_host = String::new();
         let mut proxy_port = String::new();
         let mut expiry = String::new();
+        let mut will_topic = String::new();
+        let mut will_payload = String::new();
+        self.will_qos = QoS::AtMostOnce;
+        self.will_retain = false;
         let (name, host, port, client, user) = if let Some(p) = profile {
             self.protocol = p.protocol;
             self.clean_start = p.clean_start;
+            if let Some(will) = p.will {
+                will_topic = will.topic.as_str().to_owned();
+                will_payload = will.payload;
+                self.will_qos = will.qos;
+                self.will_retain = will.retain;
+            }
             expiry = p
                 .session_expiry_seconds
                 .map(|v| v.to_string())
@@ -928,6 +1147,8 @@ impl Explorer {
             (&self.fields.proxy_host, proxy_host),
             (&self.fields.proxy_port, proxy_port),
             (&self.fields.expiry, expiry),
+            (&self.fields.will_topic, will_topic),
+            (&self.fields.will_payload, will_payload),
         ] {
             state.update(cx, |s, cx| s.set_value(value, window, cx));
         }
@@ -1096,7 +1317,7 @@ impl Render for Explorer {
                         .pt_2()
                         .text_xs()
                         .text_color(muted)
-                        .child(connection_state),
+                        .child(connection_state.clone()),
                 )
                 .child(
                     div()
@@ -1121,102 +1342,85 @@ impl Render for Explorer {
                                 })),
                         ),
                 )
-                .child(
+                .into_any_element();
+        let tree = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .border_r_1()
+            .border_color(border)
+            .when(topics_truncated, |d| {
+                d.child(
                     div()
                         .px_4()
-                        .pt_5()
                         .text_xs()
                         .text_color(muted)
-                        .child("TOPICS"),
+                        .child("Showing first results; refine search"),
                 )
-                .child(
-                    div()
-                        .px_4()
-                        .pt_2()
-                        .child(Input::new(&self.fields.search).aria_label("Topic search")),
-                )
-                .child(
-                    div()
-                        .px_4()
-                        .pt_2()
-                        .child(Button::new("search").label("Search").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.search = this.fields.search.read(cx).value().to_string();
-                                this.revision = this.revision.wrapping_add(1);
-                                this.history_loading = false;
-                                this.history_cursor = None;
-                                cx.notify();
-                            },
-                        ))),
-                )
-                .when(topics_truncated, |d| {
-                    d.child(
-                        div()
-                            .px_4()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Showing first results; refine search"),
-                    )
-                })
-                .child(
-                    div().flex_1().min_h_0().child(
-                        v_virtual_list(
-                            cx.entity().clone(),
-                            "topics",
-                            self.sizes.clone(),
-                            move |_, range, _, cx| {
-                                range
-                                    .filter_map(|i| topics.get(i))
-                                    .map(|topic| {
-                                        let id = topic.id;
-                                        let active = Some(id) == selected_topic;
-                                        div()
-                                            .id(("topic", id.0))
-                                            .focusable()
-                                            .tab_stop(true)
-                                            .role(Role::Button)
-                                            .aria_label(format!(
-                                                "{}: {} messages",
-                                                if topic.name.is_empty() {
-                                                    "(empty level)"
-                                                } else {
-                                                    &topic.name
-                                                },
-                                                topic.count
-                                            ))
-                                            .h(px(30.))
-                                            .w_full()
-                                            .pl(px(12. + (topic.depth.min(16) as f32 * 12.)))
-                                            .pr_2()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .when(active, |d| d.bg(accent))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.select_topic(id, window, cx)
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .min_w_0()
-                                                    .gap_1()
-                                                    .when(topic.has_children, |row| {
-                                                        let expanded = topic.expanded;
-                                                        row.child(
-                                                            Button::new(("expand-topic", id.0))
-                                                                .label(if expanded {
-                                                                    "▾"
-                                                                } else {
-                                                                    "▸"
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, event, _, cx| {
-                                                                        // The expansion control must not also select the row.
-                                                                        cx.stop_propagation();
-                                                                        let _ = event;
-                                                                        if let (
+            })
+            .child(
+                div().flex_1().min_h_0().child(
+                    v_virtual_list(
+                        cx.entity().clone(),
+                        "topics",
+                        self.sizes.clone(),
+                        move |_, range, _, cx| {
+                            range
+                                .filter_map(|i| topics.get(i))
+                                .map(|topic| {
+                                    let id = topic.id;
+                                    let active = Some(id) == selected_topic;
+                                    div()
+                                        .id(("topic", id.0))
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .role(Role::Button)
+                                        .aria_label(format!(
+                                            "{}: {} messages",
+                                            if topic.name.is_empty() {
+                                                "(empty level)"
+                                            } else {
+                                                &topic.name
+                                            },
+                                            topic.count
+                                        ))
+                                        .h(px(20.))
+                                        .w_full()
+                                        .pl(px(4. + (topic.depth.min(32) as f32 * 14.)))
+                                        .pr_2()
+                                        .flex()
+                                        .items_center()
+                                        .when(active, |d| d.bg(accent))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_topic(id, window, cx)
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .when(topic.has_children, |row| {
+                                                    let expanded = topic.expanded;
+                                                    row.child(
+                                                        div()
+                                                            .id(("expand-topic", id.0))
+                                                            .w(px(12.))
+                                                            .cursor_pointer()
+                                                            .child(if expanded {
+                                                                "▾"
+                                                            } else {
+                                                                "▸"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, event, _, cx| {
+                                                                    // The expansion control must not also select the row.
+                                                                    cx.stop_propagation();
+                                                                    let _ = event;
+                                                                    if let (
                                                                         Some(core),
                                                                         Some(connection),
                                                                     ) = (
@@ -1235,32 +1439,41 @@ impl Render for Explorer {
                                                                             cx,
                                                                         );
                                                                     }
-                                                                    },
-                                                                )),
-                                                        )
-                                                    })
-                                                    .child(div().text_sm().truncate().child(
-                                                        if topic.name.is_empty() {
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .truncate()
+                                                        .child(if topic.name.is_empty() {
                                                             "(empty level)".to_string()
                                                         } else {
-                                                            topic.name.clone()
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(topic.count.to_string()),
-                                            )
-                                    })
-                                    .collect()
-                            },
-                        )
-                        .track_scroll(&self.list_scroll),
-                    ),
-                )
-                .into_any_element();
+                                                            topic
+                                                                .name
+                                                                .rsplit('/')
+                                                                .next()
+                                                                .unwrap_or("")
+                                                                .to_string()
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format!("  ({} messages)", topic.count)),
+                                        )
+                                })
+                                .collect()
+                        },
+                    )
+                    .track_scroll(&self.list_scroll),
+                ),
+            )
+            .into_any_element();
         let editor = div()
             .flex()
             .flex_col()
@@ -1380,6 +1593,40 @@ impl Render for Explorer {
                     .flex()
                     .gap_2()
                     .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.fields.will_topic).aria_label("Will topic")),
+                    )
+                    .child(div().flex_1().child(
+                        Input::new(&self.fields.will_payload).aria_label("Will payload text"),
+                    ))
+                    .child(
+                        Button::new("will-qos")
+                            .label(format!("Will QoS: {:?}", self.will_qos))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.will_qos = match this.will_qos {
+                                    QoS::AtMostOnce => QoS::AtLeastOnce,
+                                    QoS::AtLeastOnce => QoS::ExactlyOnce,
+                                    QoS::ExactlyOnce => QoS::AtMostOnce,
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("will-retain")
+                            .label("Will retain")
+                            .checked(self.will_retain)
+                            .on_change(cx.listener(|this, value, _, cx| {
+                                this.will_retain = *value;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
                         Button::new("protocol")
                             .label(format!("Protocol: {:?}", self.protocol))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1432,7 +1679,10 @@ impl Render for Explorer {
                         div().flex_1().child(
                             Input::new(&self.fields.filter).aria_label("Subscription filter"),
                         ),
-                    )
+                    ),
+            )
+            .child(
+                div().flex().gap_2()
                     .child(
                         Button::new("subscribe")
                             .label("Subscribe")
@@ -1445,7 +1695,7 @@ impl Render for Explorer {
                                             (this.core.clone(), this.selected_connection)
                                         {
                                             let qos = this.qos;
-                                            this.action(
+                                            this.subscription_action(
                                                         async move {
                                                             core.subscribe(id, filter, qos).await
                                                         },
@@ -1472,7 +1722,7 @@ impl Render for Explorer {
                                         if let (Some(core), Some(id)) =
                                             (this.core.clone(), this.selected_connection)
                                         {
-                                            this.action(
+                                            this.subscription_action(
                                                 async move { core.unsubscribe(id, filter).await },
                                                 "Unsubscribe requested",
                                                 cx,
@@ -1487,6 +1737,30 @@ impl Render for Explorer {
                             })),
                     ),
             )
+            .when(selected.is_some(), |d| {
+                d.child(div().text_xs().text_color(muted).child(format!(
+                    "Saved subscriptions ({})",
+                    self.saved_subscriptions.len()
+                )))
+                .children(self.saved_subscriptions.iter().take(20).cloned().map(|subscription| {
+                    let filter = subscription.filter.as_str().to_owned();
+                    let label = format!("{}  ·  {:?}", filter, subscription.qos);
+                    Button::new(SharedString::from(format!("saved-filter-{filter}")))
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.fields.filter.update(cx, |state, cx| {
+                                state.set_value(filter.clone(), window, cx)
+                            });
+                            this.qos = subscription.qos;
+                            cx.notify();
+                        }))
+                }))
+                .when(self.saved_subscriptions.len() > 20, |d| {
+                    d.child(div().text_xs().text_color(muted).child(
+                        "Showing first 20 saved filters; narrow the list in a future version",
+                    ))
+                })
+            })
             .child(
                 div()
                     .flex()
@@ -1495,7 +1769,10 @@ impl Render for Explorer {
                         div()
                             .flex_1()
                             .child(Input::new(&self.fields.topic).aria_label("Publish topic")),
-                    )
+                    ),
+            )
+            .child(
+                div().flex().gap_2().items_center()
                     .child(
                         Button::new("qos")
                             .label(format!("QoS: {:?}", self.qos))
@@ -1523,9 +1800,21 @@ impl Render for Explorer {
                             .disabled(selected.is_none())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let topic = this.fields.topic.read(cx).value().to_string();
-                                let payload = Bytes::copy_from_slice(
-                                    this.fields.payload.read(cx).value().as_bytes(),
-                                );
+                                let payload = match parse_payload(this.payload_mode, &this.fields.payload.read(cx).value(), 16 * 1024 * 1024) {
+                                    Ok(payload) => payload,
+                                    Err(error) => { this.error = Some(error.to_string()); cx.notify(); return; }
+                                };
+                                let properties_text = this.fields.publish_properties.read(cx).value();
+                                let properties = match parse_properties(&properties_text) {
+                                    Ok(properties) => properties,
+                                    Err(error) => { this.error = Some(error); cx.notify(); return; }
+                                };
+                                let protocol = this.snapshot.as_ref().and_then(|s| this.selected_connection.and_then(|id| s.profiles.iter().find(|p| p.id == id))).map(|p| p.protocol);
+                                if properties.is_some() && protocol == Some(ProtocolVersion::V311) {
+                                    this.error = Some("MQTT 3.1.1 does not support publish properties; clear the properties field".into());
+                                    cx.notify();
+                                    return;
+                                }
                                 match TopicName::new(topic) {
                                     Ok(topic) => {
                                         if let (Some(core), Some(id)) =
@@ -1535,7 +1824,7 @@ impl Render for Explorer {
                                             let retain = this.retain;
                                             this.action(
                                                 async move {
-                                                    core.publish(id, topic, payload, qos, retain)
+                                                    core.publish_with_properties(id, topic, payload, qos, retain, properties)
                                                         .await
                                                 },
                                                 "Publish queued",
@@ -1551,11 +1840,24 @@ impl Render for Explorer {
                             })),
                     ),
             )
+            .child(div().flex().items_center().gap_2().child("Payload format:").children([
+                ("payload-utf8", "UTF-8", PayloadInputMode::Utf8), ("payload-hex", "Hex", PayloadInputMode::Hex), ("payload-base64", "Base64", PayloadInputMode::Base64),
+            ].into_iter().map(|(id, label, mode)| Button::new(id).label(label).on_click(cx.listener(move |this, _, _, cx| {
+                this.payload_mode = mode;
+                cx.notify();
+            })))))
+            .child(div().text_xs().text_color(muted).child(match self.payload_mode {
+                PayloadInputMode::Utf8 => "Selected payload format: UTF-8",
+                PayloadInputMode::Hex => "Selected payload format: Hex",
+                PayloadInputMode::Base64 => "Selected payload format: Base64",
+            }))
             .child(
                 Textarea::new(&self.fields.payload)
-                    .h(px(60.))
+                    .h(px(180.))
                     .aria_label("Publish payload"),
             )
+            .child(div().text_xs().text_color(muted).child("MQTT 5 publish properties (JSON, optional; up to 16 KiB)"))
+            .child(Textarea::new(&self.fields.publish_properties).h(px(60.)).aria_label("MQTT 5 publish properties JSON"))
             .into_any_element();
         let settings =
             div()
@@ -1622,6 +1924,295 @@ impl Render for Explorer {
             ("Hex", Format::Hex),
             ("Base64", Format::Base64),
         ];
+        let topic_name = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| selected_topic.and_then(|id| s.topics.iter().find(|t| t.id == id)))
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        let selected_meta = self
+            .table
+            .read(cx)
+            .delegate()
+            .rows
+            .iter()
+            .find(|m| Some(m.id) == self.selected_message)
+            .cloned();
+        let topic_panel =
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap_2()
+                .p_4()
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    Button::new("topic-panel")
+                        .label(if self.topic_open {
+                            "Topic  ▴"
+                        } else {
+                            "Topic  ▾"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.topic_open = !this.topic_open;
+                            cx.notify();
+                        })),
+                )
+                .when(self.topic_open, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(topic_name.split('/').map(|part| {
+                                div().px_2().py_1().bg(accent).rounded_sm().child(
+                                    if part.is_empty() {
+                                        "(empty)".to_string()
+                                    } else {
+                                        part.to_string()
+                                    },
+                                )
+                            }))
+                            .when(topic_name.is_empty(), |d| {
+                                d.child(div().text_color(muted).child("Select a topic"))
+                            })
+                            .child(
+                                Button::new("copy-topic")
+                                    .label("Copy")
+                                    .disabled(topic_name.is_empty())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(name) = this
+                                            .snapshot
+                                            .as_ref()
+                                            .and_then(|s| {
+                                                this.selected_topic.and_then(|id| {
+                                                    s.topics.iter().find(|t| t.id == id)
+                                                })
+                                            })
+                                            .map(|t| t.name.clone())
+                                        {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(name));
+                                            this.notice = "Topic copied".into();
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                })
+                .into_any_element();
+        let value_panel = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap_2()
+            .p_4()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        Button::new("value-panel")
+                            .label(if self.value_open {
+                                "Value  ▴"
+                            } else {
+                                "Value  ▾"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.value_open = !this.value_open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("copy-preview")
+                            .label("Copy")
+                            .disabled(self.selected_message.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let value = this.fields.preview.read(cx).value().to_string();
+                                cx.write_to_clipboard(ClipboardItem::new_string(value));
+                                this.notice = "Preview copied".into();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(self.value_open, |d| {
+                d.child(div().flex().gap_1().children(formats.into_iter().map(
+                    |(label, format)| {
+                        Button::new(label).label(label).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.format = format;
+                                if let Some(id) = this.selected_message {
+                                    this.select_message(id, window, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    },
+                )))
+                .child(
+                    div().text_xs().text_color(muted).child(
+                        selected_meta
+                            .as_ref()
+                            .map(|m| {
+                                format!(
+                                    "QoS: {:?}   {}   {} bytes",
+                                    m.qos,
+                                    if m.retain { "RETAINED" } else { "" },
+                                    m.payload_len
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                "Select a topic to inspect its latest message".into()
+                            }),
+                    ),
+                )
+                .child(
+                    Textarea::new(&self.fields.preview)
+                        .readonly(true)
+                        .h(px(75.))
+                        .aria_label("Message payload preview"),
+                )
+                .child(
+                    Button::new("value-history")
+                        .label(if self.history_open {
+                            "▾ History"
+                        } else {
+                            "▸ History"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.history_open = !this.history_open;
+                            cx.notify();
+                        })),
+                )
+                .when(self.history_open, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                Button::new("older")
+                                    .label("Load older")
+                                    .disabled(selected_topic.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| this.load_older(cx))),
+                            )
+                            .child(
+                                Button::new("export-csv")
+                                    .label("Export CSV")
+                                    .disabled(selected.is_none())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.export(app_core::ExportFormat::Csv, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("export-jsonl")
+                                    .label("Export JSONL")
+                                    .disabled(selected.is_none())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.export(app_core::ExportFormat::Jsonl, window, cx)
+                                    })),
+                            ),
+                    )
+                    .when(messages_truncated, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Showing recent messages"),
+                        )
+                    })
+                    .child(
+                        div().h(px(180.)).border_1().border_color(border).child(
+                            DataTable::new(&self.table)
+                                .accessibility_label("Messages")
+                                .bordered(false),
+                        ),
+                    )
+                    .child(div().text_xs().text_color(muted).child("MQTT 5 properties"))
+                    .child(
+                        Textarea::new(&self.fields.properties_preview)
+                            .readonly(true)
+                            .h(px(70.))
+                            .aria_label("Message MQTT 5 properties"),
+                    )
+                })
+            })
+            .into_any_element();
+        let publish_panel = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap_2()
+            .pt_4()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                div().px_4().child(
+                    Button::new("publish-panel")
+                        .label(if self.publish_open {
+                            "Publish  ▴"
+                        } else {
+                            "Publish  ▾"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.publish_open = !this.publish_open;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when(self.publish_open, |d| {
+                d.child(commands)
+                    .child(
+                        div().px_4().pb_3().child(
+                            Button::new("publish-history")
+                                .label(if self.publish_history_open {
+                                    "▾ Publish history"
+                                } else {
+                                    "▸ Publish history"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.publish_history_open = !this.publish_history_open;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .when(self.publish_history_open, |d| {
+                        d.child(
+                            div()
+                                .px_4()
+                                .pb_3()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Publish history is not available yet."),
+                        )
+                    })
+            })
+            .into_any_element();
+        let stats_panel = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap_2()
+            .p_4()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                Button::new("stats-panel")
+                    .label(if self.stats_open {
+                        "Stats  ▴"
+                    } else {
+                        "Stats  ▾"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stats_open = !this.stats_open;
+                        cx.notify();
+                    })),
+            )
+            .when(self.stats_open, |d| d.child(div().text_sm().child(stats)))
+            .into_any_element();
         div()
             .flex()
             .flex_col()
@@ -1630,175 +2221,118 @@ impl Render for Explorer {
             .text_color(fg)
             .child(
                 div()
-                    .h(px(52.))
-                    .px_5()
+                    .h(px(64.))
+                    .px_4()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(div().text_lg().font_semibold().child("MQTT Explorer Next"))
+                    .gap_3()
+                    .bg(rgb(0x315b64))
+                    .text_color(rgb(0xffffff))
+                    .child(Button::new("menu").label("☰").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.drawer_open = !this.drawer_open;
+                            cx.notify();
+                        },
+                    )))
+                    .child(div().text_lg().font_semibold().child("MQTT Explorer"))
                     .child(
                         div()
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().text_sm().text_color(muted).child(stats))
-                            .child(Button::new("settings").label("Settings").on_click(
-                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-                            )),
-                    ),
-            )
-            .child(
-                div().flex().flex_1().min_h_0().child(sidebar).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .when(self.editing, |d| d.child(editor))
-                        .when(self.settings_open, |d| d.child(settings))
-                        .child(
-                            div()
-                                .px_5()
-                                .pt_4()
-                                .pb_2()
-                                .flex()
-                                .gap_2()
-                                .items_center()
-                                .child(div().font_semibold().child("Messages"))
-                                .child(
-                                    Button::new("export-csv")
-                                        .label("Export CSV")
-                                        .disabled(selected.is_none())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.export(app_core::ExportFormat::Csv, window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("export-jsonl")
-                                        .label("Export JSONL")
-                                        .disabled(selected.is_none())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.export(app_core::ExportFormat::Jsonl, window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("live-toggle")
-                                        .label(if self.paused {
-                                            "Resume live"
-                                        } else {
-                                            "Pause live"
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.paused = !this.paused;
-                                            this.history_loading = false;
-                                            this.revision = this.revision.wrapping_add(1);
-                                            this.history_cursor = None;
-                                            if !this.paused {
-                                                this.selected_message = None;
-                                                this.decode_revision =
-                                                    this.decode_revision.wrapping_add(1);
-                                                this.fields.preview.update(cx, |state, cx| {
-                                                    state.set_value("", window, cx)
-                                                });
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("older")
-                                        .label("Load older")
-                                        .disabled(selected_topic.is_none())
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.load_older(cx)),
-                                        ),
-                                ),
-                        )
-                        .when(messages_truncated, |d| {
-                            d.child(
-                                div()
-                                    .px_5()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Showing recent messages"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .mx_5()
-                                .border_1()
-                                .border_color(border)
-                                .child(
-                                    DataTable::new(&self.table)
-                                        .accessibility_label("Messages")
-                                        .bordered(false),
-                                ),
-                        )
-                        .child(div().flex().gap_2().px_5().pt_3().children(
-                            formats.into_iter().map(|(label, format)| {
-                                Button::new(label).label(label).on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.format = format;
-                                        if let Some(id) = this.selected_message {
-                                            this.select_message(id, window, cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .px_5()
-                                .py_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("Preview · Raw displays hexadecimal bytes"),
-                                        )
-                                        .child(
-                                            Button::new("copy-preview")
-                                                .label("Copy preview")
-                                                .disabled(self.selected_message.is_none())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    let value = this
-                                                        .fields
-                                                        .preview
-                                                        .read(cx)
-                                                        .value()
-                                                        .to_string();
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(value),
-                                                    );
-                                                    this.notice = "Preview copied".into();
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    Textarea::new(&self.fields.preview)
-                                        .readonly(true)
-                                        .h(px(100.))
-                                        .aria_label("Message payload preview"),
-                                ),
-                        )
-                        .child(commands),
-                ),
+                            .w(px(360.))
+                            .child(Input::new(&self.fields.search).aria_label("Topic search")),
+                    )
+                    .child(Button::new("search").label("Search").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.search = this.fields.search.read(cx).value().to_string();
+                            this.revision = this.revision.wrapping_add(1);
+                            this.history_loading = false;
+                            this.history_cursor = None;
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        Button::new("live-toggle")
+                            .label(if self.paused { "Resume" } else { "Pause" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.paused = !this.paused;
+                                this.history_loading = false;
+                                this.revision = this.revision.wrapping_add(1);
+                                this.history_cursor = None;
+                                if !this.paused {
+                                    this.selected_message = None;
+                                    this.decode_revision = this.decode_revision.wrapping_add(1);
+                                    this.fields
+                                        .preview
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
+                                    this.fields
+                                        .properties_preview
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(div().text_sm().child(connection_state.clone()))
+                    .child(
+                        Button::new("toolbar-disconnect")
+                            .label("Disconnect")
+                            .disabled(selected.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let (Some(core), Some(id)) =
+                                    (this.core.clone(), this.selected_connection)
+                                {
+                                    this.action(
+                                        async move { core.disconnect(id).await },
+                                        "Disconnected",
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(Button::new("settings").label("Settings").on_click(
+                        cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                    )),
             )
             .child(
                 div()
-                    .h(px(30.))
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when(self.drawer_open, |d| d.child(sidebar))
+                    .when(self.editing || self.settings_open, |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .id("editor-scroll")
+                                .overflow_y_scroll()
+                                .when(self.editing, |d| d.child(editor))
+                                .when(self.settings_open, |d| d.child(settings)),
+                        )
+                    })
+                    .when(!self.editing && !self.settings_open, |d| {
+                        d.child(tree).child(
+                            div()
+                                // Keep the detail column at 40% of the available window;
+                                // its controls must not shrink it to their intrinsic width.
+                                .w(relative(0.4))
+                                .flex_shrink_0()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .id("detail-scroll")
+                                .overflow_y_scroll()
+                                .child(topic_panel)
+                                .child(value_panel)
+                                .child(publish_panel)
+                                .child(stats_panel),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .h(px(24.))
                     .px_4()
                     .flex()
                     .items_center()

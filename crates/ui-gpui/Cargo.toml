@@ -8,3 +8,5 @@ gpui-kit.workspace = true
 app-core = { path = "../app-core" }
 domain = { path = "../domain" }
 bytes.workspace = true
+serde_json.workspace = true
+base64 = "0.22"

@@ -1,0 +1,170 @@
+//! Parsing and size validation for payloads entered in the publish composer.
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadInputMode {
+    Utf8,
+    Hex,
+    Base64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PayloadParseError {
+    TooLarge { max_bytes: usize },
+    InvalidHex,
+    InvalidBase64,
+}
+
+impl fmt::Display for PayloadParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge { max_bytes } => write!(f, "Payload exceeds the {max_bytes}-byte limit"),
+            Self::InvalidHex => write!(
+                f,
+                "Hex payload must contain complete pairs of hexadecimal digits"
+            ),
+            Self::InvalidBase64 => write!(
+                f,
+                "Invalid Base64 payload; use standard Base64 with padding"
+            ),
+        }
+    }
+}
+
+pub fn parse_payload(
+    mode: PayloadInputMode,
+    text: &str,
+    max_bytes: usize,
+) -> Result<Bytes, PayloadParseError> {
+    let too_large = || PayloadParseError::TooLarge { max_bytes };
+    match mode {
+        PayloadInputMode::Utf8 => {
+            if text.len() > max_bytes {
+                return Err(too_large());
+            }
+            Ok(Bytes::copy_from_slice(text.as_bytes()))
+        }
+        PayloadInputMode::Hex => {
+            let digits = text.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+            if digits % 2 != 0 {
+                return Err(PayloadParseError::InvalidHex);
+            }
+            if digits / 2 > max_bytes {
+                return Err(too_large());
+            }
+            let mut result = Vec::with_capacity(digits / 2);
+            let mut high = None;
+            for byte in text.bytes().filter(|b| !b.is_ascii_whitespace()) {
+                let digit = match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    b'A'..=b'F' => byte - b'A' + 10,
+                    _ => return Err(PayloadParseError::InvalidHex),
+                };
+                if let Some(first) = high.take() {
+                    result.push(first << 4 | digit);
+                } else {
+                    high = Some(digit);
+                }
+            }
+            Ok(Bytes::from(result))
+        }
+        PayloadInputMode::Base64 => {
+            let encoded_len = text.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+            if encoded_len % 4 != 0 {
+                return Err(PayloadParseError::InvalidBase64);
+            }
+            let padding = text
+                .bytes()
+                .rev()
+                .filter(|b| !b.is_ascii_whitespace())
+                .take_while(|b| *b == b'=')
+                .count();
+            if padding > 2 {
+                return Err(PayloadParseError::InvalidBase64);
+            }
+            let decoded_len = (encoded_len / 4)
+                .checked_mul(3)
+                .and_then(|len| len.checked_sub(padding))
+                .ok_or(PayloadParseError::InvalidBase64)?;
+            if decoded_len > max_bytes {
+                return Err(too_large());
+            }
+            let encoded: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+            STANDARD
+                .decode(encoded)
+                .map(Bytes::from)
+                .map_err(|_| PayloadParseError::InvalidBase64)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_binary_hex_and_base64_with_whitespace() {
+        assert_eq!(
+            parse_payload(PayloadInputMode::Hex, "00 ff\n", 2).unwrap(),
+            &[0, 255][..]
+        );
+        assert_eq!(
+            parse_payload(PayloadInputMode::Base64, "AP\n8=", 2).unwrap(),
+            &[0, 255][..]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_encodings() {
+        assert_eq!(
+            parse_payload(PayloadInputMode::Hex, "a", 10),
+            Err(PayloadParseError::InvalidHex)
+        );
+        assert_eq!(
+            parse_payload(PayloadInputMode::Hex, "zz", 10),
+            Err(PayloadParseError::InvalidHex)
+        );
+        for text in ["!!!!", "AA=A", "AB==", "AA", "===="] {
+            assert_eq!(
+                parse_payload(PayloadInputMode::Base64, text, 10),
+                Err(PayloadParseError::InvalidBase64)
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_decoded_byte_limit_and_utf8_byte_length() {
+        for (mode, text) in [
+            (PayloadInputMode::Utf8, "é"),
+            (PayloadInputMode::Hex, "00ff"),
+            (PayloadInputMode::Base64, "AP8="),
+        ] {
+            assert_eq!(
+                parse_payload(mode, text, 1),
+                Err(PayloadParseError::TooLarge { max_bytes: 1 })
+            );
+            assert_eq!(parse_payload(mode, text, 2).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn round_trips_arbitrary_bytes_and_empty_payloads() {
+        let data: Vec<u8> = (0..=255).collect();
+        let encoded = STANDARD.encode(&data);
+        assert_eq!(
+            parse_payload(PayloadInputMode::Base64, &encoded, data.len()).unwrap(),
+            data
+        );
+        for mode in [
+            PayloadInputMode::Utf8,
+            PayloadInputMode::Hex,
+            PayloadInputMode::Base64,
+        ] {
+            assert!(parse_payload(mode, "", 0).unwrap().is_empty());
+        }
+    }
+}

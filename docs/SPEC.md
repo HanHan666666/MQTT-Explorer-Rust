@@ -65,7 +65,23 @@ Keep expansion state separate from the trie. Build a visible-row index from trie
 
 ## UI, configuration and privacy
 
-Provide an adjustable IDE-style window: connections and topic tree left, message table center, payload inspector right, collapsible statistics/logs below, and connection status/search/publish/workspace controls above. Include connection editing (protocol, address, authentication, TLS, proxy), subscriptions, publish composer, statistics, settings, themes and shortcuts. Show cold-load progress. Support keyboard, focus, clipboard, input methods, file selection and basic accessibility across platforms.
+The user-supplied screenshot is the layout baseline for the next desktop UI iteration: use a dense two-pane tree and detail layout, a top toolbar and stacked panels on the right. An independent visual style is allowed, and functional buttons must be preserved. Target roughly 60% of the main width for the tree and 40% for the detail panels. Topic rows should be compact enough to show many levels and dozens of rows at once. This is a design target, not a description of the current implementation. The screenshot is a conversation reference, not a repository asset; do not reuse original-project code or assets. The conceptual arrangement is:
+
+```text
++-------------------------------------------------------------------+
+| Profiles, search, pause and connection status                     |
++---------------------------------------+---------------------------+
+| Connections and compact topic tree    | Topic                     |
+|                                       +---------------------------+
+|                                       | Value and message history |
+|                                       +---------------------------+
+|                                       | Publish                   |
+|                                       +---------------------------+
+|                                       | Stats                     |
++---------------------------------------+---------------------------+
+```
+
+Provide a compact, adjustable desktop window with connection access and a virtual topic tree on the left and collapsible Topic, Value, Publish and Stats panels on the right. Keep the message table available within Value history instead of giving it the central workspace. Selecting a topic drives its path, payload, message history and editable publish topic; expanding a branch is a separate action. Include connection editing (protocol, address, authentication, TLS, proxy), subscriptions, publishing, statistics, settings, themes and shortcuts. Show cold-load progress. Support keyboard, focus, clipboard, input methods, file selection and basic accessibility across platforms.
 
 Keep profile metadata, non-secret connection options, subscriptions, layout/theme/shortcuts, archive policy and schema version in SQLite. Store passwords, tokens and private-key passphrases in OS credential storage (Windows Credential Manager, macOS Keychain, Linux Secret Service); SQLite stores references only. Keep user-selected certificate paths separate from credentials and do not copy certificates without consent. Do not log credentials, private keys or complete payloads. The v1 local history database is plaintext: explain this in settings and user documentation. Use standard OS data directories; manage configuration and history separately, allow viewing, clearing and changing archive location, and clearly communicate whether uninstall retains user data.
 
