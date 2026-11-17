@@ -607,6 +607,9 @@ impl Explorer {
         self.fields
             .topic
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.fields
+            .publish_properties
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.saved_subscriptions.clear();
         self.subscription_search
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -791,13 +794,47 @@ impl Explorer {
                         let _ = weak.update_in(cx, |this, window, cx| {
                             match result {
                                 Ok(()) => {
+                                    if delete_profile {
+                                        // Invalidate old polls and pending publish callbacks, even
+                                        // when the user switched profiles while deletion ran.
+                                        this.revision = this.revision.wrapping_add(1);
+                                        this.history_loading = false;
+                                        this.published.retain(|entry| entry.connection != id);
+                                        let generation =
+                                            this.publish_generation.entry(id).or_default();
+                                        *generation = generation.wrapping_add(1);
+                                        if let Some(snapshot) = &mut this.snapshot {
+                                            snapshot.profiles.retain(|profile| profile.id != id);
+                                        }
+                                        if this.edit_id == Some(id) {
+                                            this.editing = false;
+                                            this.edit_id = None;
+                                            this.editor_generation =
+                                                this.editor_generation.wrapping_add(1);
+                                        }
+                                    }
                                     if this.selected_connection == Some(id) {
                                         if delete_profile {
                                             this.selected_connection = None;
-                                            this.published.retain(|entry| entry.connection != id);
                                             this.saved_subscriptions.clear();
                                             this.subscription_revision =
                                                 this.subscription_revision.wrapping_add(1);
+                                            this.fields.topic.update(cx, |state, cx| {
+                                                state.set_value("", window, cx)
+                                            });
+                                            this.fields
+                                                .publish_properties
+                                                .update(cx, |state, cx| {
+                                                    state.set_value("", window, cx)
+                                                });
+                                            if let Some(snapshot) = &mut this.snapshot {
+                                                snapshot.topics.clear();
+                                                snapshot.topics_truncated = false;
+                                                snapshot.messages.clear();
+                                                snapshot.messages_truncated = false;
+                                                snapshot.message_topics.clear();
+                                            }
+                                            this.sizes = Rc::new(Vec::new());
                                         }
                                         this.selected_topic = None;
                                         this.reset_selection(window, cx);
