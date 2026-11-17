@@ -33,6 +33,14 @@ fn main() {
             }
         }
     }
+    // Surface renderer and platform failures that would otherwise leave a
+    // blank native window without diagnostics. Keep normal output quiet.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .try_init();
     // Configuration and service startup can touch disk; do it before GPUI starts.
     let controller = std::thread::spawn(move || match data_dir {
         Some(path) => app_core::CoreHandle::open(path),

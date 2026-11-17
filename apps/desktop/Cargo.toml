@@ -7,3 +7,4 @@ edition.workspace = true
 gpui-kit.workspace = true
 ui-gpui = { path = "../../crates/ui-gpui" }
 app-core = { path = "../../crates/app-core" }
+tracing-subscriber.workspace = true

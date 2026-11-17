@@ -165,4 +165,6 @@ On 2026-11-17 the updated Windows release binary, including saved subscriptions 
 
 The later telemetry-alpha Windows release archive includes profile deletion and compact UI state fixes and passed startup smoke; Linux source also passed workspace checks and headless desktop smoke. The newly measured queue pressure and hot-budget comparison are in [validation](VALIDATION.md). GUI input automation was blocked by a Windows access-denied error, so saved subscriptions, Publish history and the latest state transitions still need an interactive check. Full v1 gates above remain open.
 
+The compact Publish composer now leads the right column, with MQTT 5 properties and Saved subscriptions folded by default. A Linux software-OpenGL Xvfb capture visually confirmed the toolbar, 60/40 split and stacked panels; the container Vulkan path remains black even for a minimal render probe and is recorded as an environment limitation.
+
 Gate: all P0 acceptance cases pass, performance report is reproducible and known limitations are public. See [final acceptance](SPEC.md#phases-and-final-acceptance).
