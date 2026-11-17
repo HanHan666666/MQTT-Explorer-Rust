@@ -1,5 +1,5 @@
 use domain::{MessageId, TopicFilter, TopicName};
-use topic_engine::{Error, Limits, TopicTrie, VisibleRowIndex, matches_filter};
+use topic_engine::{Error, Limits, RowOrder, TopicTrie, VisibleRowIndex, matches_filter};
 
 fn trie(nodes: usize, segments: usize, bytes: usize) -> TopicTrie {
     TopicTrie::new(Limits {
@@ -129,6 +129,49 @@ fn receive_time_and_direct_counts_are_distinct_from_subtree_counts() {
     assert_eq!(meta.last_received_at, Some(later));
 }
 
+#[test]
+fn aggregate_hydration_preserves_paths_and_selects_latest_across_topics() {
+    let mut t = trie(30, 30, 100);
+    let a = t.ensure(&TopicName::new("a").unwrap()).unwrap();
+    let child = t.ensure(&TopicName::new("a/b").unwrap()).unwrap();
+    let z = t.ensure(&TopicName::new("z").unwrap()).unwrap();
+    let newer = MessageId::new();
+    let older = MessageId::new();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    t.add_message_aggregate(child, 3, Some((newer, at)))
+        .unwrap();
+    t.add_message_aggregate(a, 2, Some((older, at - std::time::Duration::from_secs(1))))
+        .unwrap();
+    t.add_message_aggregate(z, 4, None).unwrap();
+    let meta = t.get(a).unwrap();
+    assert_eq!(meta.direct_message_count, 2);
+    assert_eq!(meta.subtree_message_count, 5);
+    assert_eq!(meta.latest_message, Some(newer));
+    assert_eq!(meta.last_received_at, Some(at));
+    let mut view = VisibleRowIndex::new(&t);
+    view.expand(&t, a).unwrap();
+    view.set_order(&t, RowOrder::Messages).unwrap();
+    assert_eq!(view.rows()[0].id, a);
+    t.reset_message_aggregates();
+    assert_eq!(t.find(&TopicName::new("a/b").unwrap()), Some(child));
+    assert_eq!(t.get(a).unwrap().subtree_message_count, 0);
+    assert_eq!(t.get(a).unwrap().last_received_at, None);
+    assert!(view.is_expanded(a));
+    t.add_message_aggregate(child, 1, Some((older, at)))
+        .unwrap();
+    t.add_message_aggregate(z, u64::MAX, Some((newer, at)))
+        .unwrap();
+    t.add_message_aggregate(z, 1, None).unwrap();
+    assert_eq!(t.get(z).unwrap().direct_message_count, u64::MAX);
+    view.refresh(&t).unwrap();
+    assert_eq!(view.rows()[0].id, z);
+    assert!(view.is_expanded(a));
+    assert_eq!(
+        t.add_message_aggregate(domain::TopicId(999), 1, None),
+        Err(Error::UnknownTopic)
+    );
+}
+
 // Compare generated level combinations against an independent recursive matcher.
 proptest::proptest! {
     #[test]
@@ -157,4 +200,122 @@ proptest::proptest! {
         let parsed = TopicFilter::new(filter).unwrap();
         proptest::prop_assert_eq!(matches_filter(&parsed, &topic), expected);
     }
+}
+
+#[test]
+fn sibling_orders_preserve_hierarchy_and_empty_levels() {
+    let mut t = trie(100, 100, 1000);
+    record(&mut t, "z/b");
+    record(&mut t, "z/a");
+    record(&mut t, "a//child");
+    record(&mut t, "a/x");
+    record(&mut t, "a/x");
+    record(&mut t, "m");
+    let mut view = VisibleRowIndex::new(&t);
+    let z = view.rows()[0].id;
+    let a = view.rows()[1].id;
+    view.expand(&t, z).unwrap();
+    view.expand(&t, a).unwrap();
+    let names = |v: &VisibleRowIndex| {
+        v.rows()
+            .iter()
+            .map(|r| (t.topic(r.id).unwrap(), r.depth))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&view),
+        vec![
+            ("z".into(), 0),
+            ("z/b".into(), 1),
+            ("z/a".into(), 1),
+            ("a".into(), 0),
+            ("a/".into(), 1),
+            ("a/x".into(), 1),
+            ("m".into(), 0)
+        ]
+    );
+    view.set_order(&t, RowOrder::Alphabetical).unwrap();
+    assert_eq!(
+        names(&view),
+        vec![
+            ("a".into(), 0),
+            ("a/".into(), 1),
+            ("a/x".into(), 1),
+            ("m".into(), 0),
+            ("z".into(), 0),
+            ("z/a".into(), 1),
+            ("z/b".into(), 1)
+        ]
+    );
+    view.set_order(&t, RowOrder::Messages).unwrap();
+    assert_eq!(
+        names(&view)[..3],
+        [("a".into(), 0), ("a/x".into(), 1), ("a/".into(), 1)]
+    );
+    assert_eq!(view.subtree_topics(a), 3);
+    view.set_order(&t, RowOrder::Topics).unwrap();
+    assert_eq!(
+        names(&view)[..3],
+        [("a".into(), 0), ("a/".into(), 1), ("a/x".into(), 1)]
+    );
+    view.set_order(&t, RowOrder::Default).unwrap();
+    assert_eq!(names(&view)[0].0, "z");
+}
+
+#[test]
+fn automatic_expansion_preserves_manual_choices_and_considers_new_branches() {
+    let mut t = trie(100, 100, 1000);
+    record(&mut t, "a/b/c");
+    record(&mut t, "wide/one");
+    record(&mut t, "wide/two");
+    let mut view = VisibleRowIndex::new(&t);
+    let a = view.rows()[0].id;
+    let wide = view.rows()[1].id;
+    view.auto_expand(&t, 1).unwrap();
+    assert!(view.is_expanded(a));
+    assert!(!view.is_expanded(wide));
+    let b = view.rows()[1].id;
+    assert!(view.is_expanded(b));
+    view.collapse(a).unwrap();
+    record(&mut t, "a/b/c/d");
+    view.auto_expand(&t, 1).unwrap();
+    assert!(!view.is_expanded(a));
+    view.expand(&t, a).unwrap();
+    let c = view
+        .rows()
+        .iter()
+        .find(|r| t.topic(r.id).as_deref() == Some("a/b/c"))
+        .unwrap()
+        .id;
+    assert!(view.is_expanded(c));
+    view.reset_auto_expansion();
+    view.auto_expand(&t, 2).unwrap();
+    assert!(view.is_expanded(a));
+    assert!(view.is_expanded(wide));
+}
+
+#[test]
+fn ordering_and_auto_expansion_reject_other_tries_without_mutation() {
+    let mut a = trie(20, 20, 100);
+    let mut b = trie(20, 20, 100);
+    record(&mut a, "z/child");
+    record(&mut a, "a/child");
+    record(&mut b, "x/y");
+    let mut view = VisibleRowIndex::new(&a);
+    assert_eq!(
+        view.set_order(&b, RowOrder::Alphabetical),
+        Err(Error::WrongTrie)
+    );
+    assert_eq!(view.auto_expand(&b, 5), Err(Error::WrongTrie));
+    view.refresh(&a).unwrap();
+    assert_eq!(toplevel(&a, &view), vec!["z", "a"]);
+    assert!(view.rows().iter().all(|r| r.depth == 0));
+}
+
+fn toplevel(t: &TopicTrie, v: &VisibleRowIndex) -> Vec<String> {
+    v.rows()
+        .iter()
+        .filter(|r| r.depth == 0)
+        .map(|r| t.topic(r.id).unwrap())
+        .collect()
 }

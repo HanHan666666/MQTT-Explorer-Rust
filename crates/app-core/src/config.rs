@@ -8,7 +8,7 @@ use thiserror::Error;
 const MIB: u64 = 1024 * 1024;
 const MAX_PROFILES: i64 = 10_000;
 pub(crate) const MAX_SUBSCRIPTIONS: usize = 1_000;
-const MAX_JSON_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_JSON_BYTES: usize = 64 * 1024;
 
 // Cap serialization while it is written, rather than allocating an oversized JSON string.
 fn bounded_json<T: Serialize>(value: &T) -> Result<String, ConfigError> {
@@ -76,6 +76,27 @@ pub enum ThemeMode {
     Light,
     Dark,
 }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TopicOrder {
+    #[default]
+    Default,
+    Alphabetical,
+    Messages,
+    Topics,
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TimeFormat {
+    #[default]
+    English,
+    ISO8601,
+    UtcEpoch,
+}
+fn default_auto_expand_limit() -> u32 {
+    2
+}
+fn default_show_activity() -> bool {
+    true
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSettings {
     pub hot_bytes: u64,
@@ -84,6 +105,16 @@ pub struct AppSettings {
     pub metadata_count: u64,
     pub read_cache_bytes: u64,
     pub theme: ThemeMode,
+    #[serde(default = "default_auto_expand_limit")]
+    pub auto_expand_limit: u32,
+    #[serde(default)]
+    pub topic_order: TopicOrder,
+    #[serde(default = "default_show_activity")]
+    pub show_activity: bool,
+    #[serde(default)]
+    pub quick_preview: bool,
+    #[serde(default)]
+    pub time_format: TimeFormat,
 }
 impl Default for AppSettings {
     fn default() -> Self {
@@ -94,11 +125,19 @@ impl Default for AppSettings {
             metadata_count: 1_000_000,
             read_cache_bytes: 32 * MIB,
             theme: ThemeMode::System,
+            auto_expand_limit: default_auto_expand_limit(),
+            topic_order: TopicOrder::default(),
+            show_activity: default_show_activity(),
+            quick_preview: false,
+            time_format: TimeFormat::default(),
         }
     }
 }
 impl AppSettings {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.auto_expand_limit > 1_000_000 {
+            return Err(ConfigError::Settings("auto expand limit out of range"));
+        }
         if self.max_payload_bytes == 0 || self.max_payload_bytes > 16 * MIB {
             return Err(ConfigError::Settings(
                 "payload limit must be 1 byte to 16 MiB",
@@ -459,6 +498,59 @@ mod tests {
             Err(ConfigError::WebSocketUrl)
         ));
         assert!(store.profiles().unwrap().is_empty());
+    }
+    #[test]
+    fn legacy_settings_receive_ui_defaults() {
+        let store = ConfigStore::open(":memory:").unwrap();
+        let legacy = r#"{"hot_bytes":268435456,"archive_bytes":2147483648,"max_payload_bytes":16777216,"metadata_count":1000000,"read_cache_bytes":33554432,"theme":"Dark"}"#;
+        store
+            .connection
+            .execute("INSERT INTO settings(id,json) VALUES (1,?1)", [legacy])
+            .unwrap();
+        assert_eq!(
+            store.settings().unwrap(),
+            AppSettings {
+                theme: ThemeMode::Dark,
+                ..Default::default()
+            }
+        );
+    }
+    #[test]
+    fn ui_settings_round_trip_and_expand_limit_is_validated() {
+        let mut store = ConfigStore::open(":memory:").unwrap();
+        for (order, time_format) in [
+            (TopicOrder::Default, TimeFormat::English),
+            (TopicOrder::Alphabetical, TimeFormat::ISO8601),
+            (TopicOrder::Messages, TimeFormat::UtcEpoch),
+            (TopicOrder::Topics, TimeFormat::English),
+        ] {
+            let settings = AppSettings {
+                auto_expand_limit: 1_000_000,
+                topic_order: order,
+                show_activity: false,
+                quick_preview: true,
+                time_format,
+                ..Default::default()
+            };
+            store.set_settings(&settings).unwrap();
+            assert_eq!(store.settings().unwrap(), settings);
+        }
+        let saved = store.settings().unwrap();
+        let invalid = AppSettings {
+            auto_expand_limit: 1_000_001,
+            ..saved.clone()
+        };
+        assert!(matches!(
+            store.set_settings(&invalid),
+            Err(ConfigError::Settings(_))
+        ));
+        assert_eq!(store.settings().unwrap(), saved);
+        let zero = AppSettings {
+            auto_expand_limit: 0,
+            ..saved
+        };
+        store.set_settings(&zero).unwrap();
+        assert_eq!(store.settings().unwrap(), zero);
     }
     #[test]
     fn will_payload_limit_is_enforced_before_saving() {

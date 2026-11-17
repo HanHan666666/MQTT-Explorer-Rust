@@ -1,4 +1,5 @@
 use app_core::CoreHandle;
+use app_core::config::TopicOrder;
 use archive_sqlite::repository::{ArchiveRecord, Repository};
 use bytes::Bytes;
 use domain::{
@@ -29,6 +30,175 @@ fn profile() -> ConnectionProfile {
 
 fn temp_path() -> PathBuf {
     std::env::temp_dir().join(format!("mqtt-core-recovery-{}", uuid::Uuid::new_v4()))
+}
+
+#[tokio::test]
+async fn restored_tree_applies_preferences_and_preserves_manual_collapse() {
+    let path = temp_path();
+    std::fs::create_dir_all(&path).unwrap();
+    let profile = profile();
+    {
+        let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
+        let records: Vec<_> = ["z/one", "z/two", "a/branch/leaf"]
+            .into_iter()
+            .map(|name| ArchiveRecord {
+                topic: TopicName::new(name).unwrap(),
+                meta: MessageMeta {
+                    id: MessageId::new(),
+                    connection_id: profile.id,
+                    topic_id: TopicId(1),
+                    received_at: SystemTime::now(),
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    duplicate: false,
+                    payload_len: 1,
+                    properties: None,
+                    payload_state: PayloadState::PendingArchive,
+                },
+                payload: Bytes::from_static(b"x"),
+            })
+            .collect();
+        archive.append_batch(&records).unwrap();
+    }
+    let core = CoreHandle::open(path.clone()).unwrap();
+    core.upsert_profile_with_password(profile.clone(), None)
+        .await
+        .unwrap();
+    let mut settings = core.settings().await.unwrap();
+    settings.topic_order = TopicOrder::Topics;
+    core.set_settings(settings.clone()).await.unwrap();
+    let snapshot = core
+        .snapshot(Some(profile.id), None, String::new())
+        .await
+        .unwrap();
+    let names: Vec<_> = snapshot.topics.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["a", "a/branch", "a/branch/leaf", "z", "z/one", "z/two"]
+    );
+    let a = &snapshot.topics[0];
+    assert_eq!(a.subtopics, 2);
+    assert!(a.expanded);
+    assert_eq!(snapshot.topics[2].count, 1);
+    core.expand_topic(profile.id, a.id, false).await.unwrap();
+    let collapsed = core
+        .snapshot(Some(profile.id), None, String::new())
+        .await
+        .unwrap();
+    assert!(!collapsed.topics.iter().any(|r| r.name == "a/branch"));
+    settings.topic_order = TopicOrder::Alphabetical;
+    core.set_settings(settings.clone()).await.unwrap();
+    let collapsed = core
+        .snapshot(Some(profile.id), None, String::new())
+        .await
+        .unwrap();
+    assert!(!collapsed.topics.iter().any(|r| r.name == "a/branch"));
+    settings.auto_expand_limit = 1;
+    core.set_settings(settings.clone()).await.unwrap();
+    let changed = core
+        .snapshot(Some(profile.id), None, String::new())
+        .await
+        .unwrap();
+    assert!(changed.topics.iter().any(|r| r.name == "a/branch/leaf"));
+    assert!(!changed.topics.iter().any(|r| r.name == "z/one"));
+    core.shutdown().await.unwrap();
+    let reopened = CoreHandle::open(path.clone()).unwrap();
+    assert_eq!(reopened.settings().await.unwrap(), settings);
+    let restored = reopened
+        .snapshot(Some(profile.id), None, String::new())
+        .await
+        .unwrap();
+    assert!(restored.topics.iter().any(|r| r.name == "a/branch/leaf"));
+    assert!(!restored.topics.iter().any(|r| r.name == "z/one"));
+    reopened.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn restored_message_aggregates_include_descendants_and_order_siblings() {
+    use std::time::Duration;
+    let path = temp_path();
+    std::fs::create_dir_all(&path).unwrap();
+    let connection = profile();
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    {
+        let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
+        let records: Vec<_> = [("a/child", 1), ("z/one", 2), ("z/one", 3), ("z/two", 4)]
+            .into_iter()
+            .map(|(name, seconds)| ArchiveRecord {
+                topic: TopicName::new(name).unwrap(),
+                meta: MessageMeta {
+                    id: MessageId::new(),
+                    connection_id: connection.id,
+                    topic_id: TopicId(1),
+                    received_at: base + Duration::from_secs(seconds),
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    duplicate: false,
+                    payload_len: 1,
+                    properties: None,
+                    payload_state: PayloadState::PendingArchive,
+                },
+                payload: Bytes::from_static(b"x"),
+            })
+            .collect();
+        archive.append_batch(&records).unwrap();
+    }
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let mut settings = core.settings().await.unwrap();
+    settings.topic_order = TopicOrder::Messages;
+    core.set_settings(settings).await.unwrap();
+    let snapshot = core
+        .snapshot(Some(connection.id), None, String::new())
+        .await
+        .unwrap();
+    let root = &snapshot.topics[0];
+    assert_eq!(root.name, "z");
+    assert_eq!(root.count, 0);
+    assert_eq!(root.subtopics, 2);
+    assert_eq!(root.subtree_messages, 3);
+    assert_eq!(root.last_received_at, Some(base + Duration::from_secs(4)));
+    let one = snapshot
+        .topics
+        .iter()
+        .find(|row| row.name == "z/one")
+        .unwrap();
+    assert_eq!(one.count, 2);
+    assert_eq!(one.subtree_messages, 2);
+    assert_eq!(one.last_received_at, Some(base + Duration::from_secs(3)));
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn visual_settings_keep_existing_session() {
+    let path = temp_path();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let profile = profile();
+    core.upsert_profile_with_password(profile.clone(), None)
+        .await
+        .unwrap();
+    core.connect(profile.id).await.unwrap();
+    let mut settings = core.settings().await.unwrap();
+    settings.topic_order = TopicOrder::Alphabetical;
+    settings.auto_expand_limit = 4;
+    core.set_settings(settings).await.unwrap();
+    let snapshot = core
+        .snapshot(Some(profile.id), None, String::new())
+        .await
+        .unwrap();
+    assert!(
+        snapshot
+            .connections
+            .iter()
+            .any(|connection| connection.id == profile.id)
+    );
+    assert!(matches!(
+        core.disconnect(profile.id).await,
+        Ok(()) | Err(app_core::CoreError::Connection)
+    ));
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
 }
 
 #[tokio::test]

@@ -105,3 +105,97 @@ fn subscription_limit_preserves_saved_filters() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn replace_subscriptions_is_atomic_and_survives_reopen() {
+    let dir = std::env::temp_dir().join(format!(
+        "mqtt-subscription-replace-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let profile = ConnectionProfile {
+        id: ConnectionId::new(),
+        name: "replace test".into(),
+        protocol: ProtocolVersion::V311,
+        client_id: "replace-test".into(),
+        transport: Transport::Tcp {
+            host: "127.0.0.1".into(),
+            port: 1883,
+        },
+        username: None,
+        password: None,
+        proxy: None,
+        keep_alive_seconds: 30,
+        clean_start: true,
+        session_expiry_seconds: None,
+        will: None,
+    };
+    let sub = |filter: &str, qos| Subscription {
+        filter: TopicFilter::new(filter).unwrap(),
+        qos,
+    };
+    let original = vec![sub("old/+", QoS::AtMostOnce)];
+    let replacement = vec![
+        sub("new/#", QoS::AtLeastOnce),
+        sub("status", QoS::AtMostOnce),
+    ];
+    let core = CoreHandle::open(dir.clone()).unwrap();
+    core.upsert_profile_with_password(profile.clone(), None)
+        .await
+        .unwrap();
+    core.replace_subscriptions(profile.id, original.clone())
+        .await
+        .unwrap();
+    // Duplicate filters fail at the database constraint after deletion, rolling
+    // the entire transaction back to the prior set.
+    assert!(matches!(
+        core.replace_subscriptions(profile.id, vec![original[0].clone(), original[0].clone()])
+            .await,
+        Err(CoreError::Configuration)
+    ));
+    assert_eq!(core.subscriptions(profile.id).await.unwrap(), original);
+    let too_many = vec![sub("extra", QoS::AtMostOnce); 1_001];
+    assert!(matches!(
+        core.replace_subscriptions(profile.id, too_many).await,
+        Err(CoreError::Configuration)
+    ));
+    let oversized = vec![
+        sub(&"x".repeat(60_000), QoS::AtMostOnce),
+        sub(&"y".repeat(60_000), QoS::AtMostOnce),
+    ];
+    assert!(matches!(
+        core.replace_subscriptions(profile.id, oversized).await,
+        Err(CoreError::Configuration)
+    ));
+    assert_eq!(core.subscriptions(profile.id).await.unwrap(), original);
+    assert!(matches!(
+        core.replace_subscriptions(ConnectionId::new(), replacement.clone())
+            .await,
+        Err(CoreError::NotFound)
+    ));
+    core.replace_subscriptions(profile.id, replacement.clone())
+        .await
+        .unwrap();
+    core.connect(profile.id).await.unwrap();
+    core.replace_subscriptions(profile.id, original.clone())
+        .await
+        .unwrap();
+    assert_eq!(core.subscriptions(profile.id).await.unwrap(), original);
+    assert!(
+        core.snapshot(Some(profile.id), None, String::new())
+            .await
+            .unwrap()
+            .connections
+            .iter()
+            .any(|connection| connection.id == profile.id)
+    );
+    core.shutdown().await.unwrap();
+    let reopened = CoreHandle::open(dir.clone()).unwrap();
+    assert_eq!(reopened.subscriptions(profile.id).await.unwrap(), original);
+    reopened
+        .replace_subscriptions(profile.id, Vec::new())
+        .await
+        .unwrap();
+    assert!(reopened.subscriptions(profile.id).await.unwrap().is_empty());
+    reopened.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

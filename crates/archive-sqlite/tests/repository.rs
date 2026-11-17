@@ -201,14 +201,14 @@ fn unsupported_future_schema_is_preserved_for_a_newer_version() {
     let db = Db::new();
     {
         let connection = rusqlite::Connection::open(&db.0).unwrap();
-        connection.pragma_update(None, "user_version", 2).unwrap();
+        connection.pragma_update(None, "user_version", 3).unwrap();
         connection
             .execute_batch("CREATE TABLE future_data(value BLOB NOT NULL); INSERT INTO future_data VALUES (x'00ff');")
             .unwrap();
     }
     assert!(matches!(
         Repository::open(&db.0),
-        Err(archive_sqlite::repository::Error::SchemaVersion(2))
+        Err(archive_sqlite::repository::Error::SchemaVersion(3))
     ));
     let connection = rusqlite::Connection::open(&db.0).unwrap();
     let version: i64 = connection
@@ -217,8 +217,111 @@ fn unsupported_future_schema_is_preserved_for_a_newer_version() {
     let data: Vec<u8> = connection
         .query_row("SELECT value FROM future_data", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     assert_eq!(data, [0, 255]);
+}
+
+#[test]
+fn topic_aggregates_are_transactional_paginated_and_track_retention() {
+    let db = Db::new();
+    let conn = ConnectionId::new();
+    let mut r = Repository::open(&db.0).unwrap();
+    let mut older = record(
+        conn,
+        MessageId(Uuid::from_u128(1)),
+        Bytes::from_static(b"a"),
+    );
+    older.topic = TopicName::new("a").unwrap();
+    older.meta.received_at = UNIX_EPOCH + Duration::from_secs(1);
+    let mut newest = older.clone();
+    newest.meta.id = MessageId(Uuid::from_u128(2));
+    newest.meta.received_at = UNIX_EPOCH + Duration::from_secs(2);
+    let mut tied = newest.clone();
+    tied.meta.id = MessageId(Uuid::from_u128(3));
+    let mut other = older.clone();
+    other.meta.id = MessageId(Uuid::from_u128(4));
+    other.topic = TopicName::new("b").unwrap();
+    r.append_batch(&[newest.clone(), older.clone(), tied.clone(), other.clone()])
+        .unwrap();
+    let first = r.topic_aggregates(conn, None, 1).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].topic.as_str(), "a");
+    assert_eq!(first[0].count, 3);
+    assert_eq!(first[0].latest, Some((tied.meta.id, tied.meta.received_at)));
+    let second = r.topic_aggregates(conn, Some("a"), 1).unwrap();
+    assert_eq!(second[0].topic.as_str(), "b");
+    assert_eq!(second[0].count, 1);
+    assert!(r.append_batch(&[older.clone()]).is_err());
+    assert_eq!(r.topic_aggregates(conn, None, 1).unwrap()[0], first[0]);
+    // Exercise replacement of the newest item independently of oldest-first pruning.
+    let db_connection = rusqlite::Connection::open(&db.0).unwrap();
+    db_connection
+        .execute(
+            "DELETE FROM archived_messages WHERE id=?1",
+            [tied.meta.id.0.to_string()],
+        )
+        .unwrap();
+    let aggregate = r.topic_aggregates(conn, None, 1).unwrap().remove(0);
+    assert_eq!(aggregate.count, 2);
+    assert_eq!(
+        aggregate.latest,
+        Some((newest.meta.id, newest.meta.received_at))
+    );
+    r.prune(RetentionPolicy {
+        max_logical_bytes: None,
+        max_messages: Some(0),
+        before: None,
+        max_tombstones: 10,
+    })
+    .unwrap();
+    for aggregate in r.topic_aggregates(conn, None, 10).unwrap() {
+        assert_eq!(aggregate.count, 0);
+        assert_eq!(aggregate.latest, None);
+    }
+}
+
+#[test]
+fn version_one_archive_is_backfilled_from_existing_message_metadata() {
+    let db = Db::new();
+    let conn = ConnectionId::new();
+    let first = MessageId(Uuid::from_u128(1));
+    let latest = MessageId(Uuid::from_u128(2));
+    {
+        let c = rusqlite::Connection::open(&db.0).unwrap();
+        c.execute_batch("CREATE TABLE profiles(id TEXT PRIMARY KEY NOT NULL);
+            CREATE TABLE topics(id INTEGER PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, topic TEXT NOT NULL, UNIQUE(profile_id, topic), UNIQUE(profile_id, id));
+            CREATE TABLE archived_messages(id TEXT PRIMARY KEY NOT NULL, profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, topic_id INTEGER NOT NULL, received_at_ns INTEGER NOT NULL, qos INTEGER NOT NULL, retain INTEGER NOT NULL, dup INTEGER NOT NULL, payload_len INTEGER NOT NULL, properties_json TEXT, payload BLOB NOT NULL, FOREIGN KEY(profile_id,topic_id) REFERENCES topics(profile_id,id) ON DELETE CASCADE);
+            CREATE INDEX archived_topic_time ON archived_messages(profile_id,topic_id,received_at_ns DESC,id DESC);
+            CREATE INDEX archived_oldest ON archived_messages(received_at_ns,id);
+            CREATE TABLE tombstones(id TEXT PRIMARY KEY NOT NULL, profile_id TEXT NOT NULL, received_at_ns INTEGER NOT NULL);
+            CREATE INDEX tombstones_oldest ON tombstones(received_at_ns,id);
+            PRAGMA user_version=1;").unwrap();
+        c.execute("INSERT INTO profiles VALUES (?1)", [conn.0.to_string()])
+            .unwrap();
+        c.execute(
+            "INSERT INTO topics(id,profile_id,topic) VALUES (1,?1,'a')",
+            [conn.0.to_string()],
+        )
+        .unwrap();
+        for (id, ns) in [(first, 10_i64), (latest, 20_i64)] {
+            c.execute(
+                "INSERT INTO archived_messages VALUES (?1,?2,1,?3,0,0,0,1,NULL,x'78')",
+                rusqlite::params![id.0.to_string(), conn.0.to_string(), ns],
+            )
+            .unwrap();
+        }
+    }
+    let r = Repository::open(&db.0).unwrap();
+    let rows = r.topic_aggregates(conn, None, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].count, 2);
+    assert_eq!(
+        rows[0].latest,
+        Some((latest, UNIX_EPOCH + Duration::from_nanos(20)))
+    );
+    drop(r);
+    let reopened = Repository::open(&db.0).unwrap();
+    assert_eq!(reopened.topic_aggregates(conn, None, 10).unwrap(), rows);
 }
 #[test]
 fn retention_tombstones_and_clear_are_observable() {

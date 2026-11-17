@@ -1,4 +1,4 @@
-use crate::config::{AppSettings, ConfigStore, CredentialVault, OsCredentialVault};
+use crate::config::{AppSettings, ConfigStore, CredentialVault, OsCredentialVault, TopicOrder};
 use archive_sqlite::repository::{ArchiveRecord, PayloadLookup, Repository};
 use bytes::Bytes;
 use domain::{
@@ -16,7 +16,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use topic_engine::{Limits as TopicLimits, TopicTrie};
+use topic_engine::{Limits as TopicLimits, RowOrder, TopicTrie};
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -65,9 +65,21 @@ pub struct TopicRow {
     pub id: TopicId,
     pub name: String,
     pub count: u64,
+    pub subtopics: usize,
+    /// Retained and unarchived messages at this node and all descendants.
+    pub subtree_messages: u64,
+    pub last_received_at: Option<SystemTime>,
     pub depth: usize,
     pub has_children: bool,
     pub expanded: bool,
+}
+fn row_order(order: TopicOrder) -> RowOrder {
+    match order {
+        TopicOrder::Default => RowOrder::Default,
+        TopicOrder::Alphabetical => RowOrder::Alphabetical,
+        TopicOrder::Messages => RowOrder::Messages,
+        TopicOrder::Topics => RowOrder::Topics,
+    }
 }
 #[derive(Clone, Debug)]
 pub struct HistoryCursor {
@@ -131,6 +143,7 @@ enum Request {
     Connect(ConnectionId, Reply<()>),
     Disconnect(ConnectionId, Reply<()>),
     Subscriptions(ConnectionId, Reply<Vec<Subscription>>),
+    ReplaceSubscriptions(ConnectionId, Vec<Subscription>, Reply<()>),
     Subscribe(ConnectionId, Subscription, OwnedSemaphorePermit, Reply<()>),
     Unsubscribe(ConnectionId, TopicFilter, OwnedSemaphorePermit, Reply<()>),
     Publish(
@@ -325,6 +338,32 @@ impl CoreHandle {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
         self.send(Request::Subscriptions(id, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    /// Atomically replaces the saved desired subscriptions. An active session
+    /// is unchanged; the replacement takes effect on the next connection.
+    /// Rejection leaves saved filters unchanged.
+    pub async fn replace_subscriptions(
+        &self,
+        id: ConnectionId,
+        subscriptions: Vec<Subscription>,
+    ) -> Result<(), CoreError> {
+        let _admission = self.admission()?;
+        // Bound queued request memory before handing the vector to the worker.
+        if subscriptions.len() > crate::config::MAX_SUBSCRIPTIONS {
+            return Err(CoreError::Configuration);
+        }
+        if subscriptions
+            .iter()
+            .try_fold(0usize, |bytes, sub| {
+                bytes.checked_add(sub.filter.as_str().len())
+            })
+            .is_none_or(|bytes| bytes > crate::config::MAX_JSON_BYTES)
+        {
+            return Err(CoreError::Configuration);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::ReplaceSubscriptions(id, subscriptions, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn subscribe(
@@ -578,8 +617,98 @@ struct Worker {
     archive_metrics: ArchiveMetrics,
     received: HashMap<ConnectionId, (u64, u64)>,
     dirty_views: std::collections::HashSet<ConnectionId>,
+    pending_hydration: std::collections::HashSet<ConnectionId>,
 }
 impl Worker {
+    fn refresh_view(&mut self, id: ConnectionId) -> Result<(), CoreError> {
+        let Some(trie) = self.tries.get(&id) else {
+            return Ok(());
+        };
+        let view = self
+            .visible
+            .entry(id)
+            .or_insert_with(|| topic_engine::VisibleRowIndex::new(trie));
+        view.set_order(trie, row_order(self.settings.topic_order))
+            .and_then(|_| view.auto_expand(trie, self.settings.auto_expand_limit as usize))
+            .map_err(|_| CoreError::Storage)?;
+        self.dirty_views.remove(&id);
+        Ok(())
+    }
+    // The archive maintains one aggregate per topic, so hydration visits topic
+    // metadata in bounded pages rather than reading messages or payloads.
+    // Propagation costs O(sum of topic depths), bounded by trie capacity.
+    fn hydrate_aggregates(&mut self, id: ConnectionId) -> Result<(), CoreError> {
+        self.pending_hydration.insert(id);
+        self.trie(id)?.reset_message_aggregates();
+        let mut after = None;
+        loop {
+            let page = self
+                .archive
+                .topic_aggregates(id, after.as_deref(), 500)
+                .map_err(|_| CoreError::Storage)?;
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|row| row.topic.as_str().to_owned());
+            let done = page.len() < 500;
+            let trie = self.tries.get_mut(&id).ok_or(CoreError::Storage)?;
+            for aggregate in page {
+                let topic = trie
+                    .ensure(&aggregate.topic)
+                    .map_err(|_| CoreError::Storage)?;
+                trie.add_message_aggregate(topic, aggregate.count, aggregate.latest)
+                    .map_err(|_| CoreError::Storage)?;
+            }
+            if done {
+                break;
+            }
+        }
+        let trie = self.tries.get_mut(&id).ok_or(CoreError::Storage)?;
+        let mut pending_error = false;
+        self.hot.visit_metadata(|meta| {
+            if meta.connection_id == id
+                && matches!(
+                    meta.payload_state,
+                    PayloadState::Hot | PayloadState::PendingArchive
+                )
+            {
+                pending_error |= trie
+                    .add_message_aggregate(meta.topic_id, 1, Some((meta.id, meta.received_at)))
+                    .is_err();
+            }
+        });
+        if pending_error {
+            return Err(CoreError::Storage);
+        }
+        self.dirty_views.insert(id);
+        self.pending_hydration.remove(&id);
+        Ok(())
+    }
+    fn rehydrate_loaded_aggregates(&mut self) -> Result<(), CoreError> {
+        let ids: Vec<_> = self.tries.keys().copied().collect();
+        self.pending_hydration.extend(ids.iter().copied());
+        for id in ids {
+            self.hydrate_aggregates(id)?;
+        }
+        Ok(())
+    }
+    fn apply_tree_settings(&mut self, previous: &AppSettings) {
+        let expand_changed = previous.auto_expand_limit != self.settings.auto_expand_limit;
+        if !expand_changed && previous.topic_order == self.settings.topic_order {
+            return;
+        }
+        if expand_changed {
+            for view in self.visible.values_mut() {
+                view.reset_auto_expansion();
+            }
+        }
+        let ids: Vec<_> = self.tries.keys().copied().collect();
+        for id in ids {
+            if self.refresh_view(id).is_err() {
+                self.degraded = true;
+            }
+        }
+    }
     fn open(
         dir: PathBuf,
         sender: mpsc::WeakSender<Request>,
@@ -624,6 +753,7 @@ impl Worker {
             archive_metrics: ArchiveMetrics::default(),
             received: HashMap::new(),
             dirty_views: std::collections::HashSet::new(),
+            pending_hydration: std::collections::HashSet::new(),
         })
     }
     fn trie(&mut self, id: ConnectionId) -> Result<&mut TopicTrie, CoreError> {
@@ -647,6 +777,7 @@ impl Worker {
             self.tries.remove(&idle);
             self.visible.remove(&idle);
             self.dirty_views.remove(&idle);
+            self.pending_hydration.remove(&idle);
         }
         if let std::collections::hash_map::Entry::Vacant(entry) = self.tries.entry(id) {
             let trie = TopicTrie::new(TopicLimits {
@@ -713,6 +844,9 @@ impl Worker {
                     })
                     .map_err(|_| CoreError::Storage)?;
                 self.evicted_messages = self.evicted_messages.saturating_add(stats.messages);
+                if stats.messages > 0 {
+                    self.rehydrate_loaded_aggregates()?;
+                }
                 self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
                 self.archive.vacuum().map_err(|_| CoreError::Storage)?;
                 self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
@@ -790,6 +924,9 @@ impl Worker {
             })
             .map_err(|_| CoreError::Storage)?;
         self.evicted_messages = self.evicted_messages.saturating_add(pruned.messages);
+        if pruned.messages > 0 {
+            self.rehydrate_loaded_aggregates()?;
+        }
         self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
         self.archive.vacuum().map_err(|_| CoreError::Storage)?;
         self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
@@ -851,10 +988,6 @@ impl Worker {
         let duplicate = message.duplicate;
         let properties = message.properties.clone();
         let at = SystemTime::now();
-        let prior_nodes = self
-            .tries
-            .get(&id)
-            .map_or(0, |trie| trie.stats().node_count);
         let topic_id = match self
             .trie(id)
             .and_then(|t| t.ensure(&topic).map_err(|_| CoreError::Storage))
@@ -889,13 +1022,8 @@ impl Worker {
             self.degraded = true;
             return (false, envelope);
         }
-        if self
-            .tries
-            .get(&id)
-            .is_some_and(|trie| trie.stats().node_count != prior_nodes)
-        {
-            self.dirty_views.insert(id);
-        }
+        // Message-count ordering can change even when no new node was added.
+        self.dirty_views.insert(id);
         let counters = self.received.entry(id).or_default();
         counters.0 = counters.0.saturating_add(1);
         counters.1 = counters
@@ -947,11 +1075,11 @@ impl Worker {
         let mut topics = Vec::new();
         let mut topics_truncated = false;
         if let Some(trie) = id.and_then(|id| self.tries.get(&id)) {
+            let view = self
+                .visible
+                .get(&id.expect("trie selected"))
+                .ok_or(CoreError::Storage)?;
             let (rows, truncated): (Vec<(TopicId, usize)>, bool) = if search.is_empty() {
-                let view = self
-                    .visible
-                    .get(&id.expect("trie selected"))
-                    .ok_or(CoreError::Storage)?;
                 (
                     view.rows()
                         .iter()
@@ -965,35 +1093,16 @@ impl Worker {
                 (ids.into_iter().map(|id| (id, 0)).collect(), truncated)
             };
             topics_truncated = truncated;
-            let mut hot_counts = HashMap::<TopicId, u64>::new();
-            self.hot.visit_metadata(|m| {
-                if Some(m.connection_id) == id
-                    && matches!(
-                        m.payload_state,
-                        PayloadState::Hot | PayloadState::PendingArchive
-                    )
-                {
-                    let n = hot_counts.entry(m.topic_id).or_default();
-                    *n = n.saturating_add(1)
-                }
-            });
             for (tid, depth) in rows {
                 let name = trie.topic(tid).unwrap_or_default();
-                // A leading slash creates an empty intermediate level, which is
-                // visible in the tree but cannot itself be an MQTT topic name.
-                let count = if name.is_empty() {
-                    0
-                } else {
-                    let parsed = TopicName::new(name.clone()).map_err(|_| CoreError::Storage)?;
-                    self.archive
-                        .topic_count(id.expect("trie selected"), &parsed)
-                        .map_err(|_| CoreError::Storage)?
-                        .saturating_add(hot_counts.get(&tid).copied().unwrap_or(0))
-                };
+                let meta = trie.get(tid).ok_or(CoreError::Storage)?;
                 topics.push(TopicRow {
                     id: tid,
                     name,
-                    count,
+                    count: meta.direct_message_count,
+                    subtopics: view.subtree_topics(tid),
+                    subtree_messages: meta.subtree_message_count,
+                    last_received_at: meta.last_received_at,
                     depth,
                     has_children: trie.has_children(tid),
                     expanded: self
@@ -1222,29 +1331,16 @@ impl Worker {
         Ok(rows)
     }
     fn restore(&mut self, id: ConnectionId) -> Result<(), CoreError> {
-        let mut after = None;
-        loop {
-            let page = self
-                .archive
-                .list_topics(id, after.as_deref(), 500)
-                .map_err(|_| CoreError::Storage)?;
-            if page.is_empty() {
-                break;
-            }
-            for topic in &page {
-                self.trie(id)?
-                    .ensure(topic)
-                    .map_err(|_| CoreError::Storage)?;
-            }
-            after = page.last().map(|t| t.as_str().to_owned());
-            if page.len() < 500 {
-                break;
-            }
+        let result = self
+            .hydrate_aggregates(id)
+            .and_then(|_| self.refresh_view(id));
+        if result.is_err() {
+            self.tries.remove(&id);
+            self.visible.remove(&id);
+            self.dirty_views.remove(&id);
+            self.pending_hydration.remove(&id);
         }
-        let trie = self.trie(id)?;
-        let view = topic_engine::VisibleRowIndex::new(trie);
-        self.visible.insert(id, view);
-        Ok(())
+        result
     }
     fn connect(&mut self, id: ConnectionId) -> Result<(), CoreError> {
         let profile = self
@@ -1432,6 +1528,7 @@ impl Worker {
                         self.tries.remove(&id);
                         self.visible.remove(&id);
                         self.dirty_views.remove(&id);
+                        self.pending_hydration.remove(&id);
                         self.received.remove(&id);
                         Ok(())
                     })();
@@ -1443,6 +1540,21 @@ impl Worker {
                 Request::SetSettings(s, tx) => {
                     let result = (|| {
                         s.validate().map_err(|_| CoreError::Configuration)?;
+                        // Visual preferences update while the existing broker
+                        // sessions and hot-store contents continue untouched.
+                        if s.hot_bytes == self.settings.hot_bytes
+                            && s.archive_bytes == self.settings.archive_bytes
+                            && s.max_payload_bytes == self.settings.max_payload_bytes
+                            && s.metadata_count == self.settings.metadata_count
+                            && s.read_cache_bytes == self.settings.read_cache_bytes
+                        {
+                            self.config
+                                .set_settings(&s)
+                                .map_err(|_| CoreError::Configuration)?;
+                            let previous = std::mem::replace(&mut self.settings, s);
+                            self.apply_tree_settings(&previous);
+                            return Ok(());
+                        }
                         let replacement = HotStore::new(StoragePolicy {
                             hot_bytes: usize::try_from(s.hot_bytes)
                                 .map_err(|_| CoreError::Configuration)?,
@@ -1479,7 +1591,8 @@ impl Worker {
                             .set_settings(&s)
                             .map_err(|_| CoreError::Configuration)?;
                         self.hot = replacement;
-                        self.settings = s;
+                        let previous = std::mem::replace(&mut self.settings, s);
+                        self.apply_tree_settings(&previous);
                         Ok(())
                     })();
                     let _ = tx.send(result);
@@ -1511,6 +1624,18 @@ impl Worker {
                         // ConfigStore bounds the count and total serialized bytes.
                         self.config
                             .subscriptions(id)
+                            .map_err(|_| CoreError::Configuration)
+                    })();
+                    let _ = tx.send(result);
+                }
+                Request::ReplaceSubscriptions(id, subscriptions, tx) => {
+                    let result = (|| {
+                        self.config
+                            .profile(id)
+                            .map_err(|_| CoreError::Configuration)?
+                            .ok_or(CoreError::NotFound)?;
+                        self.config
+                            .set_subscriptions(id, &subscriptions)
                             .map_err(|_| CoreError::Configuration)
                     })();
                     let _ = tx.send(result);
@@ -1598,43 +1723,33 @@ impl Worker {
                     }
                 }
                 Request::Snapshot(id, topic, search, tx) => {
-                    if let Some(connection) = id
-                        && self.dirty_views.remove(&connection)
-                        && let Some(trie) = self.tries.get(&connection)
-                    {
-                        let view = self
-                            .visible
-                            .entry(connection)
-                            .or_insert_with(|| topic_engine::VisibleRowIndex::new(trie));
-                        if view.refresh(trie).is_err() {
-                            self.degraded = true;
-                        }
-                    }
                     let result = if let Some(connection) = id {
-                        if !self.tries.contains_key(&connection) {
-                            self.restore(connection)
-                                .and_then(|_| self.snapshot(id, topic, &search))
-                        } else {
+                        (|| {
+                            if !self.tries.contains_key(&connection) {
+                                self.restore(connection)?;
+                            } else if self.pending_hydration.contains(&connection) {
+                                self.hydrate_aggregates(connection)?;
+                                self.refresh_view(connection)?;
+                            } else if self.dirty_views.contains(&connection)
+                                || !self.visible.contains_key(&connection)
+                            {
+                                self.refresh_view(connection)?;
+                            }
                             self.snapshot(id, topic, &search)
-                        }
+                        })()
                     } else {
                         self.snapshot(id, topic, &search)
                     };
                     let _ = tx.send(result);
                 }
                 Request::Expand(id, topic, expanded, tx) => {
-                    if self.dirty_views.remove(&id)
-                        && let Some(trie) = self.tries.get(&id)
-                    {
-                        let view = self
-                            .visible
-                            .entry(id)
-                            .or_insert_with(|| topic_engine::VisibleRowIndex::new(trie));
-                        if view.refresh(trie).is_err() {
-                            self.degraded = true;
-                        }
-                    }
                     let result = (|| {
+                        if self.pending_hydration.contains(&id) {
+                            self.hydrate_aggregates(id)?;
+                        }
+                        if self.dirty_views.contains(&id) || !self.visible.contains_key(&id) {
+                            self.refresh_view(id)?;
+                        }
                         let trie = self.tries.get(&id).ok_or(CoreError::NotFound)?;
                         let view = self
                             .visible
@@ -1701,6 +1816,7 @@ impl Worker {
                         self.tries.remove(&id);
                         self.visible.remove(&id);
                         self.dirty_views.remove(&id);
+                        self.pending_hydration.remove(&id);
                     }
                     let _ = tx.send(result);
                 }

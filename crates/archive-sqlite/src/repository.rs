@@ -43,6 +43,13 @@ pub struct ArchiveRecord {
     pub topic: TopicName,
     pub payload: Bytes,
 }
+/// Retained metadata for one persisted topic, without reading payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopicAggregate {
+    pub topic: TopicName,
+    pub count: u64,
+    pub latest: Option<(MessageId, SystemTime)>,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub received_at_ns: i64,
@@ -129,7 +136,7 @@ impl Repository {
         }
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 1 {
+        if version > 2 {
             return Err(Error::SchemaVersion(version));
         }
         if version == 0 {
@@ -142,6 +149,31 @@ impl Repository {
                 CREATE TABLE tombstones(id TEXT PRIMARY KEY NOT NULL, profile_id TEXT NOT NULL, received_at_ns INTEGER NOT NULL);
                 CREATE INDEX tombstones_oldest ON tombstones(received_at_ns, id);
                 PRAGMA user_version=1;")?;
+            tx.commit()?;
+        }
+        if version < 2 {
+            // Backfill once from the covering topic/time index. Thereafter the
+            // triggers maintain aggregates in the same transaction as messages.
+            let tx = connection.transaction()?;
+            tx.execute_batch("ALTER TABLE topics ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE topics ADD COLUMN latest_at_ns INTEGER;
+                ALTER TABLE topics ADD COLUMN latest_id TEXT;
+                UPDATE topics SET message_count=(SELECT COUNT(*) FROM archived_messages m WHERE m.profile_id=topics.profile_id AND m.topic_id=topics.id),
+                    latest_at_ns=(SELECT received_at_ns FROM archived_messages m WHERE m.profile_id=topics.profile_id AND m.topic_id=topics.id ORDER BY received_at_ns DESC,id DESC LIMIT 1),
+                    latest_id=(SELECT id FROM archived_messages m WHERE m.profile_id=topics.profile_id AND m.topic_id=topics.id ORDER BY received_at_ns DESC,id DESC LIMIT 1);
+                CREATE TRIGGER archived_aggregate_insert AFTER INSERT ON archived_messages BEGIN
+                    UPDATE topics SET message_count=message_count+1,
+                        latest_id=CASE WHEN latest_at_ns IS NULL OR NEW.received_at_ns > latest_at_ns OR (NEW.received_at_ns = latest_at_ns AND NEW.id > latest_id) THEN NEW.id ELSE latest_id END,
+                        latest_at_ns=CASE WHEN latest_at_ns IS NULL OR NEW.received_at_ns > latest_at_ns THEN NEW.received_at_ns ELSE latest_at_ns END
+                    WHERE id=NEW.topic_id AND profile_id=NEW.profile_id;
+                END;
+                CREATE TRIGGER archived_aggregate_delete AFTER DELETE ON archived_messages BEGIN
+                    UPDATE topics SET message_count=message_count-1,
+                        latest_at_ns=CASE WHEN latest_id=OLD.id THEN (SELECT received_at_ns FROM archived_messages WHERE profile_id=OLD.profile_id AND topic_id=OLD.topic_id ORDER BY received_at_ns DESC,id DESC LIMIT 1) ELSE latest_at_ns END,
+                        latest_id=CASE WHEN latest_id=OLD.id THEN (SELECT id FROM archived_messages WHERE profile_id=OLD.profile_id AND topic_id=OLD.topic_id ORDER BY received_at_ns DESC,id DESC LIMIT 1) ELSE latest_id END
+                    WHERE id=OLD.topic_id AND profile_id=OLD.profile_id;
+                END;
+                PRAGMA user_version=2;")?;
             tx.commit()?;
         }
         Ok(Self { connection, path })
@@ -363,8 +395,58 @@ impl Repository {
         Ok(result)
     }
     pub fn topic_count(&self, connection: ConnectionId, topic: &TopicName) -> Result<u64, Error> {
-        let count: i64 = self.connection.query_row("SELECT COUNT(*) FROM archived_messages m JOIN topics t ON t.id=m.topic_id WHERE m.profile_id=?1 AND t.topic=?2", params![connection.0.to_string(),topic.as_str()], |r|r.get(0))?;
+        let count: i64 = self.connection.query_row("SELECT COALESCE((SELECT message_count FROM topics WHERE profile_id=?1 AND topic=?2),0)", params![connection.0.to_string(),topic.as_str()], |r|r.get(0))?;
         u64::try_from(count).map_err(|_| Error::InvalidData("topic count"))
+    }
+    /// Pages materialized retained aggregates in binary topic order. Each page
+    /// visits at most `limit` topic rows; payloads and message rows are not read.
+    /// The one-time v1 migration backfills counts from the message metadata index.
+    pub fn topic_aggregates(
+        &self,
+        connection: ConnectionId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TopicAggregate>, Error> {
+        if limit == 0 || limit > 1000 {
+            return Err(Error::InvalidData("topic page size must be 1..=1000"));
+        }
+        // Keep the continuation predicate sargable: an optional OR predicate
+        // makes SQLite rescan prior topics on every page of a large archive.
+        let query = if after.is_some() {
+            "SELECT topic,message_count,latest_id,latest_at_ns FROM topics WHERE profile_id=?1 AND topic > ?2 COLLATE BINARY ORDER BY topic COLLATE BINARY LIMIT ?3"
+        } else {
+            "SELECT topic,message_count,latest_id,latest_at_ns FROM topics WHERE profile_id=?1 AND ?2 IS NULL ORDER BY topic COLLATE BINARY LIMIT ?3"
+        };
+        let mut statement = self.connection.prepare(query)?;
+        let rows = statement.query_map(
+            params![connection.0.to_string(), after, limit as i64],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )?;
+        let mut result = Vec::new();
+        for row in rows {
+            let (topic, count, id, ns) = row?;
+            let count = u64::try_from(count).map_err(|_| Error::InvalidData("topic count"))?;
+            let latest = match (id, ns) {
+                (Some(id), Some(ns)) if count > 0 => {
+                    Some((MessageId(Uuid::parse_str(&id)?), time(ns)?))
+                }
+                (None, None) if count == 0 => None,
+                _ => return Err(Error::InvalidData("topic aggregate")),
+            };
+            result.push(TopicAggregate {
+                topic: TopicName::new(topic).map_err(|_| Error::InvalidData("topic"))?,
+                count,
+                latest,
+            });
+        }
+        Ok(result)
     }
     /// Bounded descending keyset page across all topics in a connection.
     pub fn recent_before(
@@ -429,7 +511,12 @@ impl Repository {
         if limit == 0 || limit > 1000 {
             return Err(Error::InvalidData("topic page size must be 1..=1000"));
         }
-        let mut statement = self.connection.prepare("SELECT topic FROM topics WHERE profile_id=?1 AND (?2 IS NULL OR topic > ?2 COLLATE BINARY) ORDER BY topic COLLATE BINARY LIMIT ?3")?;
+        let query = if after.is_some() {
+            "SELECT topic FROM topics WHERE profile_id=?1 AND topic > ?2 COLLATE BINARY ORDER BY topic COLLATE BINARY LIMIT ?3"
+        } else {
+            "SELECT topic FROM topics WHERE profile_id=?1 AND ?2 IS NULL ORDER BY topic COLLATE BINARY LIMIT ?3"
+        };
+        let mut statement = self.connection.prepare(query)?;
         let rows = statement.query_map(
             params![connection.0.to_string(), after, limit as i64],
             |r| r.get::<_, String>(0),

@@ -107,7 +107,7 @@ impl TopicTrie {
     pub fn record(&mut self, topic: &TopicName, message: MessageId) -> Result<TopicId, Error> {
         self.record_at(topic, message, SystemTime::now())
     }
-    /// Records a caller-provided receive time; callers preserve per-session ordering.
+    /// Records a caller-provided receive time.
     pub fn record_at(
         &mut self,
         topic: &TopicName,
@@ -159,8 +159,13 @@ impl TopicTrie {
         }
         let mut current = TopicId(0);
         self.nodes[0].count = self.nodes[0].count.saturating_add(1);
-        self.nodes[0].latest = Some(message);
-        self.nodes[0].last_received_at = Some(received_at);
+        if self.nodes[0]
+            .last_received_at
+            .is_none_or(|at| received_at > at)
+        {
+            self.nodes[0].latest = Some(message);
+            self.nodes[0].last_received_at = Some(received_at);
+        }
         for part in parts {
             let segment = if let Some(&id) = self.segment_ids.get(part) {
                 id
@@ -183,8 +188,10 @@ impl TopicTrie {
             };
             let node = &mut self.nodes[current.0 as usize];
             node.count = node.count.saturating_add(1);
-            node.latest = Some(message);
-            node.last_received_at = Some(received_at);
+            if node.last_received_at.is_none_or(|at| received_at > at) {
+                node.latest = Some(message);
+                node.last_received_at = Some(received_at);
+            }
         }
         self.nodes[current.0 as usize].terminal = true;
         self.nodes[current.0 as usize].direct_count = self.nodes[current.0 as usize]
@@ -199,17 +206,42 @@ impl TopicTrie {
         message: MessageId,
         at: SystemTime,
     ) -> Result<(), Error> {
-        if !self.node(id).is_some_and(|n| n.terminal) {
+        self.add_message_aggregate(id, 1, Some((message, at)))
+    }
+    /// Clears message aggregates while retaining topic IDs and paths. Any visible
+    /// row index must be refreshed after aggregates are rebuilt.
+    pub fn reset_message_aggregates(&mut self) {
+        for node in &mut self.nodes {
+            node.count = 0;
+            node.direct_count = 0;
+            node.latest = None;
+            node.last_received_at = None;
+        }
+    }
+    /// Adds an aggregate for one existing terminal topic and its ancestors.
+    /// Work is proportional to topic depth, independent of the message count.
+    /// Call once per disjoint batch of messages to avoid double counting.
+    pub fn add_message_aggregate(
+        &mut self,
+        id: TopicId,
+        count: u64,
+        latest: Option<(MessageId, SystemTime)>,
+    ) -> Result<(), Error> {
+        if !self.node(id).is_some_and(|node| node.terminal) {
             return Err(Error::UnknownTopic);
         }
         self.nodes[id.0 as usize].direct_count =
-            self.nodes[id.0 as usize].direct_count.saturating_add(1);
+            self.nodes[id.0 as usize].direct_count.saturating_add(count);
         let mut current = Some(id);
         while let Some(node_id) = current {
             let node = &mut self.nodes[node_id.0 as usize];
-            node.count = node.count.saturating_add(1);
-            node.latest = Some(message);
-            node.last_received_at = Some(at);
+            node.count = node.count.saturating_add(count);
+            if let Some((message, at)) = latest
+                && node.last_received_at.is_none_or(|previous| at > previous)
+            {
+                node.latest = Some(message);
+                node.last_received_at = Some(at);
+            }
             current = node.parent;
         }
         Ok(())
@@ -346,25 +378,39 @@ pub struct VisibleRow {
     pub id: TopicId,
     pub depth: usize,
 }
+/// Sibling ordering within each level of the visible hierarchy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowOrder {
+    #[default]
+    Default,
+    Alphabetical,
+    Messages,
+    Topics,
+}
+
 /// Snapshot of visible nodes. Expansion and collapse modify only the affected range.
-/// Call refresh after trie insertions to reconcile newly visible nodes.
+/// Call refresh after trie insertions or message updates to reconcile rows and counts.
 pub struct VisibleRowIndex {
     owner: Arc<()>,
     expanded: HashSet<TopicId>,
+    auto_considered: HashSet<TopicId>,
+    order: RowOrder,
+    subtree_topics: Vec<usize>,
     rows: Vec<VisibleRow>,
 }
 impl VisibleRowIndex {
     pub fn new(trie: &TopicTrie) -> Self {
-        let rows = trie.nodes[0]
-            .children
-            .values()
-            .map(|&id| VisibleRow { id, depth: 0 })
-            .collect();
-        Self {
+        let mut index = Self {
             owner: Arc::clone(&trie.owner),
             expanded: HashSet::new(),
-            rows,
-        }
+            auto_considered: HashSet::new(),
+            order: RowOrder::Default,
+            subtree_topics: Vec::new(),
+            rows: Vec::new(),
+        };
+        // A newly created index always belongs to this trie.
+        index.refresh(trie).expect("new index belongs to trie");
+        index
     }
     pub fn rows(&self) -> &[VisibleRow] {
         &self.rows
@@ -372,36 +418,93 @@ impl VisibleRowIndex {
     pub fn is_expanded(&self, id: TopicId) -> bool {
         self.expanded.contains(&id)
     }
+    /// Number of descendant nodes, excluding the node itself, as of the last refresh.
+    /// Returns zero for an ID absent from this snapshot.
+    pub fn subtree_topics(&self, id: TopicId) -> usize {
+        usize::try_from(id.0)
+            .ok()
+            .and_then(|i| self.subtree_topics.get(i))
+            .copied()
+            .unwrap_or(0)
+    }
+    /// Changes sibling order while preserving expansion state and hierarchy.
+    pub fn set_order(&mut self, trie: &TopicTrie, order: RowOrder) -> Result<(), Error> {
+        if !Arc::ptr_eq(&self.owner, &trie.owner) {
+            return Err(Error::WrongTrie);
+        }
+        self.order = order;
+        self.refresh(trie)
+    }
+    /// Automatically expands each newly encountered branch once if it has at most
+    /// `limit` direct children. Manual expansion and collapse take precedence on
+    /// later calls. New branches are considered even beneath a collapsed parent.
+    pub fn auto_expand(&mut self, trie: &TopicTrie, limit: usize) -> Result<(), Error> {
+        if !Arc::ptr_eq(&self.owner, &trie.owner) {
+            return Err(Error::WrongTrie);
+        }
+        for (i, node) in trie.nodes.iter().enumerate().skip(1) {
+            let id = TopicId(i as u64);
+            if !node.children.is_empty()
+                && self.auto_considered.insert(id)
+                && node.children.len() <= limit
+            {
+                self.expanded.insert(id);
+            }
+        }
+        self.refresh(trie)
+    }
+    /// Allows a changed automatic expansion preference to be applied to all branches.
+    /// Explicitly call auto_expand afterwards; this clears existing expansion choices.
+    pub fn reset_auto_expansion(&mut self) {
+        self.auto_considered.clear();
+        self.expanded.clear();
+    }
+    fn children(&self, trie: &TopicTrie, id: TopicId) -> Vec<TopicId> {
+        let mut children: Vec<_> = trie.node(id).unwrap().children.values().copied().collect();
+        children.sort_unstable_by(|a, b| {
+            let na = &trie.nodes[a.0 as usize];
+            let nb = &trie.nodes[b.0 as usize];
+            let ordering = match self.order {
+                RowOrder::Default => a.0.cmp(&b.0),
+                RowOrder::Alphabetical => {
+                    trie.segments[na.segment.unwrap()].cmp(&trie.segments[nb.segment.unwrap()])
+                }
+                RowOrder::Messages => nb.count.cmp(&na.count),
+                RowOrder::Topics => self.subtree_topics(*b).cmp(&self.subtree_topics(*a)),
+            };
+            ordering.then_with(|| a.0.cmp(&b.0))
+        });
+        children
+    }
     pub fn expand(&mut self, trie: &TopicTrie, id: TopicId) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.owner, &trie.owner) {
             return Err(Error::WrongTrie);
         }
-        let node = trie.node(id).ok_or(Error::UnknownTopic)?;
+        trie.node(id).ok_or(Error::UnknownTopic)?;
         let Some(pos) = self.rows.iter().position(|row| row.id == id) else {
             return Err(Error::UnknownTopic);
         };
+        self.auto_considered.insert(id);
         if !self.expanded.insert(id) {
             return Ok(());
         }
         let depth = self.rows[pos].depth + 1;
         let mut add = Vec::new();
-        let mut stack: Vec<_> = node
-            .children
-            .values()
+        let mut stack: Vec<_> = self
+            .children(trie, id)
+            .into_iter()
             .rev()
-            .map(|&child| VisibleRow { id: child, depth })
+            .map(|id| VisibleRow { id, depth })
             .collect();
         while let Some(row) = stack.pop() {
             add.push(row);
             if self.expanded.contains(&row.id) {
                 stack.extend(
-                    trie.node(row.id)
-                        .unwrap()
-                        .children
-                        .values()
+                    self.children(trie, row.id)
+                        .into_iter()
                         .rev()
-                        .map(|&child| VisibleRow {
-                            id: child,
+                        .map(|id| VisibleRow {
+                            id,
                             depth: row.depth + 1,
                         }),
                 );
@@ -414,6 +517,7 @@ impl VisibleRowIndex {
         let Some(pos) = self.rows.iter().position(|row| row.id == id) else {
             return Err(Error::UnknownTopic);
         };
+        self.auto_considered.insert(id);
         self.expanded.remove(&id);
         let depth = self.rows[pos].depth;
         let end = (pos + 1..self.rows.len())
@@ -422,28 +526,33 @@ impl VisibleRowIndex {
         self.rows.drain(pos + 1..end);
         Ok(())
     }
-    /// Reconcile after insertions without modifying or rebuilding the trie.
+    /// Reconcile after insertions or message updates without rebuilding the trie.
     pub fn refresh(&mut self, trie: &TopicTrie) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.owner, &trie.owner) {
             return Err(Error::WrongTrie);
         }
+        // Parent IDs always precede child IDs. This computes every subtree in one
+        // bounded pass, including invisible nodes, without recursion.
+        self.subtree_topics = vec![0usize; trie.nodes.len()];
+        for i in (1..trie.nodes.len()).rev() {
+            let parent = trie.nodes[i].parent.unwrap().0 as usize;
+            self.subtree_topics[parent] += self.subtree_topics[i] + 1;
+        }
         let mut rows = Vec::new();
-        let mut stack: Vec<_> = trie.nodes[0]
-            .children
-            .values()
+        let mut stack: Vec<_> = self
+            .children(trie, TopicId(0))
+            .into_iter()
             .rev()
-            .map(|&id| VisibleRow { id, depth: 0 })
+            .map(|id| VisibleRow { id, depth: 0 })
             .collect();
         while let Some(row) = stack.pop() {
             rows.push(row);
             if self.expanded.contains(&row.id) {
                 stack.extend(
-                    trie.node(row.id)
-                        .unwrap()
-                        .children
-                        .values()
+                    self.children(trie, row.id)
+                        .into_iter()
                         .rev()
-                        .map(|&id| VisibleRow {
+                        .map(|id| VisibleRow {
                             id,
                             depth: row.depth + 1,
                         }),
