@@ -80,6 +80,42 @@ fn failed_transaction_keeps_inputs_and_existing_archive() {
         r.payload(old.meta.id).unwrap(),
         PayloadLookup::Present(old.payload)
     );
+    drop(r);
+    // The first insert in the failed batch must not reappear from the WAL on reopen.
+    let reopened = Repository::open(&db.0).unwrap();
+    assert_eq!(
+        reopened.payload(new.meta.id).unwrap(),
+        PayloadLookup::Unknown
+    );
+    assert_eq!(
+        reopened.payload(old.meta.id).unwrap(),
+        PayloadLookup::Present(Bytes::from_static(b"old"))
+    );
+}
+
+#[test]
+fn unsupported_future_schema_is_preserved_for_a_newer_version() {
+    let db = Db::new();
+    {
+        let connection = rusqlite::Connection::open(&db.0).unwrap();
+        connection.pragma_update(None, "user_version", 2).unwrap();
+        connection
+            .execute_batch("CREATE TABLE future_data(value BLOB NOT NULL); INSERT INTO future_data VALUES (x'00ff');")
+            .unwrap();
+    }
+    assert!(matches!(
+        Repository::open(&db.0),
+        Err(archive_sqlite::repository::Error::SchemaVersion(2))
+    ));
+    let connection = rusqlite::Connection::open(&db.0).unwrap();
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    let data: Vec<u8> = connection
+        .query_row("SELECT value FROM future_data", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(data, [0, 255]);
 }
 #[test]
 fn retention_tombstones_and_clear_are_observable() {
