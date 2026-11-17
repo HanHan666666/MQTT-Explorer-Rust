@@ -36,6 +36,7 @@ struct PublishedEntry {
     qos: QoS,
     retain: bool,
     input: Option<String>,
+    properties: String,
     mode: PayloadInputMode,
 }
 
@@ -234,6 +235,7 @@ pub struct Explorer {
     selected_topic: Option<TopicId>,
     selected_message: Option<MessageId>,
     published: Vec<PublishedEntry>,
+    publish_generation: HashMap<ConnectionId, u64>,
     saved_subscriptions: Vec<domain::Subscription>,
     subscription_revision: u64,
     subscription_search: Entity<InputState>,
@@ -390,6 +392,7 @@ impl Explorer {
             selected_topic: None,
             selected_message: None,
             published: Vec::new(),
+            publish_generation: HashMap::new(),
             saved_subscriptions: Vec::new(),
             subscription_revision: 0,
             subscription_search,
@@ -563,9 +566,14 @@ impl Explorer {
         entry: PublishedEntry,
         cx: &mut Context<Self>,
     ) {
+        let generation = *self.publish_generation.get(&entry.connection).unwrap_or(&0);
         cx.spawn(async move |view, cx| {
             let result = future.await;
             let _ = view.update(cx, |this, cx| {
+                // A delete invalidates pending publishes for that profile.
+                if *this.publish_generation.get(&entry.connection).unwrap_or(&0) != generation {
+                    return;
+                }
                 match result {
                     Ok(()) => {
                         // Retain only a small bounded composer history. The
@@ -585,6 +593,15 @@ impl Explorer {
     fn select_connection(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_connection = Some(id);
         self.selected_topic = None;
+        // The snapshot still contains the previous connection until the next poll.
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.topics.clear();
+            snapshot.topics_truncated = false;
+            snapshot.messages.clear();
+            snapshot.messages_truncated = false;
+            snapshot.message_topics.clear();
+        }
+        self.sizes = Rc::new(Vec::new());
         // The composer belongs to the selected broker. Carrying a topic from
         // another profile across this switch makes accidental publish likely.
         self.fields
@@ -625,6 +642,7 @@ impl Explorer {
     }
     fn subscription_action(
         &mut self,
+        connection: ConnectionId,
         future: impl std::future::Future<Output = Result<(), app_core::CoreError>> + 'static,
         success: &'static str,
         cx: &mut Context<Self>,
@@ -632,6 +650,9 @@ impl Explorer {
         cx.spawn(async move |view, cx| {
             let result = future.await;
             let _ = view.update(cx, |this, cx| {
+                if this.selected_connection != Some(connection) {
+                    return;
+                }
                 match result {
                     Ok(()) => {
                         this.notice = success.into();
@@ -1794,6 +1815,7 @@ impl Render for Explorer {
                                         {
                                             let qos = this.subscription_qos;
                                             this.subscription_action(
+                                                        id,
                                                         async move {
                                                             core.subscribe(id, filter, qos).await
                                                         },
@@ -1821,6 +1843,7 @@ impl Render for Explorer {
                                             (this.core.clone(), this.selected_connection)
                                         {
                                             this.subscription_action(
+                                                id,
                                                 async move { core.unsubscribe(id, filter).await },
                                                 "Unsubscribe requested",
                                                 cx,
@@ -1931,6 +1954,7 @@ impl Render for Explorer {
                                                 qos,
                                                 retain,
                                                 input: (input.len() <= MAX_HISTORY_INPUT_BYTES).then_some(input),
+                                                properties: properties_text.to_string(),
                                                 mode: this.payload_mode,
                                             };
                                             this.publish_action(
@@ -2333,6 +2357,9 @@ impl Render for Explorer {
                                         });
                                         this.fields.payload.update(cx, |state, cx| {
                                             state.set_value(input.clone(), window, cx)
+                                        });
+                                        this.fields.publish_properties.update(cx, |state, cx| {
+                                            state.set_value(entry.properties.clone(), window, cx)
                                         });
                                         this.payload_mode = entry.mode;
                                         this.qos = entry.qos;
