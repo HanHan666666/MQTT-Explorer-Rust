@@ -259,6 +259,8 @@ pub struct Explorer {
     topic_open: bool,
     value_open: bool,
     publish_open: bool,
+    subscriptions_open: bool,
+    publish_properties_open: bool,
     stats_open: bool,
     history_open: bool,
     publish_history_open: bool,
@@ -411,6 +413,8 @@ impl Explorer {
             topic_open: true,
             value_open: true,
             publish_open: true,
+            subscriptions_open: false,
+            publish_properties_open: false,
             stats_open: true,
             history_open: false,
             publish_history_open: false,
@@ -1822,24 +1826,21 @@ impl Render for Explorer {
             .cloned()
             .collect();
         let subscriptions_truncated = matching_subscriptions.len() > 20;
-        let commands = div()
+        let subscription_controls = div()
             .flex()
             .flex_col()
             .gap_2()
-            .px_5()
-            .pb_3()
+            .child(
+                div().flex().gap_2().child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&self.fields.filter).aria_label("Subscription filter")),
+                ),
+            )
             .child(
                 div()
                     .flex()
                     .gap_2()
-                    .child(
-                        div().flex_1().child(
-                            Input::new(&self.fields.filter).aria_label("Subscription filter"),
-                        ),
-                    ),
-            )
-            .child(
-                div().flex().gap_2()
                     .child(
                         Button::new("subscription-qos")
                             .label(format!("Subscribe QoS: {:?}", self.subscription_qos))
@@ -1909,32 +1910,43 @@ impl Render for Explorer {
                     ),
             )
             .when(selected.is_some(), |d| {
-                d.child(div().text_xs().text_color(muted).child(format!(
-                    "Saved subscriptions ({})",
-                    self.saved_subscriptions.len()
-                )))
-                .child(
+                d.child(
                     Input::new(&self.subscription_search).aria_label("Search saved subscriptions"),
                 )
-                .children(matching_subscriptions.into_iter().take(20).map(|subscription| {
-                    let filter = subscription.filter.as_str().to_owned();
-                    let label = format!("{}  ·  {:?}", filter, subscription.qos);
-                    Button::new(SharedString::from(format!("saved-filter-{filter}")))
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.fields.filter.update(cx, |state, cx| {
-                                state.set_value(filter.clone(), window, cx)
-                            });
-                            this.subscription_qos = subscription.qos;
-                            cx.notify();
-                        }))
-                }))
+                .children(
+                    matching_subscriptions
+                        .into_iter()
+                        .take(20)
+                        .map(|subscription| {
+                            let filter = subscription.filter.as_str().to_owned();
+                            let label = format!("{}  ·  {:?}", filter, subscription.qos);
+                            Button::new(SharedString::from(format!("saved-filter-{filter}")))
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.fields.filter.update(cx, |state, cx| {
+                                        state.set_value(filter.clone(), window, cx)
+                                    });
+                                    this.subscription_qos = subscription.qos;
+                                    cx.notify();
+                                }))
+                        }),
+                )
                 .when(subscriptions_truncated, |d| {
-                    d.child(div().text_xs().text_color(muted).child(
-                        "Showing first 20 matching filters; refine the search",
-                    ))
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Showing first 20 matching filters; refine the search"),
+                    )
                 })
             })
+            .into_any_element();
+        let commands = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .pb_2()
             .child(
                 div()
                     .flex()
@@ -2041,8 +2053,31 @@ impl Render for Explorer {
                     .h(px(180.))
                     .aria_label("Publish payload"),
             )
-            .child(div().text_xs().text_color(muted).child("MQTT 5 publish properties (JSON, optional; up to 16 KiB)"))
-            .child(Textarea::new(&self.fields.publish_properties).h(px(60.)).aria_label("MQTT 5 publish properties JSON"))
+            .child(
+                Button::new("publish-properties-toggle")
+                    .label(if self.publish_properties_open {
+                        "▾ MQTT 5 properties"
+                    } else {
+                        "▸ MQTT 5 properties"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.publish_properties_open = !this.publish_properties_open;
+                        cx.notify();
+                    })),
+            )
+            .when(self.publish_properties_open, |d| {
+                d.child(div().text_xs().text_color(muted).child("Optional JSON, up to 16 KiB"))
+                    .child(Textarea::new(&self.fields.publish_properties).h(px(60.)).aria_label("MQTT 5 publish properties JSON"))
+            })
+            .child(
+                Button::new("subscriptions-toggle")
+                    .label(format!("{} Saved subscriptions ({})", if self.subscriptions_open { "▾" } else { "▸" }, self.saved_subscriptions.len()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.subscriptions_open = !this.subscriptions_open;
+                        cx.notify();
+                    })),
+            )
+            .when(self.subscriptions_open, |d| d.child(subscription_controls))
             .into_any_element();
         let settings =
             div()
@@ -2326,7 +2361,7 @@ impl Render for Explorer {
             .flex_col()
             .w_full()
             .gap_2()
-            .pt_4()
+            .pt_2()
             .border_b_1()
             .border_color(border)
             .child(
@@ -2346,7 +2381,7 @@ impl Render for Explorer {
             .when(self.publish_open, |d| {
                 d.child(commands)
                     .child(
-                        div().px_4().pb_3().child(
+                        div().px_4().pb_2().child(
                             Button::new("publish-history")
                                 .label(if self.publish_history_open {
                                     "▾ Publish history"
@@ -2406,6 +2441,9 @@ impl Render for Explorer {
                                         this.fields.publish_properties.update(cx, |state, cx| {
                                             state.set_value(entry.properties.clone(), window, cx)
                                         });
+                                        if !entry.properties.trim().is_empty() {
+                                            this.publish_properties_open = true;
+                                        }
                                         this.payload_mode = entry.mode;
                                         this.qos = entry.qos;
                                         this.retain = entry.retain;
