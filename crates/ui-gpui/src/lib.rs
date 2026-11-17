@@ -1247,20 +1247,24 @@ impl Render for Explorer {
             .snapshot
             .as_ref()
             .map(|s| {
-                let (dropped, rejected, oversized, received, received_bytes) =
+                let (dropped, rejected, oversized, invalid, sub_errors, request_errors, reconnects, received, received_bytes) =
                     s.connections
                         .iter()
-                        .fold((0u64, 0u64, 0u64, 0u64, 0u64), |(a, b, c, d, e), s| {
+                        .fold((0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64), |(a, b, c, d, e, f, g, h, i), s| {
                             (
                                 a.saturating_add(s.qos0_dropped),
                                 b.saturating_add(s.unacknowledged_rejected),
                                 c.saturating_add(s.oversized),
-                                d.saturating_add(s.received_messages),
-                                e.saturating_add(s.received_bytes),
+                                d.saturating_add(s.invalid_messages),
+                                e.saturating_add(s.subscription_errors),
+                                f.saturating_add(s.request_errors),
+                                g.saturating_add(s.reconnects),
+                                h.saturating_add(s.received_messages),
+                                i.saturating_add(s.received_bytes),
                             )
                         });
                 format!(
-                    "Received {} ({} B)  ·  Hot {} B  ·  Archive {} B  ·  Dropped {}  ·  Rejected {}  ·  Oversized {}  ·  Evicted {}{}{}",
+                    "Received {} ({} B)  ·  Hot {} B  ·  Archive {} B  ·  Dropped {}  ·  Rejected {}  ·  Oversized {}  ·  Invalid {}  ·  Subscription errors {}  ·  Request errors {}  ·  Reconnects {}  ·  Evicted {}{}{}",
                     received,
                     received_bytes,
                     s.hot_bytes,
@@ -1268,6 +1272,10 @@ impl Render for Explorer {
                     dropped,
                     rejected,
                     oversized,
+                    invalid,
+                    sub_errors,
+                    request_errors,
+                    reconnects,
                     s.evicted_messages,
                     match s.quota_level { app_core::QuotaLevel::Normal => "", app_core::QuotaLevel::Warning => "  ·  Archive quota warning (80%)", app_core::QuotaLevel::Critical => "  ·  ARCHIVE QUOTA CRITICAL (95%)" },
                     if s.degraded {

@@ -46,6 +46,10 @@ pub struct ConnectionSummary {
     pub qos0_dropped: u64,
     pub unacknowledged_rejected: u64,
     pub oversized: u64,
+    pub invalid_messages: u64,
+    pub subscription_errors: u64,
+    pub request_errors: u64,
+    pub reconnects: u64,
     pub received_messages: u64,
     pub received_bytes: u64,
 }
@@ -891,6 +895,10 @@ impl Worker {
                     qos0_dropped: status.qos0_dropped,
                     unacknowledged_rejected: status.unacknowledged_rejected,
                     oversized: status.oversized,
+                    invalid_messages: status.invalid_messages,
+                    subscription_errors: status.subscription_errors,
+                    request_errors: status.request_errors,
+                    reconnects: status.reconnects,
                     received_messages: self.received.get(&id).map_or(0, |v| v.0),
                     received_bytes: self.received.get(&id).map_or(0, |v| v.1),
                 }
