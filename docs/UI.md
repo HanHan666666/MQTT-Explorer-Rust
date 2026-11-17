@@ -14,6 +14,8 @@ Enter a subscription filter and choose **Subscribe** or **Unsubscribe**. The Pub
 
 The Value panel displays the latest message for the selected topic. Open **History** to see recent records and select one to inspect it; choose Raw, Text, JSON, Hex or Base64. Raw is displayed as hexadecimal bytes. If the default UTF-8 preview cannot decode a binary payload, it displays a labeled Hex fallback. A preview can be shorter than the original and is labeled when truncated. **Copy** copies only the displayed text, including its truncation notice; it does not export the complete payload. MQTT 5 properties appear in History as JSON, subject to a 64 KiB display limit. Selecting a history message pauses live updates so its row and scroll position stay stable. **Load older** adds pages up to 500 displayed rows; **Resume** returns to recent messages.
 
+Changing the Value format preserves the current live/pause mode. Topic search can hide the selected tree row while the Topic path, Value and Copy action remain selected. At the final history page, **End of history** appears and **Load older** stops issuing queries until the selection or live view resets.
+
 For publishing, enter a topic and payload, select UTF-8, Hex or Base64 input, set publish QoS and retain, then choose **Publish**. Hex accepts pairs of hexadecimal digits, and Base64 uses the standard alphabet and padding; both accept ASCII whitespace. The decoded payload is limited to 16 MiB. The separate **Subscribe QoS** control sets the desired subscription level. **Publish history** shows up to 20 publishes queued successfully during this application session for the selected profile. Entries with at most 64 KiB of composer input can be selected to refill the topic, payload format, publish QoS and retain controls; larger entries show metadata only. A queued entry does not prove broker acceptance and is not persisted across app restarts. Complete subscription management is still in progress.
 
 ## Export and settings
@@ -23,6 +25,8 @@ CSV and JSONL export use a native save dialog and include complete payloads enco
 Will text, stored history, and configuration are plaintext on disk. Base64 in exports is an encoding, so exported payloads are readable as plaintext. Native credential-service behavior remains unverified on the target systems.
 
 **Settings** edits the hot payload budget and archive quota in bytes and selects a theme. Saving settings stops active sessions; reconnect them afterward. The limits are not a total process-memory guarantee.
+
+When Stats reports degraded storage, **Retry archive** attempts to write pending payloads again. Resolve the storage condition first; increasing the archive quota through Settings lets that recovery flush use the larger limit. A failed retry keeps pending bytes within the configured hot budget and reports an error.
 
 ## Validation status
 

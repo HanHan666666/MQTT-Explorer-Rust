@@ -266,6 +266,7 @@ pub struct Explorer {
     paused: bool,
     history_loading: bool,
     history_cursor: Option<app_core::HistoryCursor>,
+    history_exhausted: bool,
     search: String,
     revision: u64,
     decode_revision: u64,
@@ -417,6 +418,7 @@ impl Explorer {
             paused: false,
             history_loading: false,
             history_cursor: None,
+            history_exhausted: false,
             qos: QoS::AtMostOnce,
             subscription_qos: QoS::AtMostOnce,
             retain: false,
@@ -693,6 +695,7 @@ impl Explorer {
         self.paused = false;
         self.history_loading = false;
         self.history_cursor = None;
+        self.history_exhausted = false;
         self.revision = self.revision.wrapping_add(1);
         self.decode_revision = self.decode_revision.wrapping_add(1);
         self.fields
@@ -869,7 +872,7 @@ impl Explorer {
         ) else {
             return;
         };
-        if self.history_loading {
+        if self.history_loading || self.history_exhausted {
             return;
         }
         if self.table.read(cx).delegate().rows.len() >= 500 {
@@ -906,6 +909,9 @@ impl Explorer {
                 this.history_loading = false;
                 match result {
                     Ok(page) => {
+                        // An absent next cursor marks the final page; it must
+                        // not restart from the last displayed row.
+                        this.history_exhausted = page.next.is_none();
                         this.history_cursor = page.next;
                         this.table.update(cx, |table, cx| {
                             for message in page.messages {
@@ -1136,6 +1142,7 @@ impl Explorer {
         self.revision = self.revision.wrapping_add(1);
         self.history_loading = false;
         self.history_cursor = None;
+        self.history_exhausted = false;
         let revision = self.revision;
         let editor_generation = self.editor_generation;
         let selected_connection = self.selected_connection;
@@ -2266,7 +2273,7 @@ impl Render for Explorer {
                             .child(
                                 Button::new("older")
                                     .label("Load older")
-                                    .disabled(selected_topic.is_none())
+                                    .disabled(selected_topic.is_none() || self.history_exhausted)
                                     .on_click(cx.listener(|this, _, _, cx| this.load_older(cx))),
                             )
                             .child(
@@ -2293,6 +2300,9 @@ impl Render for Explorer {
                                 .text_color(muted)
                                 .child("Showing recent messages"),
                         )
+                    })
+                    .when(self.history_exhausted, |d| {
+                        d.child(div().text_xs().text_color(muted).child("End of history"))
                     })
                     .child(
                         div().h(px(180.)).border_1().border_color(border).child(
@@ -2426,7 +2436,28 @@ impl Render for Explorer {
                         cx.notify();
                     })),
             )
-            .when(self.stats_open, |d| d.child(div().text_sm().child(stats)))
+            .when(self.stats_open, |d| {
+                d.child(div().text_sm().child(stats)).when(
+                    self.snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.degraded),
+                    |d| {
+                        d.child(
+                            Button::new("retry-archive")
+                                .label("Retry archive")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(core) = this.core.clone() {
+                                        this.action(
+                                            async move { core.flush().await },
+                                            "Archive retry completed",
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                    },
+                )
+            })
             .into_any_element();
         div()
             .flex()
@@ -2461,6 +2492,7 @@ impl Render for Explorer {
                             this.revision = this.revision.wrapping_add(1);
                             this.history_loading = false;
                             this.history_cursor = None;
+                            this.history_exhausted = false;
                             cx.notify();
                         },
                     )))
@@ -2472,6 +2504,7 @@ impl Render for Explorer {
                                 this.history_loading = false;
                                 this.revision = this.revision.wrapping_add(1);
                                 this.history_cursor = None;
+                                this.history_exhausted = false;
                                 if !this.paused {
                                     this.selected_message = None;
                                     this.decode_revision = this.decode_revision.wrapping_add(1);

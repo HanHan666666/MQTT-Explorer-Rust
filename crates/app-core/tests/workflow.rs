@@ -386,3 +386,67 @@ async fn archive_quota_exposes_eviction_or_degradation() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn increasing_archive_quota_recovers_pending_payload_without_losing_it() {
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            packet(&mut stream).await;
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            stream
+                .write_all(&[0x32, 9, 0, 1, b't', 0, 1, 0, 255, 1, 2])
+                .await
+                .unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0x40);
+            accepted_tx.send(()).unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0xe0);
+        });
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        let mut settings = app_core::AppSettings {
+            hot_bytes: 8,
+            max_payload_bytes: 4,
+            metadata_count: 10,
+            archive_bytes: 1,
+            read_cache_bytes: 4,
+            ..Default::default()
+        };
+        core.set_settings(settings.clone()).await.unwrap();
+        let p = profile(port);
+        let id = p.id;
+        core.upsert_profile_with_password(p, None).await.unwrap();
+        core.connect(id).await.unwrap();
+        accepted_rx.await.unwrap();
+        let message = core
+            .snapshot(Some(id), None, String::new())
+            .await
+            .unwrap()
+            .messages[0]
+            .id;
+        assert!(core.flush().await.is_err());
+        settings.archive_bytes = 1024 * 1024;
+        core.set_settings(settings).await.unwrap();
+        broker.await.unwrap();
+        core.shutdown().await.unwrap();
+        let reopened = CoreHandle::open(path.clone()).unwrap();
+        assert!(matches!(
+            reopened.payload(message).await.unwrap(),
+            PayloadLookup::Present(bytes) if bytes.as_ref() == [0, 255, 1, 2]
+        ));
+        assert!(
+            !reopened
+                .snapshot(Some(id), None, String::new())
+                .await
+                .unwrap()
+                .degraded
+        );
+        reopened.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(path);
+    })
+    .await
+    .unwrap();
+}

@@ -1464,7 +1464,14 @@ impl Worker {
                         for id in ids {
                             let _ = self.runtime.block_on(self.sessions.stop(id));
                         }
-                        self.flush_all()?;
+                        // A quota increase must be available to the recovery flush.
+                        // Otherwise a full old quota prevents saving the very
+                        // setting that would let pending payloads become durable.
+                        let previous_quota = self.settings.archive_bytes;
+                        self.settings.archive_bytes = previous_quota.max(s.archive_bytes);
+                        let flushed = self.flush_all();
+                        self.settings.archive_bytes = previous_quota;
+                        flushed?;
                         self.config
                             .set_settings(&s)
                             .map_err(|_| CoreError::Configuration)?;
