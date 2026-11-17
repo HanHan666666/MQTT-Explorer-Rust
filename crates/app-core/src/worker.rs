@@ -12,7 +12,7 @@ use std::{
     num::NonZeroUsize,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -52,6 +52,11 @@ pub struct ConnectionSummary {
     pub reconnects: u64,
     pub received_messages: u64,
     pub received_bytes: u64,
+    pub queue_count: usize,
+    pub queue_capacity: usize,
+    pub queue_high_water: usize,
+    pub inflight_bytes: usize,
+    pub inflight_bytes_high_water: usize,
 }
 #[derive(Clone, Debug)]
 pub struct TopicRow {
@@ -77,6 +82,15 @@ pub enum QuotaLevel {
     Warning,
     Critical,
 }
+/// Cumulative archive batch attempts since the core was opened.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArchiveMetrics {
+    pub batches: u64,
+    pub failed_batches: u64,
+    pub records: u64,
+    pub total_micros: u64,
+    pub max_micros: u64,
+}
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub profiles: Vec<ConnectionProfile>,
@@ -89,6 +103,7 @@ pub struct Snapshot {
     pub message_topics: HashMap<TopicId, String>,
     pub hot_bytes: usize,
     pub archive_bytes: u64,
+    pub archive_metrics: ArchiveMetrics,
     pub quota_level: QuotaLevel,
     pub evicted_messages: u64,
     pub degraded: bool,
@@ -519,6 +534,8 @@ impl CoreHandle {
             .map_err(|_| CoreError::Export)?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
+    /// Clears history already processed by the worker. Connected sessions can
+    /// add queued or new messages immediately after this operation.
     pub async fn clear_history(&self, id: ConnectionId) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
@@ -555,6 +572,7 @@ struct Worker {
     degraded: bool,
     export_slot: Arc<Semaphore>,
     evicted_messages: u64,
+    archive_metrics: ArchiveMetrics,
     received: HashMap<ConnectionId, (u64, u64)>,
     dirty_views: std::collections::HashSet<ConnectionId>,
 }
@@ -600,6 +618,7 @@ impl Worker {
             degraded: false,
             export_slot,
             evicted_messages: 0,
+            archive_metrics: ArchiveMetrics::default(),
             received: HashMap::new(),
             dirty_views: std::collections::HashSet::new(),
         })
@@ -641,6 +660,7 @@ impl Worker {
         let Some(batch) = self.hot.prepare_archive().map_err(|_| CoreError::Storage)? else {
             return Ok(false);
         };
+        let started = Instant::now();
         let ids: Vec<_> = batch.records.iter().map(|r| r.meta.id).collect();
         let records: Result<Vec<_>, CoreError> = batch
             .records
@@ -708,7 +728,16 @@ impl Worker {
                 .append_batch(&r)
                 .map_err(|_| CoreError::Storage)
         });
+        let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.archive_metrics.batches = self.archive_metrics.batches.saturating_add(1);
+        self.archive_metrics.total_micros =
+            self.archive_metrics.total_micros.saturating_add(elapsed);
+        self.archive_metrics.max_micros = self.archive_metrics.max_micros.max(elapsed);
         if result.is_ok() {
+            self.archive_metrics.records = self
+                .archive_metrics
+                .records
+                .saturating_add(ids.len() as u64);
             self.hot
                 .commit_archive(batch.token, &ids)
                 .map_err(|_| CoreError::Storage)?;
@@ -719,6 +748,8 @@ impl Worker {
                 return Err(CoreError::Storage);
             }
         } else {
+            self.archive_metrics.failed_batches =
+                self.archive_metrics.failed_batches.saturating_add(1);
             self.hot
                 .fail_archive(batch.token, &ids)
                 .map_err(|_| CoreError::Storage)?;
@@ -889,6 +920,7 @@ impl Worker {
             .iter()
             .map(|(&id, h)| {
                 let status = h.status.borrow();
+                let (queue_count, inflight_bytes) = h.incoming_occupancy();
                 ConnectionSummary {
                     id,
                     state: status.state,
@@ -901,6 +933,11 @@ impl Worker {
                     reconnects: status.reconnects,
                     received_messages: self.received.get(&id).map_or(0, |v| v.0),
                     received_bytes: self.received.get(&id).map_or(0, |v| v.1),
+                    queue_count,
+                    queue_capacity: h.incoming_queue_capacity(),
+                    queue_high_water: status.queue_high_water,
+                    inflight_bytes,
+                    inflight_bytes_high_water: status.inflight_bytes_high_water,
                 }
             })
             .collect();
@@ -1017,6 +1054,7 @@ impl Worker {
             messages_truncated,
             message_topics,
             hot_bytes: self.hot.hot_bytes(),
+            archive_metrics: self.archive_metrics,
             archive_bytes: sizes
                 .database
                 .saturating_add(sizes.wal)
@@ -1379,6 +1417,9 @@ impl Worker {
                     }
                     let result = (|| {
                         self.flush_all()?;
+                        self.archive
+                            .clear_connection(id)
+                            .map_err(|_| CoreError::Storage)?;
                         self.config
                             .delete_profile(id)
                             .map_err(|_| CoreError::Configuration)?;

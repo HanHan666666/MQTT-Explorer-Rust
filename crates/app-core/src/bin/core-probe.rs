@@ -79,7 +79,12 @@ async fn sample(core: &CoreHandle, id: ConnectionId, started: Instant) -> Result
         "qos0_dropped": c.qos0_dropped, "unacknowledged_rejected": c.unacknowledged_rejected,
         "oversized": c.oversized, "hot_bytes": s.hot_bytes, "archive_bytes": s.archive_bytes,
         "evicted_messages": s.evicted_messages, "degraded": s.degraded,
-        "queue_count": null, "queue_bytes": null}),
+        "queue_count": c.queue_count, "queue_capacity": c.queue_capacity,
+        "queue_high_water": c.queue_high_water, "inflight_bytes": c.inflight_bytes,
+        "inflight_bytes_high_water": c.inflight_bytes_high_water,
+        "archive_batches": s.archive_metrics.batches, "archive_failed_batches": s.archive_metrics.failed_batches,
+        "archive_records": s.archive_metrics.records, "archive_total_micros": s.archive_metrics.total_micros,
+        "archive_max_micros": s.archive_metrics.max_micros}),
     )
 }
 
@@ -234,7 +239,7 @@ async fn run() -> Result<()> {
             "received_per_send_second": send_seconds.map(|seconds| received as f64 / seconds),
             "flush_seconds": flush_seconds, "flush_ok": flush_result.is_ok(), "flush_error": flush_result.err().map(|e| e.to_string()),
             "samples": samples, "before_flush": before_flush, "after_flush": after_flush,
-            "data_directory": dir, "notes": ["RSS is process-wide and includes fixture; null when unavailable", "queue depth and archive batch/failure counts are not exposed by app-core", "archive_bytes is DB + WAL + SHM snapshot", "QoS 0 sent minus received is not necessarily identical to the reported drop counter"]
+            "data_directory": dir, "notes": ["RSS is process-wide and includes fixture; null when unavailable", "queue high-water includes reserved slots; in-flight bytes include queued and processing envelopes and bounded properties", "archive timings cover record preparation through append including pre-append quota maintenance, but exclude post-append quota enforcement", "archive_bytes is DB + WAL + SHM snapshot", "QoS 0 sent minus received is not necessarily identical to the reported drop counter"]
         }))?
     );
     Ok(())

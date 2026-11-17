@@ -5,8 +5,8 @@ pub use archive_sqlite::repository::PayloadLookup;
 pub use decoder::{Content, Format, Preview};
 pub use session_manager::State as ConnectionState;
 pub use worker::{
-    ConnectionSummary, CoreError, CoreHandle, ExportFormat, ExportStats, HistoryCursor,
-    HistoryPage, QuotaLevel, Snapshot, TopicRow,
+    ArchiveMetrics, ConnectionSummary, CoreError, CoreHandle, ExportFormat, ExportStats,
+    HistoryCursor, HistoryPage, QuotaLevel, Snapshot, TopicRow,
 };
 
 pub use config::{AppSettings, ThemeMode};

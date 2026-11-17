@@ -112,6 +112,13 @@ async fn publish_ingest_archive_and_restart() {
         let preview = tokio::task::spawn_blocking(move || futures_lite::future::block_on(external_core.decode(message_id, app_core::Format::Json))).await.unwrap().unwrap();
         assert!(matches!(preview.content, app_core::Content::Text(ref text) if text.contains("42")));
         core.flush().await.unwrap();
+        let metrics = core.snapshot(Some(id), None, String::new()).await.unwrap().archive_metrics;
+        assert_eq!(metrics.batches, 1);
+        assert_eq!(metrics.failed_batches, 0);
+        assert_eq!(metrics.records, 1);
+        assert!(metrics.total_micros >= metrics.max_micros);
+        core.flush().await.unwrap();
+        assert_eq!(core.snapshot(Some(id), None, String::new()).await.unwrap().archive_metrics.batches, 1);
         core.shutdown().await.unwrap();
         broker.await.unwrap();
         let reopened = CoreHandle::open(path.clone()).unwrap();

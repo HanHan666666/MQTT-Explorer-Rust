@@ -299,3 +299,46 @@ async fn stop_waits_for_graceful_disconnect_packet() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn incoming_occupancy_tracks_queue_and_envelope_lifetime() {
+    timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            packet(&mut stream).await;
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            stream
+                .write_all(&[0x30, 6, 0, 1, b't', b'a', b'b', b'c'])
+                .await
+                .unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0xe0);
+        });
+        let p = profile(port);
+        let id = p.id;
+        let mut manager = SessionManager::new(NonZeroUsize::new(1).unwrap());
+        let (mut handle, mut rx) = manager
+            .start(p, SecretConnectOptions::default(), limits(), vec![])
+            .unwrap();
+        while handle.status.borrow().queue_high_water == 0 {
+            handle.status.changed().await.unwrap();
+        }
+        while rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.incoming_queue_capacity(), 1);
+        assert_eq!(handle.incoming_occupancy(), (1, 3));
+        let envelope = rx.recv().await.unwrap();
+        assert_eq!(handle.incoming_occupancy(), (0, 3));
+        envelope.acknowledge().await.unwrap();
+        assert_eq!(handle.incoming_occupancy(), (0, 0));
+        let status = handle.status.borrow().clone();
+        assert_eq!(status.queue_high_water, 1);
+        assert_eq!(status.inflight_bytes_high_water, 3);
+        manager.stop(id).await.unwrap();
+        broker.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

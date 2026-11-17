@@ -61,6 +61,10 @@ pub struct Status {
     pub request_errors: u64,
     pub received_messages: u64,
     pub received_bytes: u64,
+    /// Maximum queued message slots observed during this session.
+    pub queue_high_water: usize,
+    /// Maximum payload and bounded property bytes held by in-flight envelopes.
+    pub inflight_bytes_high_water: usize,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -76,6 +80,8 @@ impl Default for Status {
             request_errors: 0,
             received_messages: 0,
             received_bytes: 0,
+            queue_high_water: 0,
+            inflight_bytes_high_water: 0,
         }
     }
 }
@@ -182,8 +188,24 @@ pub struct SessionHandle {
     outbound_budget: Arc<Semaphore>,
     max_payload_bytes: usize,
     outbound_capacity: usize,
+    incoming_messages: mpsc::WeakSender<ReceivedEnvelope>,
+    incoming_queue_capacity: usize,
+    incoming_budget: Arc<Semaphore>,
+    incoming_capacity: usize,
 }
 impl SessionHandle {
+    pub fn incoming_queue_capacity(&self) -> usize {
+        self.incoming_queue_capacity
+    }
+    /// Current queue slots and bytes held by queued or processing envelopes.
+    pub fn incoming_occupancy(&self) -> (usize, usize) {
+        (
+            self.incoming_messages
+                .upgrade()
+                .map_or(0, |messages| messages.max_capacity() - messages.capacity()),
+            self.incoming_capacity - self.incoming_budget.available_permits(),
+        )
+    }
     pub async fn subscribe(&self, subscription: Subscription) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
         self.commands
@@ -299,6 +321,7 @@ impl SessionManager {
             mqtt::build(options.clone()).map_err(|_| Error::Unsupported("invalid MQTT options"))?;
         let (commands, command_rx) = mpsc::channel(limits.commands.get());
         let (messages, message_rx) = mpsc::channel(limits.messages.get());
+        let incoming_budget = Arc::new(Semaphore::new(limits.payload_bytes.get()));
         let (stop, stop_rx) = watch::channel(false);
         let (status_tx, status) = watch::channel(Status::default());
         let (reset, reset_rx) = watch::channel(0u64);
@@ -309,6 +332,10 @@ impl SessionManager {
             outbound_budget: Arc::new(Semaphore::new(limits.payload_bytes.get())),
             max_payload_bytes: limits.max_payload_bytes.get(),
             outbound_capacity: limits.payload_bytes.get(),
+            incoming_messages: messages.downgrade(),
+            incoming_queue_capacity: limits.messages.get(),
+            incoming_budget: incoming_budget.clone(),
+            incoming_capacity: limits.payload_bytes.get(),
         };
         let id = profile.id;
         let task = tokio::spawn(run(
@@ -317,6 +344,7 @@ impl SessionManager {
             subscriptions,
             command_rx,
             messages,
+            incoming_budget,
             stop_rx,
             status_tx,
             reset,
@@ -621,10 +649,21 @@ async fn drive(
                     status: status.clone(),
                     settled: false,
                 };
-                if messages.try_send(envelope).is_err() {
-                    status.send_modify(|s| s.state = State::Backpressure);
-                    reset.send_modify(|n| *n = n.wrapping_add(1));
-                    break;
+                match messages.try_reserve() {
+                    Ok(slot) => {
+                        let queued = messages.max_capacity() - messages.capacity();
+                        let bytes = limits.payload_bytes.get() - budget.available_permits();
+                        status.send_modify(|s| {
+                            s.queue_high_water = s.queue_high_water.max(queued);
+                            s.inflight_bytes_high_water = s.inflight_bytes_high_water.max(bytes);
+                        });
+                        slot.send(envelope);
+                    }
+                    Err(_) => {
+                        status.send_modify(|s| s.state = State::Backpressure);
+                        reset.send_modify(|n| *n = n.wrapping_add(1));
+                        break;
+                    }
                 }
             }
             Ok(_) => {}
@@ -644,6 +683,7 @@ async fn run(
     initial: Vec<Subscription>,
     mut commands: mpsc::Receiver<Command>,
     messages: mpsc::Sender<ReceivedEnvelope>,
+    budget: Arc<Semaphore>,
     mut stop: watch::Receiver<bool>,
     status: watch::Sender<Status>,
     reset: watch::Sender<u64>,
@@ -653,7 +693,6 @@ async fn run(
 ) -> Result<(), Error> {
     let mut subscriptions: BTreeMap<TopicFilter, QoS> =
         initial.into_iter().map(|s| (s.filter, s.qos)).collect();
-    let budget = Arc::new(Semaphore::new(limits.payload_bytes.get()));
     let mut backoff = limits.retry_initial;
     let mut first = true;
     let mut stop_result = Ok(());

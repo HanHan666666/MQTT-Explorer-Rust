@@ -113,6 +113,62 @@ async fn leading_empty_level_is_browsable_after_restore() {
 }
 
 #[tokio::test]
+async fn deleting_profile_removes_its_committed_archive_and_keeps_other_profiles() {
+    let path = temp_path();
+    std::fs::create_dir_all(&path).unwrap();
+    let deleted = profile();
+    let retained = profile();
+    let deleted_message = MessageId::new();
+    let retained_message = MessageId::new();
+    {
+        let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
+        let record = |connection_id, id, payload: &'static [u8]| ArchiveRecord {
+            topic: TopicName::new("delete/check").unwrap(),
+            meta: MessageMeta {
+                id,
+                connection_id,
+                topic_id: TopicId(1),
+                received_at: SystemTime::now(),
+                qos: QoS::AtMostOnce,
+                retain: false,
+                duplicate: false,
+                payload_len: payload.len() as u64,
+                properties: None,
+                payload_state: PayloadState::PendingArchive,
+            },
+            payload: Bytes::from_static(payload),
+        };
+        archive
+            .append_batch(&[
+                record(deleted.id, deleted_message, b"deleted"),
+                record(retained.id, retained_message, b"retained"),
+            ])
+            .unwrap();
+    }
+    let core = CoreHandle::open(path.clone()).unwrap();
+    core.upsert_profile_with_password(deleted.clone(), None)
+        .await
+        .unwrap();
+    core.upsert_profile_with_password(retained.clone(), None)
+        .await
+        .unwrap();
+    core.delete_profile(deleted.id).await.unwrap();
+    core.shutdown().await.unwrap();
+    let reopened = CoreHandle::open(path.clone()).unwrap();
+    assert_eq!(reopened.profiles().await.unwrap(), vec![retained.clone()]);
+    assert!(matches!(
+        reopened.payload(deleted_message).await.unwrap(),
+        app_core::PayloadLookup::Unknown
+    ));
+    assert!(matches!(
+        reopened.payload(retained_message).await.unwrap(),
+        app_core::PayloadLookup::Present(payload) if payload.as_ref() == b"retained"
+    ));
+    reopened.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn idle_topic_indexes_are_reclaimed_for_other_profiles() {
     let path = temp_path();
     let core = CoreHandle::open(path.clone()).unwrap();
