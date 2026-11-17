@@ -1,6 +1,6 @@
 # Structured payloads, charts and keyboard menus
 
-Source: `d1cb080`. This iteration independently implements interactions inspected in the upstream ZIP while retaining the user-requested stacked detail panels. It does not establish pixel-perfect equivalence.
+Source: `7aeab90`. This iteration independently implements interactions inspected in the upstream ZIP while retaining the user-requested stacked detail panels. It does not establish pixel-perfect equivalence.
 
 Local evaluation artifact: [Windows fidelity alpha](../../dist/mqtt-explorer-next-0.1.0-windows-portable-fidelity-alpha.zip), 13,285,015 bytes, SHA-256 `87A08E33D6778D42BFD36B428CDFEF7C17A11257F57AEFCA0D609F0C3785FA7C`. The ZIP contains the release executable and English README/user guide.
 
