@@ -109,7 +109,7 @@ async fn run() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let (ready_tx, ready_rx) = oneshot::channel();
-    let (stop_tx, stop_rx) = oneshot::channel();
+    let (stop_tx, mut stop_rx) = oneshot::channel();
     let broker = tokio::spawn(async move {
         let (mut stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
         if packet(&mut stream).await?.0 != 0x10 {
@@ -138,7 +138,19 @@ async fn run() -> Result<()> {
         }
         let elapsed = start.elapsed().as_secs_f64();
         // Keep the socket alive while the application drains the fixture output.
-        let _ = timeout(Duration::from_secs(15), stop_rx).await;
+        // Read concurrently so PINGREQ and DISCONNECT do not fill the peer's
+        // receive buffer during a longer run. This is still only a fixture.
+        let mut incoming = [0u8; 4096];
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                read = stream.read(&mut incoming) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {},
+                },
+                _ = sleep(Duration::from_secs(15)) => break,
+            }
+        }
         Ok::<_, Box<dyn Error + Send + Sync>>((sent, elapsed))
     });
     let core = CoreHandle::open(dir.clone())?;
@@ -201,16 +213,25 @@ async fn run() -> Result<()> {
     let flush_seconds = flush_start.elapsed().as_secs_f64();
     let after_flush = sample(&core, id, start).await?;
     let _ = stop_tx.send(());
-    let (sent, send_seconds) = timeout(Duration::from_secs(5), broker).await???;
+    // Report a failed fixture separately from application counters. A reset
+    // cannot be interpreted as achieved throughput or as a measured drop.
+    let fixture = timeout(Duration::from_secs(5), broker).await??;
     core.shutdown().await?;
     let received = before_flush["received_messages"].as_u64().unwrap_or(0);
+    let (sent, send_seconds, fixture_error) = match fixture {
+        Ok((sent, seconds)) => (Some(sent), Some(seconds), None),
+        Err(error) => (None, None, Some(error.to_string())),
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "fixture": "loopback MQTT 3.1.1 QoS 0", "requested_seconds": seconds,
             "requested_messages_per_second": rate, "payload_bytes": payload_bytes,
-            "sent_messages": sent, "send_seconds": send_seconds, "actual_send_messages_per_second": sent as f64 / send_seconds,
-            "received_at_drain": received, "received_per_send_second": received as f64 / send_seconds,
+            "sent_messages": sent, "send_seconds": send_seconds,
+            "actual_send_messages_per_second": sent.zip(send_seconds).map(|(count, seconds)| count as f64 / seconds),
+            "fixture_error": fixture_error,
+            "received_at_drain": received,
+            "received_per_send_second": send_seconds.map(|seconds| received as f64 / seconds),
             "flush_seconds": flush_seconds, "flush_ok": flush_result.is_ok(), "flush_error": flush_result.err().map(|e| e.to_string()),
             "samples": samples, "before_flush": before_flush, "after_flush": after_flush,
             "data_directory": dir, "notes": ["RSS is process-wide and includes fixture; null when unavailable", "queue depth and archive batch/failure counts are not exposed by app-core", "archive_bytes is DB + WAL + SHM snapshot", "QoS 0 sent minus received is not necessarily identical to the reported drop counter"]

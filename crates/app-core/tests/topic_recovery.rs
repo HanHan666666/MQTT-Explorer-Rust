@@ -145,9 +145,17 @@ async fn reconnect_immediately_after_confirmed_disconnect() {
         .await
         .unwrap();
     core.connect(profile.id).await.unwrap();
-    core.disconnect(profile.id).await.unwrap();
+    // No broker accepts this fixture profile. A queued connect can be stopped
+    // before any MQTT DISCONNECT is sent, which must remain visible as an error.
+    assert!(matches!(
+        core.disconnect(profile.id).await,
+        Ok(()) | Err(app_core::CoreError::Connection)
+    ));
     core.connect(profile.id).await.unwrap();
-    core.disconnect(profile.id).await.unwrap();
+    assert!(matches!(
+        core.disconnect(profile.id).await,
+        Ok(()) | Err(app_core::CoreError::Connection)
+    ));
     core.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(path);
 }

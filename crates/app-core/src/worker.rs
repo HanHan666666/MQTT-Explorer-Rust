@@ -1261,7 +1261,11 @@ impl Worker {
         let limits = session_manager::Limits {
             commands: nz(64),
             messages: nz(32),
-            payload_bytes: nz(max.saturating_mul(2)),
+            // Leave room for several small publishes in flight. A budget of
+            // only two maximum-size payloads also means two tiny messages
+            // when users lower the per-message limit, causing avoidable QoS 0
+            // drops before the ingestion worker can drain a short burst.
+            payload_bytes: nz(max.saturating_mul(2).max(4 * 1024 * 1024)),
             max_subscriptions: nz(1000),
             max_payload_bytes: nz(max),
             mqtt_requests: nz(64),
@@ -1423,9 +1427,12 @@ impl Worker {
                 Request::Disconnect(id, tx) => {
                     self.generations.remove(&id);
                     let result = if self.handles.remove(&id).is_some() {
-                        // A missing manager entry means the actor has already stopped.
-                        let _ = self.runtime.block_on(self.sessions.stop(id));
-                        Ok(())
+                        // Preserve the actor's graceful-DISCONNECT result. A
+                        // failed send can trigger the configured Last Will, so
+                        // reporting success here would mislead the operator.
+                        self.runtime
+                            .block_on(self.sessions.stop(id))
+                            .map_err(|_| CoreError::Connection)
                     } else {
                         Err(CoreError::NotFound)
                     };
