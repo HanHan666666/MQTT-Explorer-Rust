@@ -133,6 +133,17 @@ Gate: core operates independently through mock UI and integration tests.
 
 ## Phase 6 — GPUI interface
 
+2026-11-17 reference-layout iteration:
+
+- [x] Rebuild Basic/Advanced connection setup and the persistent Settings drawer using the user screenshots and source measurements; keep English UI text and independently implemented GPUI controls.
+- [x] Persist tree expansion, sorting, activity, quick preview, theme and time preferences without stopping sessions for visual-only changes.
+- [x] Stage editor subscriptions until Save/Connect; keep Save open and wait for confirmed Connected before closing the editor. Exercise failed connection and cancellation against a disposable local broker.
+- [x] Restore archived subtree counts, latest timestamps and message ordering with paged materialized topic aggregates and migration/retention regression coverage.
+- [x] Add application menus, a draggable pane divider, raw/xml/json composer text modes, explicit bounded JSON formatting and separate binary encodings. Exercise selected interactions in Linux Xvfb/software OpenGL.
+- [x] Pass 89 workspace tests and strict workspace Clippy on Windows and Linux; build and smoke the updated Windows release and Linux desktop; assemble the reference UI alpha portable package for local evaluation.
+
+Precise pixel matching, syntax highlighting, charts, editor file import, full menu/shortcut equivalence and physical-platform interaction acceptance remain open. See [reference comparison](design/reference-layout.md).
+
 - [ ] Implement main window/layout, connection sidebar and editor.
 - [ ] Implement virtual topic tree and message table.
 - [ ] Implement payload inspector, publish composer and subscription manager.
