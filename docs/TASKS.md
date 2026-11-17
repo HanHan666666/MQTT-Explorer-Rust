@@ -88,6 +88,7 @@ Completed subtasks:
 - [x] Implement both protocol adapters, bounded per-profile session actors, reconnect behavior, subscribe, unsubscribe and publish commands.
 - [x] Pass controlled broker and transport probes, and application-core MQTT 3.1.1/5.0 TCP ingest, archive and reopen workflows. See [validation](VALIDATION.md).
 - [x] Deliver a configured Last Will after transport closure against the controlled local broker using both MQTT 3.1.1 and 5.0.
+- [x] Increase the bounded inbound queue and archive batch within existing byte and repository limits; complete one short local 10,000/s, 128-byte release probe. The 1 KiB run failed, and sustained multi-scenario performance remains open.
 
 MQTT 5 Will properties, durable MQTT recovery and comprehensive broker interoperability and overload recovery remain open.
 

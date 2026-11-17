@@ -573,7 +573,8 @@ impl Worker {
                 .map_err(|_| CoreError::Configuration)?,
             read_cache_bytes: usize::try_from(settings.read_cache_bytes)
                 .map_err(|_| CoreError::Configuration)?,
-            archive_batch_count: 100,
+            // Match the archive repository's bounded transaction row limit.
+            archive_batch_count: 500,
             archive_batch_bytes: 4 * 1024 * 1024,
         })
         .map_err(|_| CoreError::Configuration)?;
@@ -1260,7 +1261,10 @@ impl Worker {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let limits = session_manager::Limits {
             commands: nz(64),
-            messages: nz(32),
+            // Decouple short broker bursts from the single SQLite-backed
+            // ingestion worker. The byte semaphore remains the dominant
+            // payload bound when messages are large.
+            messages: nz(1024),
             // Leave room for several small publishes in flight. A budget of
             // only two maximum-size payloads also means two tiny messages
             // when users lower the per-message limit, causing avoidable QoS 0
@@ -1396,7 +1400,8 @@ impl Worker {
                                 .map_err(|_| CoreError::Configuration)?,
                             read_cache_bytes: usize::try_from(s.read_cache_bytes)
                                 .map_err(|_| CoreError::Configuration)?,
-                            archive_batch_count: 100,
+                            // Match the archive repository's bounded transaction row limit.
+                            archive_batch_count: 500,
                             archive_batch_bytes: 4 * 1024 * 1024,
                         })
                         .map_err(|_| CoreError::Configuration)?;
