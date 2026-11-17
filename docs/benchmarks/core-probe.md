@@ -1,0 +1,15 @@
+# Integrated app-core loopback probe
+
+`core-probe` drives the production MQTT 3.1.1 adapter, session manager, app-core, hot store and SQLite archive through a minimal in-process loopback broker fixture. It is a bounded exploratory probe, not a broker implementation, a UI benchmark, or evidence that the v1 performance targets have been met. The fixture binds only to 127.0.0.1 on an ephemeral port and sends QoS 0 messages on one topic after a successful subscription.
+
+Run from the repository root with a **new**, non-existent directory whose parent already exists:
+
+```text
+cargo run --release --locked -p app-core --bin core-probe -- local-data/benchmarks/core-run-1 10 1000 1024
+```
+
+Arguments are directory, duration in seconds (1–60), requested messages per second (1–10,000), and bytes per payload (1–65,536). Their product may not exceed 128 MiB of logical payload. The complete asynchronous run has a 100-second deadline; failures can leave the newly created directory for inspection. The tool refuses to overwrite an existing directory and leaves the data in place for inspection. Pick a new directory for each repetition; remove it manually when no longer needed. Settings use a small hot budget to exercise archive writes, a 256 MiB archive quota and 100,000 metadata entries. The offered load is paced in 10 ms batches; socket backpressure and scheduler delays can lower the actual rate. A two-second drain follows the sending period and a flush follows the drain. The fixture uses one connection, one topic, and repeated identical payload bytes. It does not reproduce a real broker, multiple clients, varied topics, UI refresh or network conditions.
+
+JSON output includes offered and observed counts and rates, once-per-second snapshots, process RSS on Linux (null elsewhere), hot bytes, archive DB+WAL+SHM size, QoS 0 drops, rejections, oversized messages, evictions, degradation, and flush status and duration. RSS includes both app-core and the fixture. The archive size is a point-in-time filesystem snapshot, not peak usage or physical writes. The initial sample and flush sample are separate from the scheduled workload samples. Received counters are sampled after a fixed drain and can differ from sent counts; report both along with the explicit drop counter. Queue depth and bytes, archive batch and failure counts, commit-latency distributions, per-message visibility latency and cross-platform process memory are not exposed by this probe and appear as null or are identified as unavailable. A failed flush is printed in the report; startup, transport and shutdown errors exit without a completed report.
+
+For a report, preserve raw JSON and record commit and lockfile, machine, OS, filesystem/storage, Rust version, build profile, exact command, other load and cache conditions as described in [benchmark methodology](README.md). Run repeated isolated samples; do not extrapolate these short fixture results to sustained or long-run targets. A real local Mosquitto comparison, queue telemetry, and 15-minute/one-hour/24-hour studies remain separate work.
