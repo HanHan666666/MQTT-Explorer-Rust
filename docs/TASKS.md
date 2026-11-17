@@ -144,7 +144,13 @@ Gate: core operates independently through mock UI and integration tests.
 - [x] Add bounded inline direct-payload previews, restored preview metadata, JSON-default composer radios, ancestor breadcrumb selection and confirmed single-topic retained clearing. Exercise the clear action against the local broker and preserve local history.
 - [x] Add bounded background payload file reads and composer import controls, with text/binary/empty/oversize tests. Exercise Ctrl+Enter publish/echo; native picker interaction still requires a desktop portal or Windows verification.
 
-Precise pixel matching, syntax highlighting, charts, native file picker verification, full menu/shortcut equivalence and physical-platform interaction acceptance remain open. See [reference comparison](design/reference-layout.md).
+- [x] Add bounded JSON/XML highlighting in the composer and structured previews, with Unicode, malformed draft and size-limit tests.
+- [x] Add inline numeric history plots, JSON field discovery and multiple saved charts per connection, with independent pause/reset, ordering, color, interpolation, Y bounds and grid widths.
+- [x] Match Application/Edit/View command lists and zoom shortcuts; add F10, Alt+A/E/V, arrow, Enter and Escape menu access with edit-focus restoration.
+- [x] Serialize/coalesce preference saves, roll back failed chart changes, and remove a deleted profile's chart definitions transactionally. Reject stale saves referencing deleted profiles.
+- [x] Pass 111 workspace tests and strict all-target Clippy on Windows and Linux; exercise charts, restart restoration, live pause, structured highlighting and keyboard menus in the Linux software-OpenGL desktop.
+
+Precise pixel matching, native file picker verification and complete physical-platform menu/input/accessibility acceptance remain open. Dev Tools uses native diagnostics rather than the Electron browser inspector. See [reference comparison](design/reference-layout.md).
 
 - [ ] Implement main window/layout, connection sidebar and editor.
 - [ ] Implement virtual topic tree and message table.
