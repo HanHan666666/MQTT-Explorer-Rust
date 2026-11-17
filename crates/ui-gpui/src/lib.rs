@@ -277,6 +277,7 @@ pub struct Explorer {
     last_edit_focus: Option<FocusHandle>,
     split_fraction: f32,
     split_dragging: bool,
+    import_pending: bool,
     protocol: ProtocolVersion,
     transport: usize,
     proxy_kind: usize,
@@ -515,6 +516,7 @@ impl Explorer {
             last_edit_focus: None,
             split_fraction: 0.6,
             split_dragging: false,
+            import_pending: false,
             protocol: ProtocolVersion::V5,
             transport: 0,
             proxy_kind: 0,
@@ -728,6 +730,163 @@ impl Explorer {
                         this.error = None;
                     }
                     Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn publish_composer(&mut self, cx: &mut Context<Self>) {
+        if self.import_pending {
+            self.notice = "Wait for the payload file to finish loading".into();
+            cx.notify();
+            return;
+        }
+        let topic = self.fields.topic.read(cx).value().to_string();
+        let input = self.fields.payload.read(cx).value().to_string();
+        let payload = match parse_payload(self.payload_mode, &input, 16 * 1024 * 1024) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let properties_text = self.fields.publish_properties.read(cx).value().to_string();
+        let properties = match parse_properties(&properties_text) {
+            Ok(properties) => properties,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let protocol = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| {
+                self.selected_connection
+                    .and_then(|id| s.profiles.iter().find(|p| p.id == id))
+            })
+            .map(|p| p.protocol);
+        if properties.is_some() && protocol == Some(ProtocolVersion::V311) {
+            self.error = Some(
+                "MQTT 3.1.1 does not support publish properties; clear the properties field".into(),
+            );
+            cx.notify();
+            return;
+        }
+        match TopicName::new(topic) {
+            Ok(topic) => {
+                if let (Some(core), Some(id)) = (self.core.clone(), self.selected_connection) {
+                    let qos = self.qos;
+                    let retain = self.retain;
+                    let entry = PublishedEntry {
+                        connection: id,
+                        topic: topic.as_str().to_owned(),
+                        bytes: payload.len(),
+                        qos,
+                        retain,
+                        input: (input.len() <= MAX_HISTORY_INPUT_BYTES).then_some(input),
+                        properties: properties_text,
+                        mode: self.payload_mode,
+                    };
+                    self.publish_action(
+                        async move {
+                            core.publish_with_properties(
+                                id, topic, payload, qos, retain, properties,
+                            )
+                            .await
+                        },
+                        entry,
+                        cx,
+                    );
+                }
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+    fn import_publish_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        if self.import_pending {
+            return;
+        }
+        let response = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open payload file".into()),
+        });
+        self.import_pending = true;
+        let connection = self.selected_connection;
+        let prior = self.fields.payload.read(cx).value();
+        let prior_mode = self.payload_mode;
+        cx.spawn_in(window, async move |view, cx| {
+            let path = match response.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) | Err(_) => None,
+                Ok(Err(error)) => {
+                    let _ = view.update(cx, |this, cx| {
+                        this.import_pending = false;
+                        this.error = Some(format!("Open dialog failed: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let result = if let Some(path) = path {
+                Some(core.read_publish_file(path).await)
+            } else {
+                None
+            };
+            // Hex doubles binary size; keep byte-to-text conversion
+            // off the UI executor as well as the bounded file read itself.
+            let result = if let Some(result) = result {
+                Some(
+                    cx.background_executor()
+                        .spawn(async move {
+                            result.map(|bytes| match std::str::from_utf8(&bytes) {
+                                Ok(text) => (text.to_owned(), PayloadInputMode::Utf8),
+                                Err(_) => {
+                                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                                    let mut text = String::with_capacity(bytes.len() * 2);
+                                    for byte in bytes {
+                                        text.push(HEX[usize::from(byte >> 4)] as char);
+                                        text.push(HEX[usize::from(byte & 15)] as char);
+                                    }
+                                    (text, PayloadInputMode::Hex)
+                                }
+                            })
+                        })
+                        .await,
+                )
+            } else {
+                None
+            };
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.import_pending = false;
+                if this.selected_connection != connection
+                    || this.fields.payload.read(cx).value() != prior
+                    || this.payload_mode != prior_mode
+                {
+                    this.notice = "File import discarded because the composer changed".into();
+                } else if let Some(result) = result {
+                    match result {
+                        Ok((text, mode)) => {
+                            this.fields
+                                .payload
+                                .update(cx, |state, cx| state.set_value(text, window, cx));
+                            this.payload_mode = mode;
+                            this.error = None;
+                            this.notice = "Payload file loaded".into();
+                        }
+                        Err(error) => this.error = Some(error.to_string()),
+                    }
                 }
                 cx.notify();
             });
@@ -2045,6 +2204,14 @@ impl Render for Explorer {
             })
             .into_any_element();
         let commands = div()
+            .id("publish-composer")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.publish_composer(cx);
+                }
+            }))
             .flex()
             .flex_col()
             .gap_2()
@@ -2088,60 +2255,16 @@ impl Render for Explorer {
                             cx.notify();
                         }))
                 ))
+                .child(Button::new("import-payload-file").ghost().icon(IconName::Paperclip)
+                    .accessibility_label("Open payload file").tooltip("Open a payload file (up to 16 MiB)")
+                    .disabled(self.import_pending)
+                    .on_click(cx.listener(|this,_,window,cx|this.import_publish_file(window,cx))))
                 .child(div().flex_1())
                 .child(Button::new("publish")
                             .bg(rgb(0x335c67)).text_color(rgb(0xffffff)).icon(IconName::Send).label("PUBLISH")
-                            .disabled(selected.is_none())
+                            .disabled(selected.is_none() || self.import_pending)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let topic = this.fields.topic.read(cx).value().to_string();
-                                let payload = match parse_payload(this.payload_mode, &this.fields.payload.read(cx).value(), 16 * 1024 * 1024) {
-                                    Ok(payload) => payload,
-                                    Err(error) => { this.error = Some(error.to_string()); cx.notify(); return; }
-                                };
-                                let properties_text = this.fields.publish_properties.read(cx).value();
-                                let properties = match parse_properties(&properties_text) {
-                                    Ok(properties) => properties,
-                                    Err(error) => { this.error = Some(error); cx.notify(); return; }
-                                };
-                                let protocol = this.snapshot.as_ref().and_then(|s| this.selected_connection.and_then(|id| s.profiles.iter().find(|p| p.id == id))).map(|p| p.protocol);
-                                if properties.is_some() && protocol == Some(ProtocolVersion::V311) {
-                                    this.error = Some("MQTT 3.1.1 does not support publish properties; clear the properties field".into());
-                                    cx.notify();
-                                    return;
-                                }
-                                match TopicName::new(topic) {
-                                    Ok(topic) => {
-                                        if let (Some(core), Some(id)) =
-                                            (this.core.clone(), this.selected_connection)
-                                        {
-                                            let qos = this.qos;
-                                            let retain = this.retain;
-                                            let input = this.fields.payload.read(cx).value().to_string();
-                                            let entry = PublishedEntry {
-                                                connection: id,
-                                                topic: topic.as_str().to_owned(),
-                                                bytes: payload.len(),
-                                                qos,
-                                                retain,
-                                                input: (input.len() <= MAX_HISTORY_INPUT_BYTES).then_some(input),
-                                                properties: properties_text.to_string(),
-                                                mode: this.payload_mode,
-                                            };
-                                            this.publish_action(
-                                                async move {
-                                                    core.publish_with_properties(id, topic, payload, qos, retain, properties)
-                                                        .await
-                                                },
-                                                entry,
-                                                cx,
-                                            )
-                                        }
-                                    }
-                                    Err(error) => {
-                                        this.error = Some(error.to_string());
-                                        cx.notify();
-                                    }
-                                }
+                                this.publish_composer(cx);
                             }))))
             .child(div().flex().bg(surface).border_t_1().border_color(border)
                 .child(div().w(px(32.)).h(px(200.)).bg(border))

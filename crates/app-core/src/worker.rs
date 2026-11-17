@@ -40,6 +40,8 @@ pub enum CoreError {
     Decode,
     #[error("export failed; a partial file may remain")]
     Export,
+    #[error("unable to read publish file; select a regular file no larger than 16 MiB")]
+    Import,
 }
 #[derive(Clone, Debug)]
 pub struct ConnectionSummary {
@@ -516,6 +518,27 @@ impl CoreHandle {
         let (tx, rx) = oneshot::channel();
         self.send(Request::History(id, topic, cursor, limit, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    /// Read a regular file asynchronously as raw publish bytes, up to 16 MiB.
+    /// The shared read budget remains reserved until all returned clones drop.
+    pub async fn read_publish_file(&self, path: PathBuf) -> Result<Bytes, CoreError> {
+        let admission = self.admission()?;
+        let permit = self
+            .read_budget
+            .clone()
+            .try_acquire_many_owned(crate::publish_file::MAX_PUBLISH_FILE_BYTES as u32)
+            .map_err(|_| CoreError::Busy)?;
+        self.runtime
+            .spawn_blocking(move || {
+                let _admission = admission;
+                let bytes = crate::publish_file::read_publish_file(&path)?;
+                Ok(Bytes::from_owner(PayloadOwner {
+                    bytes,
+                    _permit: permit,
+                }))
+            })
+            .await
+            .map_err(|_| CoreError::Stopped)?
     }
     pub async fn payload(&self, id: MessageId) -> Result<PayloadLookup, CoreError> {
         let _admission = self.admission()?;
