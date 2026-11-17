@@ -585,6 +585,14 @@ impl Explorer {
     fn select_connection(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_connection = Some(id);
         self.selected_topic = None;
+        // The composer belongs to the selected broker. Carrying a topic from
+        // another profile across this switch makes accidental publish likely.
+        self.fields
+            .topic
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.saved_subscriptions.clear();
+        self.subscription_search
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.reset_selection(window, cx);
         self.refresh_subscriptions(cx);
     }
