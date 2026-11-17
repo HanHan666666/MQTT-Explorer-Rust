@@ -6,7 +6,7 @@
 
 use bytes::Bytes;
 use domain::{ConnectionId, MessageId, MessageMeta, PayloadState, TopicId, UnavailableReason};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use thiserror::Error;
 
 /// Byte limits apply to logical payload length, not total process RSS.
@@ -89,6 +89,8 @@ struct ActiveBatch {
 pub struct HotStore {
     policy: StoragePolicy,
     entries: BTreeMap<u64, Entry>,
+    // Includes pending entries until their archive transaction is committed.
+    unarchived: BTreeSet<u64>,
     ids: HashMap<MessageId, u64>,
     next_sequence: u64,
     next_batch: u64,
@@ -113,6 +115,7 @@ impl HotStore {
         Ok(Self {
             policy,
             entries: BTreeMap::new(),
+            unarchived: BTreeSet::new(),
             ids: HashMap::new(),
             next_sequence: 0,
             next_batch: 0,
@@ -165,6 +168,7 @@ impl HotStore {
             });
             if let Some(seq) = oldest_archived {
                 let removed = self.entries.remove(&seq).expect("entry exists");
+                debug_assert!(!self.unarchived.contains(&seq));
                 self.ids.remove(&removed.meta.id);
                 self.remove_cached(removed.meta.id);
             } else {
@@ -181,6 +185,7 @@ impl HotStore {
         self.next_sequence += 1;
         self.hot_bytes += payload.len();
         self.ids.insert(meta.id, sequence);
+        self.unarchived.insert(sequence);
         self.entries.insert(
             sequence,
             Entry {
@@ -203,10 +208,12 @@ impl HotStore {
         let mut records = Vec::new();
         let mut sequences = Vec::new();
         let mut bytes = 0usize;
-        for (&sequence, entry) in &mut self.entries {
-            if entry.meta.payload_state != PayloadState::Hot {
-                continue;
-            }
+        for &sequence in &self.unarchived {
+            let entry = self
+                .entries
+                .get_mut(&sequence)
+                .expect("unarchived entry exists");
+            debug_assert_eq!(entry.meta.payload_state, PayloadState::Hot);
             let payload = entry.payload.as_ref().expect("hot payload exists");
             if !records.is_empty()
                 && (records.len() >= self.policy.archive_batch_count
@@ -240,6 +247,8 @@ impl HotStore {
         self.validate_receipt(token, ids)?;
         let active = self.active.take().expect("validated batch");
         for sequence in active.sequences {
+            let removed = self.unarchived.remove(&sequence);
+            debug_assert!(removed);
             let entry = self
                 .entries
                 .get_mut(&sequence)
@@ -333,6 +342,7 @@ impl HotStore {
             .collect();
         for seq in &sequences {
             let entry = self.entries.remove(seq).expect("selected entry");
+            debug_assert!(!self.unarchived.contains(seq));
             self.ids.remove(&entry.meta.id);
             self.remove_cached(entry.meta.id);
         }
@@ -360,15 +370,7 @@ impl HotStore {
             .map(|entry| &entry.meta)
     }
     pub fn unarchived_count(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|entry| {
-                matches!(
-                    entry.meta.payload_state,
-                    PayloadState::Hot | PayloadState::PendingArchive
-                )
-            })
-            .count()
+        self.unarchived.len()
     }
 
     /// Mark a pruned archive payload unavailable and invalidate its cached copy.
@@ -410,6 +412,7 @@ impl HotStore {
             .collect();
         for seq in &sequences {
             let entry = self.entries.remove(seq).expect("selected entry");
+            self.unarchived.remove(seq);
             self.hot_bytes -= entry.payload.as_ref().map_or(0, Bytes::len);
             self.ids.remove(&entry.meta.id);
             self.remove_cached(entry.meta.id);
@@ -644,5 +647,116 @@ mod tests {
         assert_eq!(store.clear_connection(c).unwrap(), 2);
         assert_eq!(store.metadata_len(), 0);
         assert_eq!(store.hot_bytes(), 0);
+    }
+
+    #[test]
+    fn retry_and_receipts_preserve_fifo_with_new_arrivals() {
+        let mut store = HotStore::new(StoragePolicy {
+            metadata_count: 8,
+            archive_batch_count: 2,
+            ..policy()
+        })
+        .unwrap();
+        let c = ConnectionId::new();
+        let entries: Vec<_> = (0..4).map(|_| meta(c, TopicId(1), 1)).collect();
+        for entry in &entries[..3] {
+            store
+                .insert(entry.clone(), Bytes::from_static(b"x"))
+                .unwrap();
+        }
+        let batch = store.prepare_archive().unwrap().unwrap();
+        assert_eq!(ids(&batch), vec![entries[0].id, entries[1].id]);
+        assert_eq!(store.unarchived_count(), 3);
+        store
+            .insert(entries[3].clone(), Bytes::from_static(b"x"))
+            .unwrap();
+        assert!(matches!(
+            store.prepare_archive(),
+            Err(StoreError::BatchInFlight)
+        ));
+        assert_eq!(
+            store.commit_archive(batch.token, &[entries[1].id, entries[0].id]),
+            Err(StoreError::InvalidReceipt)
+        );
+        assert_eq!(store.unarchived_count(), 4);
+        store.fail_archive(batch.token, &ids(&batch)).unwrap();
+        let retry = store.prepare_archive().unwrap().unwrap();
+        assert_eq!(ids(&retry), ids(&batch));
+        assert_ne!(retry.token, batch.token);
+        assert_eq!(
+            store.commit_archive(batch.token, &ids(&retry)),
+            Err(StoreError::InvalidReceipt)
+        );
+        store.commit_archive(retry.token, &ids(&retry)).unwrap();
+        assert_eq!(store.unarchived_count(), 2);
+        let next = store.prepare_archive().unwrap().unwrap();
+        assert_eq!(ids(&next), vec![entries[2].id, entries[3].id]);
+        store.commit_archive(next.token, &ids(&next)).unwrap();
+        assert!(store.prepare_archive().unwrap().is_none());
+    }
+
+    #[test]
+    fn clear_and_metadata_eviction_keep_candidates_consistent() {
+        let mut store = HotStore::new(StoragePolicy {
+            metadata_count: 3,
+            archive_batch_count: 1,
+            ..policy()
+        })
+        .unwrap();
+        let a = ConnectionId::new();
+        let b = ConnectionId::new();
+        let archived = meta(a, TopicId(1), 1);
+        let cleared = meta(a, TopicId(1), 1);
+        let retained = meta(b, TopicId(1), 1);
+        for entry in [&archived, &cleared, &retained] {
+            store
+                .insert(entry.clone(), Bytes::from_static(b"x"))
+                .unwrap();
+        }
+        let batch = store.prepare_archive().unwrap().unwrap();
+        store.commit_archive(batch.token, &ids(&batch)).unwrap();
+        let newest = meta(b, TopicId(1), 1);
+        store
+            .insert(newest.clone(), Bytes::from_static(b"x"))
+            .unwrap();
+        assert!(store.metadata(archived.id).is_none());
+        assert_eq!(store.clear_connection(a).unwrap(), 1);
+        assert_eq!(store.unarchived_count(), 2);
+        let batch = store.prepare_archive().unwrap().unwrap();
+        assert_eq!(ids(&batch), vec![retained.id]);
+        store.commit_archive(batch.token, &ids(&batch)).unwrap();
+        assert_eq!(store.forget_archived(1), 1);
+        let batch = store.prepare_archive().unwrap().unwrap();
+        assert_eq!(ids(&batch), vec![newest.id]);
+    }
+
+    #[test]
+    fn prepare_indexes_only_unarchived_entries_after_large_history() {
+        const HISTORY: usize = 10_000;
+        let mut store = HotStore::new(StoragePolicy {
+            metadata_count: HISTORY + 2,
+            archive_batch_count: 1,
+            ..policy()
+        })
+        .unwrap();
+        let c = ConnectionId::new();
+        for _ in 0..HISTORY {
+            store.insert(meta(c, TopicId(1), 0), Bytes::new()).unwrap();
+            let batch = store.prepare_archive().unwrap().unwrap();
+            store.commit_archive(batch.token, &ids(&batch)).unwrap();
+        }
+        assert_eq!(store.metadata_len(), HISTORY);
+        assert!(store.unarchived.is_empty());
+        assert!(store.prepare_archive().unwrap().is_none());
+        let next = meta(c, TopicId(1), 1);
+        store
+            .insert(next.clone(), Bytes::from_static(b"x"))
+            .unwrap();
+        assert_eq!(store.unarchived.len(), 1);
+        let batch = store.prepare_archive().unwrap().unwrap();
+        assert_eq!(ids(&batch), vec![next.id]);
+        assert_eq!(store.unarchived_count(), 1);
+        store.commit_archive(batch.token, &ids(&batch)).unwrap();
+        assert!(store.unarchived.is_empty());
     }
 }
