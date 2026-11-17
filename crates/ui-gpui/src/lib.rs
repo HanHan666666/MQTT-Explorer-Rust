@@ -245,6 +245,7 @@ pub struct Explorer {
     proxy_kind: usize,
     clean_start: bool,
     qos: QoS,
+    subscription_qos: QoS,
     retain: bool,
     payload_mode: PayloadInputMode,
     will_qos: QoS,
@@ -412,6 +413,7 @@ impl Explorer {
             history_loading: false,
             history_cursor: None,
             qos: QoS::AtMostOnce,
+            subscription_qos: QoS::AtMostOnce,
             retain: false,
             payload_mode: PayloadInputMode::Utf8,
             will_qos: QoS::AtMostOnce,
@@ -1748,6 +1750,18 @@ impl Render for Explorer {
             .child(
                 div().flex().gap_2()
                     .child(
+                        Button::new("subscription-qos")
+                            .label(format!("Subscribe QoS: {:?}", self.subscription_qos))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.subscription_qos = match this.subscription_qos {
+                                    QoS::AtMostOnce => QoS::AtLeastOnce,
+                                    QoS::AtLeastOnce => QoS::ExactlyOnce,
+                                    QoS::ExactlyOnce => QoS::AtMostOnce,
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("subscribe")
                             .label("Subscribe")
                             .disabled(selected.is_none())
@@ -1758,7 +1772,7 @@ impl Render for Explorer {
                                         if let (Some(core), Some(id)) =
                                             (this.core.clone(), this.selected_connection)
                                         {
-                                            let qos = this.qos;
+                                            let qos = this.subscription_qos;
                                             this.subscription_action(
                                                         async move {
                                                             core.subscribe(id, filter, qos).await
@@ -1818,7 +1832,7 @@ impl Render for Explorer {
                             this.fields.filter.update(cx, |state, cx| {
                                 state.set_value(filter.clone(), window, cx)
                             });
-                            this.qos = subscription.qos;
+                            this.subscription_qos = subscription.qos;
                             cx.notify();
                         }))
                 }))
