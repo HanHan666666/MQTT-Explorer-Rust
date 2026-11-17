@@ -1,0 +1,318 @@
+use super::*;
+use gpui_kit::component::{
+    button::ButtonVariants as _,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    switch::Switch,
+};
+
+impl Explorer {
+    pub(super) fn settings_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
+        use app_core::config::{ThemeMode, TimeFormat, TopicOrder};
+
+        let settings = self.settings.clone().unwrap_or_default();
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let background = cx.theme().background;
+        let foreground = cx.theme().foreground;
+        let auto_expand = match settings.auto_expand_limit {
+            0 => "Collapsed".to_string(),
+            1_000_000 => "All".to_string(),
+            n => format!("≤ {n} topics"),
+        };
+        let topic_order = match settings.topic_order {
+            TopicOrder::Default => "default",
+            TopicOrder::Alphabetical => "a-z",
+            TopicOrder::Messages => "messages",
+            TopicOrder::Topics => "topics",
+        };
+        let time_format = match settings.time_format {
+            TimeFormat::English => "English",
+            TimeFormat::ISO8601 => "ISO 8601",
+            TimeFormat::UtcEpoch => "UTC epoch",
+        };
+        let auto_view = cx.weak_entity();
+        let order_view = cx.weak_entity();
+        let time_view = cx.weak_entity();
+        let selected_auto = settings.auto_expand_limit;
+        let selected_order = settings.topic_order;
+        let selected_time = settings.time_format;
+
+        div()
+            .w(px(300.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(background)
+            .text_color(foreground)
+            .border_r_1()
+            .border_color(border)
+            .child(
+                div()
+                    .h(px(64.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        Button::new("close-settings")
+                            .ghost()
+                            .icon(IconName::ChevronRight)
+                            .accessibility_label("Close settings")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_xl().child("Settings")),
+            )
+            .child(
+                div()
+                    .id("settings-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .p_2()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child("Auto Expand"),
+                            )
+                            .child(
+                                div().w(px(150.)).border_b_1().border_color(muted).child(
+                                    Button::new("auto-expand")
+                                        .disabled(self.preferences_pending)
+                                        .ghost()
+                                        .w_full()
+                                        .child(div().w_full().flex().justify_between()
+                                            .child(auto_expand)
+                                            .child("▾"))
+                                        .accessibility_label("Auto Expand")
+                                        .dropdown_menu(move |menu, _, _| {
+                                            [("Collapsed", 0), ("≤ 2 topics", 2), ("≤ 5 topics", 5),
+                                             ("≤ 15 topics", 15), ("≤ 30 topics", 30), ("All", 1_000_000)]
+                                                .into_iter().fold(menu.min_w(px(150.)), |menu, (label, value)| {
+                                                    let view = auto_view.clone();
+                                                    menu.item(PopupMenuItem::new(label).checked(selected_auto == value)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = view.update(cx, |this, cx| {
+                                                                if let Some(settings) = &mut this.settings {
+                                                                    settings.auto_expand_limit = value;
+                                                                    this.persist_preferences(cx);
+                                                                }
+                                                            });
+                                                        }))
+                                                })
+                                        }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_2()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child("Topic Order"),
+                            )
+                            .child(
+                                div().w(px(150.)).border_b_1().border_color(muted).child(
+                                    Button::new("topic-order")
+                                        .disabled(self.preferences_pending)
+                                        .ghost()
+                                        .w_full()
+                                        .child(div().w_full().flex().justify_between()
+                                            .child(topic_order)
+                                            .child("▾"))
+                                        .accessibility_label("Topic Order")
+                                        .dropdown_menu(move |menu, _, _| {
+                                            [("default", TopicOrder::Default), ("a-z", TopicOrder::Alphabetical),
+                                             ("messages", TopicOrder::Messages), ("topics", TopicOrder::Topics)]
+                                                .into_iter().fold(menu.min_w(px(150.)), |menu, (label, value)| {
+                                                    let view = order_view.clone();
+                                                    menu.item(PopupMenuItem::new(label).checked(selected_order == value)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = view.update(cx, |this, cx| {
+                                                                if let Some(settings) = &mut this.settings {
+                                                                    settings.topic_order = value;
+                                                                    this.persist_preferences(cx);
+                                                                }
+                                                            });
+                                                        }))
+                                                })
+                                        }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_2()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child("Time Locale"),
+                            )
+                            .child(
+                                div().w(px(150.)).border_b_1().border_color(muted).child(
+                                    Button::new("time-locale")
+                                        .disabled(self.preferences_pending)
+                                        .ghost()
+                                        .w_full()
+                                        .child(div().w_full().flex().justify_between()
+                                            .child(time_format)
+                                            .child("▾"))
+                                        .accessibility_label("Time Locale")
+                                        .dropdown_menu(move |menu, _, _| {
+                                            [("English", TimeFormat::English), ("ISO 8601", TimeFormat::ISO8601),
+                                             ("UTC epoch", TimeFormat::UtcEpoch)]
+                                                .into_iter().fold(menu.min_w(px(150.)), |menu, (label, value)| {
+                                                    let view = time_view.clone();
+                                                    menu.item(PopupMenuItem::new(label).checked(selected_time == value)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = view.update(cx, |this, cx| {
+                                                                if let Some(settings) = &mut this.settings {
+                                                                    settings.time_format = value;
+                                                                    this.persist_preferences(cx);
+                                                                }
+                                                            });
+                                                        }))
+                                                })
+                                        }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_sm().text_color(muted).child("Show Activity"))
+                            .child(
+                                Switch::new("show-activity")
+                                    .disabled(self.preferences_pending)
+                                    .checked(settings.show_activity)
+                                    .color(rgb(0x335c67))
+                                    .accessibility_label("Show Activity")
+                                    .tooltip("Topics blink when a new message arrives")
+                                    .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                        if let Some(settings) = &mut this.settings {
+                                            settings.show_activity = *value;
+                                            this.persist_preferences(cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_sm().text_color(muted).child("Quick Preview"))
+                            .child(
+                                Switch::new("quick-preview")
+                                    .disabled(self.preferences_pending)
+                                    .checked(settings.quick_preview)
+                                    .color(rgb(0x335c67))
+                                    .accessibility_label("Quick Preview")
+                                    .tooltip("Select topics on mouse over")
+                                    .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                        if let Some(settings) = &mut this.settings {
+                                            settings.quick_preview = *value;
+                                            this.persist_preferences(cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_sm().text_color(muted).child("Dark Mode"))
+                            .child(
+                                Switch::new("dark-mode")
+                                    .disabled(self.preferences_pending)
+                                    .checked(settings.theme == ThemeMode::Dark)
+                                    .color(rgb(0x335c67))
+                                    .accessibility_label("Dark Mode")
+                                    .tooltip("Enable dark theme")
+                                    .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                        if let Some(settings) = &mut this.settings {
+                                            settings.theme = if *value {
+                                                ThemeMode::Dark
+                                            } else {
+                                                ThemeMode::Light
+                                            };
+                                            this.persist_preferences(cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div().border_t_1().border_color(border).px_2().pt_2().child(
+                            Button::new("storage-settings")
+                                .ghost()
+                                .label(if self.storage_settings_open {
+                                    "▾  Storage"
+                                } else {
+                                    "▸  Storage"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.storage_settings_open = !this.storage_settings_open;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .when(self.storage_settings_open, |d| {
+                        d.child(
+                            div()
+                                .p_2()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(div().text_sm().child("Hot payload budget (bytes)"))
+                                .child(
+                                    Input::new(&self.fields.hot_limit)
+                                        .aria_label("Hot budget bytes"),
+                                )
+                                .child(div().text_sm().child("Archive quota (bytes)"))
+                                .child(
+                                    Input::new(&self.fields.archive_limit)
+                                        .aria_label("Archive quota bytes"),
+                                )
+                                .child(
+                                    Button::new("save-storage-settings")
+                                        .disabled(self.preferences_pending)
+                                        .label("Save storage limits")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.save_settings(cx)),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+}

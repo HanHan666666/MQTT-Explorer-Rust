@@ -50,7 +50,9 @@ fn main() {
     .expect("application service startup thread failed");
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        // The full catalog includes the workspace's pause, transport and action
+        // icons, which are not all part of the component library's default set.
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);

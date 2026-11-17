@@ -7,6 +7,10 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadInputMode {
     Utf8,
+    /// Text editor modes preserve the exact entered bytes on publish. Formatting
+    /// is explicit so editing mode never silently rewrites a broker payload.
+    Xml,
+    Json,
     Hex,
     Base64,
 }
@@ -41,7 +45,7 @@ pub fn parse_payload(
 ) -> Result<Bytes, PayloadParseError> {
     let too_large = || PayloadParseError::TooLarge { max_bytes };
     match mode {
-        PayloadInputMode::Utf8 => {
+        PayloadInputMode::Utf8 | PayloadInputMode::Xml | PayloadInputMode::Json => {
             if text.len() > max_bytes {
                 return Err(too_large());
             }
@@ -140,6 +144,8 @@ mod tests {
     fn enforces_decoded_byte_limit_and_utf8_byte_length() {
         for (mode, text) in [
             (PayloadInputMode::Utf8, "é"),
+            (PayloadInputMode::Xml, "é"),
+            (PayloadInputMode::Json, "é"),
             (PayloadInputMode::Hex, "00ff"),
             (PayloadInputMode::Base64, "AP8="),
         ] {
@@ -161,6 +167,8 @@ mod tests {
         );
         for mode in [
             PayloadInputMode::Utf8,
+            PayloadInputMode::Xml,
+            PayloadInputMode::Json,
             PayloadInputMode::Hex,
             PayloadInputMode::Base64,
         ] {

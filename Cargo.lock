@@ -7282,9 +7282,11 @@ dependencies = [
  "app-core",
  "base64 0.22.1",
  "bytes",
+ "chrono",
  "domain",
  "gpui-kit",
  "serde_json",
+ "session-manager",
 ]
 
 [[package]]
