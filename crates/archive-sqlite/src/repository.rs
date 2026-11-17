@@ -5,6 +5,7 @@ use domain::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -163,29 +164,58 @@ impl Repository {
             return Err(Error::BatchLimit);
         }
         let tx = self.connection.transaction()?;
-        for record in records {
-            let profile = record.meta.connection_id.0.to_string();
-            tx.execute("INSERT OR IGNORE INTO profiles(id) VALUES (?1)", [&profile])?;
-            tx.execute(
-                "INSERT OR IGNORE INTO topics(profile_id, topic) VALUES (?1, ?2)",
-                params![profile, record.topic.as_str()],
-            )?;
-            let topic_id: i64 = tx.query_row(
-                "SELECT id FROM topics WHERE profile_id=?1 AND topic=?2",
-                params![profile, record.topic.as_str()],
-                |row| row.get(0),
-            )?;
-            let properties = record
-                .meta
-                .properties
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?;
-            tx.execute("INSERT INTO archived_messages(id,profile_id,topic_id,received_at_ns,qos,retain,dup,payload_len,properties_json,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![record.meta.id.0.to_string(), profile, topic_id, timestamp(record.meta.received_at)?, qos(record.meta.qos), record.meta.retain, record.meta.duplicate, i64::try_from(record.meta.payload_len).map_err(|_| Error::BatchLimit)?, properties, record.payload.as_ref()])?;
-            tx.execute(
-                "DELETE FROM tombstones WHERE id=?1",
-                [record.meta.id.0.to_string()],
-            )?;
+        {
+            let mut insert_profile =
+                tx.prepare("INSERT OR IGNORE INTO profiles(id) VALUES (?1)")?;
+            let mut insert_topic =
+                tx.prepare("INSERT OR IGNORE INTO topics(profile_id, topic) VALUES (?1, ?2)")?;
+            let mut find_topic =
+                tx.prepare("SELECT id FROM topics WHERE profile_id=?1 AND topic=?2")?;
+            let mut insert_message = tx.prepare("INSERT INTO archived_messages(id,profile_id,topic_id,received_at_ns,qos,retain,dup,payload_len,properties_json,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
+            let mut delete_tombstone = tx.prepare("DELETE FROM tombstones WHERE id=?1")?;
+            let mut profiles = HashMap::new();
+            let mut topics = HashMap::new();
+            for record in records {
+                let connection = record.meta.connection_id;
+                let profile = match profiles.entry(connection) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let profile = connection.0.to_string();
+                        insert_profile.execute([&profile])?;
+                        entry.insert(profile)
+                    }
+                }
+                .as_str();
+                let topic_id = match topics.entry((connection, record.topic.as_str())) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        insert_topic.execute(params![profile, record.topic.as_str()])?;
+                        let id: i64 = find_topic
+                            .query_row(params![profile, record.topic.as_str()], |row| row.get(0))?;
+                        *entry.insert(id)
+                    }
+                };
+                let properties = record
+                    .meta
+                    .properties
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+                let id = record.meta.id.0.to_string();
+                insert_message.execute(params![
+                    id,
+                    profile,
+                    topic_id,
+                    timestamp(record.meta.received_at)?,
+                    qos(record.meta.qos),
+                    record.meta.retain,
+                    record.meta.duplicate,
+                    i64::try_from(record.meta.payload_len).map_err(|_| Error::BatchLimit)?,
+                    properties,
+                    record.payload.as_ref()
+                ])?;
+                delete_tombstone.execute([&id])?;
+            }
         }
         tx.commit()?;
         Ok(())

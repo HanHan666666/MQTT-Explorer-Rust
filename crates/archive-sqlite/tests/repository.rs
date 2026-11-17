@@ -94,6 +94,109 @@ fn failed_transaction_keeps_inputs_and_existing_archive() {
 }
 
 #[test]
+fn mixed_profiles_and_topics_are_counted_and_preserve_binary_payloads() {
+    let db = Db::new();
+    let first = ConnectionId::new();
+    let second = ConnectionId::new();
+    let mut r = Repository::open(&db.0).unwrap();
+    let mut records = Vec::new();
+    for (connection, topic, payload) in [
+        (first, "shared", &[0, 255, 1][..]),
+        (second, "shared", &[2, 0][..]),
+        (first, "other", &[3][..]),
+        (first, "shared", &[4, 255][..]),
+        (second, "shared", &[5][..]),
+        (second, "other", &[6, 0][..]),
+    ] {
+        let mut item = record(
+            connection,
+            MessageId::new(),
+            Bytes::copy_from_slice(payload),
+        );
+        item.topic = TopicName::new(topic).unwrap();
+        records.push(item);
+    }
+    r.append_batch(&records).unwrap();
+    // A second batch also exercises topics already present in the database.
+    let mut extra = record(first, MessageId::new(), Bytes::from_static(&[0, 255]));
+    extra.topic = TopicName::new("shared").unwrap();
+    r.append_batch(std::slice::from_ref(&extra)).unwrap();
+    for item in records.iter().chain(std::iter::once(&extra)) {
+        assert_eq!(
+            r.payload(item.meta.id).unwrap(),
+            PayloadLookup::Present(item.payload.clone())
+        );
+    }
+    let shared = TopicName::new("shared").unwrap();
+    let other = TopicName::new("other").unwrap();
+    assert_eq!(r.topic_count(first, &shared).unwrap(), 3);
+    assert_eq!(r.topic_count(second, &shared).unwrap(), 2);
+    assert_eq!(r.topic_count(first, &other).unwrap(), 1);
+    assert_eq!(r.topic_count(second, &other).unwrap(), 1);
+    assert_eq!(r.logical_bytes().unwrap(), 13);
+    let connection = rusqlite::Connection::open(&db.0).unwrap();
+    let profiles: i64 = connection
+        .query_row("SELECT COUNT(*) FROM profiles", [], |row| row.get(0))
+        .unwrap();
+    let topics: i64 = connection
+        .query_row("SELECT COUNT(*) FROM topics", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(profiles, 2);
+    assert_eq!(topics, 4);
+}
+
+#[test]
+fn duplicate_id_rolls_back_new_profiles_topics_and_tombstone_deletion() {
+    let db = Db::new();
+    let original_profile = ConnectionId::new();
+    let new_profile = ConnectionId::new();
+    let mut r = Repository::open(&db.0).unwrap();
+    let expired = record(
+        original_profile,
+        MessageId::new(),
+        Bytes::from_static(b"old"),
+    );
+    r.append_batch(std::slice::from_ref(&expired)).unwrap();
+    r.prune(RetentionPolicy {
+        max_logical_bytes: None,
+        max_messages: Some(0),
+        before: None,
+        max_tombstones: 10,
+    })
+    .unwrap();
+    let existing = record(
+        original_profile,
+        MessageId::new(),
+        Bytes::from_static(b"existing"),
+    );
+    r.append_batch(std::slice::from_ref(&existing)).unwrap();
+    let mut restored = expired.clone();
+    restored.meta.connection_id = new_profile;
+    restored.topic = TopicName::new("new/topic").unwrap();
+    let mut duplicate = existing.clone();
+    duplicate.meta.connection_id = new_profile;
+    duplicate.topic = restored.topic.clone();
+    assert!(r.append_batch(&[restored.clone(), duplicate]).is_err());
+    assert_eq!(r.payload(expired.meta.id).unwrap(), PayloadLookup::Expired);
+    assert_eq!(
+        r.payload(existing.meta.id).unwrap(),
+        PayloadLookup::Present(existing.payload)
+    );
+    assert_eq!(r.topic_count(new_profile, &restored.topic).unwrap(), 0);
+    assert!(r.list_topics(new_profile, None, 10).unwrap().is_empty());
+    assert_eq!(r.logical_bytes().unwrap(), 8);
+    let connection = rusqlite::Connection::open(&db.0).unwrap();
+    let new_profiles: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM profiles WHERE id=?1",
+            [new_profile.0.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(new_profiles, 0);
+}
+
+#[test]
 fn unsupported_future_schema_is_preserved_for_a_newer_version() {
     let db = Db::new();
     {
