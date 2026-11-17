@@ -92,11 +92,15 @@ fn monotone_controls(points: &[(f32, f32)]) -> Vec<Option<ControlPair>> {
 /// refreshing, pausing, and clearing chart data.
 pub(crate) trait ChartInteraction: 'static {
     fn set_chart_hover(&mut self, hover: Option<f32>);
+    fn chart_hover(&self) -> Option<f32>;
 }
 
 impl ChartInteraction for crate::Explorer {
     fn set_chart_hover(&mut self, hover: Option<f32>) {
         self.chart_hover = hover;
+    }
+    fn chart_hover(&self) -> Option<f32> {
+        self.chart_hover
     }
 }
 
@@ -113,6 +117,9 @@ pub fn render_chart<V: ChartInteraction>(
     let line = options.color.unwrap_or(theme.primary);
     let Some((start, end, min, max)) = bounds(&data.points) else {
         return div()
+            .id("chart-empty")
+            .role(Role::Label)
+            .aria_label("Chart: no numeric data in recent messages")
             .h(options.height)
             .flex()
             .items_center()
@@ -142,6 +149,13 @@ pub fn render_chart<V: ChartInteraction>(
         date.format("%H:%M:%S UTC").to_string()
     };
     let count = data.points.len();
+    let summary = format!(
+        "Numeric chart. {count} samples. Minimum {min}, maximum {max}. Latest value {} at {}. {} messages omitted.",
+        data.points.last().unwrap().value,
+        time(end),
+        data.skipped
+    );
+    let keyboard_points: Vec<f32> = positions.iter().map(|p| p.0).collect();
     let note = if let Some(sample) = hover.and_then(|x| data.nearest(x)) {
         format!("{} · {}", time(sample.received_at), sample.value)
     } else if data.truncated {
@@ -249,6 +263,33 @@ pub fn render_chart<V: ChartInteraction>(
     )
     .size_full();
     div()
+        .id("numeric-chart")
+        .role(Role::GraphicsObject)
+        .aria_label(summary)
+        .aria_description("Use Left and Right to inspect samples, Home for the first sample and End for the latest. Tab leaves the chart.")
+        .aria_value(note.clone())
+        .a11y_synthetic_children({
+            // Canvas paths carry no text. Provide recent samples as semantic
+            // children so a screen reader can inspect actual values and times.
+            let samples:Vec<_>=data.points.iter().rev().take(50).map(|p|(p.id,format!("{}: {}",time(p.received_at),p.value))).collect();
+            move|builder|for (id,label) in samples {
+                let mut node=gpui_kit::accesskit::Node::new(Role::Label);
+                node.set_label(label);
+                let node_id=builder.synthetic_node_id(id.0);
+                builder.push_child(node_id,node);
+            }
+        })
+        .focusable()
+        .tab_stop(true)
+        .focus(|style|style.border_1().border_color(line))
+        .on_key_down(cx.listener(move|this,event:&KeyDownEvent,window,cx|{
+            if matches!(event.keystroke.key.as_str(),"left"|"right"|"home"|"end") {
+                let current=this.chart_hover().and_then(|x|keyboard_points.iter().enumerate().min_by(|(_,a),(_,b)|(**a-x).abs().total_cmp(&(**b-x).abs())).map(|(i,_)|i)).unwrap_or(keyboard_points.len()-1);
+                let index=match event.keystroke.key.as_str(){"left"=>current.saturating_sub(1),"right"=>(current+1).min(keyboard_points.len()-1),"home"=>0,_=>keyboard_points.len()-1};
+                this.set_chart_hover(Some(keyboard_points[index]));
+                window.prevent_default();cx.stop_propagation();cx.notify();
+            }
+        }))
         .w_full()
         .flex()
         .flex_col()

@@ -189,3 +189,10 @@ The compact Publish composer now leads the right column, with MQTT 5 properties 
 The final alpha package was rebuilt after these UI and recovery changes and passed Windows startup smoke. The project remains a functional alpha: cross-platform installation, physical Linux GPU/Wayland, macOS, full accessibility/input, endurance, licensing and installer gates are still open.
 
 Gate: all P0 acceptance cases pass, performance report is reproducible and known limitations are public. See [final acceptance](SPEC.md#phases-and-final-acceptance).
+
+Interaction polish and accessibility follow-up:
+
+- [x] Make desktop Topic row hover, pointer affordance and row click expansion match the reference; keep triangle and row toggles single and consistent.
+- [x] Add clearable search/topic fields, visible selected/toggled states, compact dialog wrapping and accessible names/status summaries.
+- [x] Expose the AccessKit tree, connection dialog focus trap, tree keyboard navigation, region shortcuts, chart summaries and keyboard resizers. Exercise the emitted Windows accessibility tree and Linux software-OpenGL keyboard flow.
+- [x] Re-run workspace tests, strict Clippy, Windows release and Linux desktop build after the interaction pass.

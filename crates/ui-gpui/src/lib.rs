@@ -1,4 +1,5 @@
 //! Native GPUI presentation over the application facade.
+mod accessibility_ui;
 mod chart_data;
 mod chart_fields;
 mod chart_ui;
@@ -19,7 +20,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::{
     base::Disableable as _,
     component::{
-        ActiveTheme, VirtualListScrollHandle, WindowExt as _,
+        ActiveTheme, Selectable as _, VirtualListScrollHandle, WindowExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
@@ -295,6 +296,11 @@ pub struct Explorer {
     editor_subscriptions_loaded: bool,
     modal_focus: FocusHandle,
     workspace_focus: FocusHandle,
+    tree_focus: FocusHandle,
+    tree_collapsed: bool,
+    status_focus: FocusHandle,
+    settings_focus: FocusHandle,
+    settings_previous_focus: Option<FocusHandle>,
     previous_focus: Option<FocusHandle>,
     last_edit_focus: Option<FocusHandle>,
     split_fraction: f32,
@@ -395,6 +401,7 @@ impl Explorer {
             }
         });
         let fields = Fields::new(window, cx);
+        accessibility_ui::init(cx);
         let workspace_focus = cx.focus_handle();
         workspace_focus.focus(window, cx);
         let chart_workspace = cx.new(|cx| chart_workspace::ChartWorkspace::new(core.clone(), cx));
@@ -416,7 +423,11 @@ impl Explorer {
             }
         });
         let topic_search_subscription = cx.subscribe(&fields.search, |this, state, event, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
+            if matches!(event, InputEvent::PressEnter { .. })
+                || (matches!(event, InputEvent::Change)
+                    && state.read(cx).value().is_empty()
+                    && !this.search.is_empty())
+            {
                 this.search = state.read(cx).value().to_string();
                 this.revision = this.revision.wrapping_add(1);
                 this.history_loading = false;
@@ -598,6 +609,11 @@ impl Explorer {
             editor_subscriptions_loaded: false,
             modal_focus: cx.focus_handle(),
             workspace_focus,
+            tree_focus: cx.focus_handle(),
+            tree_collapsed: false,
+            status_focus: cx.focus_handle(),
+            settings_focus: cx.focus_handle(),
+            settings_previous_focus: None,
             previous_focus: None,
             last_edit_focus: None,
             split_fraction: 0.6,
@@ -1110,6 +1126,7 @@ impl Explorer {
         .detach();
     }
     fn select_connection(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_collapsed = false;
         self.chart_workspace
             .update(cx, |workspace, cx| workspace.set_connection(Some(id), cx));
         self.selected_connection = Some(id);
@@ -1561,6 +1578,16 @@ impl Explorer {
         // Settings are loaded at startup and updated after each write. Toggling
         // cached state avoids a late read reopening a drawer the user closed.
         self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.settings_previous_focus = window.focused(cx);
+            cx.on_next_frame(window, |this, window, cx| {
+                if this.settings_open {
+                    this.settings_focus.focus(window, cx);
+                }
+            });
+        } else if let Some(focus) = self.settings_previous_focus.take() {
+            focus.focus(window, cx);
+        }
         if self.settings_open
             && let Some(settings) = &self.settings
         {
@@ -2037,6 +2064,15 @@ impl Explorer {
         }
         self.editing = true;
         self.error = None;
+        // Populate the draft first, then move focus after the dialog has joined
+        // the rendered focus tree. Focusing before mounting can be discarded.
+        cx.on_next_frame(window, |this, window, cx| {
+            if this.editing {
+                this.fields
+                    .name
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
+        });
         cx.notify();
     }
     fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2064,6 +2100,8 @@ impl Explorer {
             .detach();
         }
         self.editing = false;
+        self.editor_page = 0;
+        self.connect_after_save = false;
         self.drawer_open = false;
         self.last_edit_focus = None;
         self.editor_generation = self.editor_generation.wrapping_add(1);
@@ -2098,11 +2136,14 @@ impl Render for Explorer {
         let height_view = cx.weak_entity();
         let encoding_view = cx.weak_entity();
         let selected_topic = self.selected_topic;
-        let topics = self
+        let mut topics = self
             .snapshot
             .as_ref()
             .map(|s| s.topics.clone())
             .unwrap_or_default();
+        if self.tree_collapsed {
+            topics.clear();
+        }
         let connection_state = self
             .snapshot
             .as_ref()
@@ -2155,6 +2196,21 @@ impl Render for Explorer {
         let topics_truncated = self.snapshot.as_ref().is_some_and(|s| s.topics_truncated);
         let messages_truncated = self.snapshot.as_ref().is_some_and(|s| s.messages_truncated);
         let tree = div()
+            .id("topic-tree")
+            .role(Role::Tree)
+            .aria_label("Topics")
+            .aria_description("Use Up and Down to select topics, Right to expand or enter a branch, Left to collapse or select its parent, and Home or End to jump. Tab leaves the tree.")
+            .aria_keyshortcuts("Control+L")
+            .track_focus(&self.tree_focus)
+            .tab_stop(true)
+            .on_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|{
+                if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt && !event.keystroke.modifiers.platform
+                    && matches!(event.keystroke.key.as_str(),"up"|"down"|"left"|"right"|"home"|"end"|"enter"|"space") {
+                    this.tree_key(event.keystroke.key.as_str(),window,cx);
+                    window.prevent_default();cx.stop_propagation();
+                }
+            }))
+            .focus(|style|style.border_1().border_color(accent))
             .flex()
             .flex_col()
             .flex_1()
@@ -2171,6 +2227,14 @@ impl Render for Explorer {
                 |d, name| {
                     d.child(
                         div()
+                            .id("broker-tree-root")
+                            .role(Role::TreeItem)
+                            .aria_label(format!("Connection: {name}"))
+                            .aria_expanded(!self.tree_collapsed)
+                            .aria_level(1)
+                            .cursor_default()
+                            .hover(|style|style.bg(surface))
+                            .on_click(cx.listener(|this,_,window,cx|{this.tree_focus.focus(window,cx);this.tree_collapsed = !this.tree_collapsed;cx.notify();}))
                             .h(ui_px(20., cx))
                             .text_size(ui_px(14., cx))
                             .font_weight(if cfg!(target_os = "windows") {
@@ -2178,7 +2242,8 @@ impl Render for Explorer {
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .child(format!("▾ {name}")),
+                            .child(div().id("broker-expander").cursor_pointer().w(ui_px(12.,cx)).child(if self.tree_collapsed{"▸"}else{"▾"}))
+                            .child(name).flex().items_center(),
                     )
                 },
             )
@@ -2202,6 +2267,11 @@ impl Render for Explorer {
                                 .filter_map(|i| topics.get(i))
                                 .map(|topic| {
                                     let id = topic.id;
+                                    let has_children=topic.has_children;
+                                    let expanded=topic.expanded;
+                                    let focus_view=cx.weak_entity();
+                                    let expand_view=cx.weak_entity();
+                                    let collapse_view=cx.weak_entity();
                                     let active = Some(id) == selected_topic;
                                     let recently_updated = show_activity
                                         && topic.last_received_at.is_some_and(|at| {
@@ -2216,17 +2286,19 @@ impl Render for Explorer {
                                         } else {
                                             "DejaVu Sans"
                                         })
-                                        .focusable()
-                                        .tab_stop(true)
-                                        .role(Role::Button)
+                                        .role(Role::TreeItem)
+                                        .aria_selected(active)
+                                        .aria_level(topic.depth+2)
+                                        .when(active,|d|d.aria_active_descendant())
+                                        .when(topic.has_children,|d|d.aria_expanded(topic.expanded))
                                         .aria_label(format!(
-                                            "{}: {} messages",
+                                            "{}: {} messages, {} messages in subtree",
                                             if topic.name.is_empty() {
                                                 "(empty level)"
                                             } else {
                                                 &topic.name
                                             },
-                                            topic.count
+                                            topic.count, topic.subtree_messages
                                         ))
                                         .h(ui_px(20., cx))
                                         .w_full()
@@ -2238,10 +2310,21 @@ impl Render for Explorer {
                                         .when(!active && recently_updated, |d| {
                                             d.bg(rgba(0x335c6720))
                                         })
-                                        .cursor_pointer()
+                                        .cursor_default()
+                                        .when(!active,|d|d.hover(|style|style.bg(surface)))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.select_topic(id, window, cx)
+                                            this.tree_focus.focus(window,cx);
+                                            this.select_topic(id, window, cx);
+                                            // Desktop MQTT Explorer selects and toggles a branch
+                                            // from its entire row, including its inline metadata.
+                                            if has_children {this.set_topic_expanded(id,!expanded,cx);}
                                         }))
+                                        .on_a11y_action(AccessibleAction::Focus,move|_,window,cx|{
+                                            let _=focus_view.update(cx,|this,cx|{this.tree_focus.focus(window,cx);this.select_topic(id,window,cx);});
+                                        })
+                                        .when(topic.has_children,|d|d
+                                            .on_a11y_action(AccessibleAction::Expand,move|_,_,cx|{let _=expand_view.update(cx,|this,cx|this.set_topic_expanded(id,true,cx));})
+                                            .on_a11y_action(AccessibleAction::Collapse,move|_,_,cx|{let _=collapse_view.update(cx,|this,cx|this.set_topic_expanded(id,false,cx));}))
                                         .on_hover(cx.listener(move |this, hovered, window, cx| {
                                             if *hovered
                                                 && quick_preview
@@ -2257,7 +2340,6 @@ impl Render for Explorer {
                                                 .min_w_0()
                                                 .gap_1()
                                                 .when(topic.has_children, |row| {
-                                                    let expanded = topic.expanded;
                                                     row.child(
                                                         div()
                                                             .id(("expand-topic", id.0))
@@ -2268,32 +2350,8 @@ impl Render for Explorer {
                                                             } else {
                                                                 "▸"
                                                             })
-                                                            .on_click(cx.listener(
-                                                                move |this, event, _, cx| {
-                                                                    // The expansion control must not also select the row.
-                                                                    cx.stop_propagation();
-                                                                    let _ = event;
-                                                                    if let (
-                                                                        Some(core),
-                                                                        Some(connection),
-                                                                    ) = (
-                                                                        this.core.clone(),
-                                                                        this.selected_connection,
-                                                                    ) {
-                                                                        this.action(
-                                                                            async move {
-                                                                                core.expand_topic(
-                                                                                    connection, id,
-                                                                                    !expanded,
-                                                                                )
-                                                                                .await
-                                                                            },
-                                                                            "Topic updated",
-                                                                            cx,
-                                                                        );
-                                                                    }
-                                                                },
-                                                            )),
+                                                            // Bubble to the same row handler so the
+                                                            // triangle and title toggle exactly once.
                                                     )
                                                 })
                                                 .child(
@@ -2319,16 +2377,7 @@ impl Render for Explorer {
                                                         }),
                                                 ),
                                         )
-                                        .when_some(topic.preview.clone(), |d, preview| {
-                                            d.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(ui_px(14., cx))
-                                                    .child(format!(" = {preview}")),
-                                            )
-                                        })
-                                        .when(topic.has_children, |d| {
+                                        .when(topic.has_children && !expanded, |d| {
                                             d.child(
                                                 div()
                                                     .flex_shrink_0()
@@ -2339,6 +2388,9 @@ impl Render for Explorer {
                                                         topic.subtopics, topic.subtree_messages
                                                     )),
                                             )
+                                        })
+                                        .when_some(topic.preview.clone(), |d, preview| {
+                                            d.child(div().min_w_0().truncate().text_size(ui_px(14.,cx)).child(format!(" = {preview}")))
                                         })
                                 })
                                 .collect()
@@ -2480,6 +2532,9 @@ impl Render for Explorer {
             .into_any_element();
         let commands = div()
             .id("publish-composer")
+            .role(Role::Group)
+            .aria_label("Publish message")
+            .aria_description("Control+Enter publishes the current draft. Control+Shift+P focuses the payload editor.")
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter" && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform) {
                     window.prevent_default();
@@ -2499,7 +2554,7 @@ impl Render for Explorer {
                     .child(
                         div()
                             .flex_1()
-                            .child(div().flex().flex_col().child(div().text_xs().text_color(muted).child("Topic")).child(div().border_b_1().border_color(border).child(Input::new(&self.fields.topic).appearance(false).aria_label("Publish topic")))),
+                            .child(div().flex().flex_col().child(div().text_xs().text_color(muted).child("Topic")).child(div().border_b_1().border_color(border).child(Input::new(&self.fields.topic).appearance(false).cleanable(true).aria_label("Publish topic")))),
                     ),
             )
             .child(div().flex().items_center().gap_2()
@@ -2507,7 +2562,8 @@ impl Render for Explorer {
                     ("payload-utf8", "raw", PayloadInputMode::Utf8),
                     ("payload-xml", "xml", PayloadInputMode::Xml),
                     ("payload-json", "json", PayloadInputMode::Json),
-                ].into_iter().map(|(id,label,mode)| Button::new(id).ghost()
+                ].into_iter().map(|(id,label,mode)| Button::new(id).ghost().accessibility_label(format!("Publish format: {label}")).toggled(self.payload_mode==mode)
+                    .tooltip(format!("Publish as {} text",label.to_uppercase()))
                     .w(ui_px(52., cx)).h(ui_px(52., cx))
                     .child(div().flex().flex_col().items_center().gap_2().child(label)
                         .child(div().size(ui_px(18., cx)).rounded_full().border_2().border_color(if self.payload_mode == mode {rgb(0x335c67)} else {rgb(0x888888)})
@@ -2517,7 +2573,7 @@ impl Render for Explorer {
                 .child(div().flex_1())
                 .when(self.payload_mode == PayloadInputMode::Json, |d| d.child(
                     Button::new("format-publish-json").ghost().icon(IconName::TextAlignStart)
-                        .accessibility_label("Format JSON").on_click(cx.listener(|this, _, window, cx| {
+                        .accessibility_label("Format JSON").tooltip("Format JSON").on_click(cx.listener(|this, _, window, cx| {
                             let value = this.fields.payload.read(cx).value();
                             if value.len() > 1024 * 1024 {
                                 this.error = Some("JSON formatting is limited to 1 MiB; publishing keeps the 16 MiB limit".into());
@@ -2557,7 +2613,7 @@ impl Render for Explorer {
                     }))
                 .child(Checkbox::new("retain").label("retain").checked(self.retain).on_change(cx.listener(|this,value,_,cx|{this.retain = *value;cx.notify();}))))
             .child(
-                Button::new("publish-properties-toggle")
+                Button::new("publish-properties-toggle").toggled(self.publish_properties_open)
                     .label(if self.publish_properties_open {
                         "▾ MQTT 5 properties"
                     } else {
@@ -2573,7 +2629,7 @@ impl Render for Explorer {
                     .child(Textarea::new(&self.fields.publish_properties).h(ui_px(60., cx)).aria_label("MQTT 5 publish properties JSON"))
             })
             .child(
-                Button::new("subscriptions-toggle")
+                Button::new("subscriptions-toggle").toggled(self.subscriptions_open)
                     .label(format!("{} Saved subscriptions ({})", if self.subscriptions_open { "▾" } else { "▸" }, self.saved_subscriptions.len()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.subscriptions_open = !this.subscriptions_open;
@@ -2599,6 +2655,9 @@ impl Render for Explorer {
             .find(|m| Some(m.id) == self.selected_message)
             .cloned();
         let topic_panel = div()
+            .id("topic-details")
+            .role(Role::Group)
+            .aria_label("Selected topic")
             .w_full()
             .flex()
             .flex_col()
@@ -2640,6 +2699,7 @@ impl Render for Explorer {
                     .child(div().flex_1())
                     .child(
                         Button::new("topic-panel")
+                            .toggled(self.topic_open)
                             .ghost()
                             .icon(if self.topic_open {
                                 IconName::ChevronUp
@@ -2681,9 +2741,11 @@ impl Render for Explorer {
                                     .gap_1()
                                     .when(i > 0, |d| d.child("/"))
                                     .child(
-                                        div()
-                                            .id(("topic-crumb", i))
-                                            .cursor_pointer()
+                                        Button::new(("topic-crumb", i))
+                                            .ghost()
+                                            .accessibility_label(format!("Select topic: {path}"))
+                                            .tooltip(path.clone())
+                                            .disabled(ancestor.is_none())
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if let Some(id) = ancestor {
                                                     this.select_topic(id, window, cx);
@@ -2695,7 +2757,11 @@ impl Render for Explorer {
                                             .text_color(rgb(0xffffff))
                                             .rounded_sm()
                                             .text_size(ui_px(14., cx))
-                                            .child(part.to_string()),
+                                            .label(if part.is_empty() {
+                                                "(empty level)".to_string()
+                                            } else {
+                                                part.to_string()
+                                            }),
                                     )
                             }))
                         }),
@@ -2703,6 +2769,9 @@ impl Render for Explorer {
             })
             .into_any_element();
         let value_panel = div()
+            .id("value-details")
+            .role(Role::Group)
+            .aria_label("Message value and history")
             .flex()
             .flex_col()
             .w_full()
@@ -2718,7 +2787,7 @@ impl Render for Explorer {
                     .items_center()
                     .gap_2()
                     .child(div().text_size(ui_px(15., cx)).child("Value"))
-                    .child(Button::new("toggle-chart").ghost().icon(IconName::ChartLine)
+                    .child(Button::new("toggle-chart").ghost().toggled(self.chart_open).icon(IconName::ChartLine).tooltip("Show or hide numeric chart")
                         .accessibility_label(if self.chart_open {"Hide chart"} else {"Show chart"})
                         .disabled(selected_topic.is_none()).on_click(cx.listener(|this,_,_,cx|{
                             this.chart_cancel.store(true,std::sync::atomic::Ordering::Relaxed);
@@ -2762,7 +2831,7 @@ impl Render for Explorer {
                     )
                     .child(div().flex_1())
                     .child(
-                        Button::new("value-panel")
+                        Button::new("value-panel").toggled(self.value_open)
                             .ghost()
                             .icon(if self.value_open {
                                 IconName::ChevronUp
@@ -2816,13 +2885,14 @@ impl Render for Explorer {
                                     )
                                     .child(
                                         Button::new("chart-pause")
+                                            .toggled(self.chart_paused)
                                             .ghost()
                                             .icon(if self.chart_paused {
                                                 IconName::Play
                                             } else {
                                                 IconName::Pause
                                             })
-                                            .accessibility_label("Pause or resume chart")
+                                            .accessibility_label(if self.chart_paused{"Resume chart"}else{"Pause chart"})
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.chart_paused = !this.chart_paused;
                                                 if this.chart_paused {
@@ -2850,7 +2920,7 @@ impl Render for Explorer {
                                             })),
                                     )
                                     .child(Button::new("pin-chart").ghost().icon(IconName::Plus).accessibility_label("Add to charts panel").on_click(cx.listener(|this,_,_,cx|this.pin_chart(cx))))
-                                    .child(Button::new("chart-settings-toggle").ghost().icon(IconName::Settings).accessibility_label("Chart settings").on_click(cx.listener(|this,_,_,cx|{this.chart_settings_open = !this.chart_settings_open;cx.notify();}))),
+                                    .child(Button::new("chart-settings-toggle").toggled(self.chart_settings_open).ghost().icon(IconName::Settings).accessibility_label("Chart settings").on_click(cx.listener(|this,_,_,cx|{this.chart_settings_open = !this.chart_settings_open;cx.notify();}))),
                             )
                             .when(self.chart_settings_open, |d| d.child(div().flex().flex_col().gap_1()
                                 .child(div().flex().flex_wrap().gap_1()
@@ -2925,6 +2995,9 @@ impl Render for Explorer {
                             .children(formats.into_iter().map(|(label, format)| {
                                 Button::new(label)
                                     .ghost()
+                                    .selected(self.format==format)
+                                    .toggled(self.format==format)
+                                    .accessibility_label(format!("Value format: {label}"))
                                     .label(label)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.format = format;
@@ -2997,7 +3070,7 @@ impl Render for Explorer {
                         ),
                     )
                     .child(
-                        Button::new("value-history")
+                        Button::new("value-history").toggled(self.history_open)
                             .ghost()
                             .w_full()
                             .bg(surface)
@@ -3092,6 +3165,7 @@ impl Render for Explorer {
                     .child(div().flex_1())
                     .child(
                         Button::new("publish-panel")
+                            .toggled(self.publish_open)
                             .ghost()
                             .icon(if self.publish_open {
                                 IconName::ChevronUp
@@ -3110,6 +3184,7 @@ impl Render for Explorer {
                     .child(
                         div().px_4().pb_2().child(
                             Button::new("publish-history")
+                                .toggled(self.publish_history_open)
                                 .ghost()
                                 .w_full()
                                 .bg(surface)
@@ -3188,6 +3263,9 @@ impl Render for Explorer {
             })
             .into_any_element();
         let stats_panel = div()
+            .id("statistics-panel")
+            .role(Role::Group)
+            .aria_label(format!("Statistics. {stats}"))
             .flex()
             .flex_col()
             .w_full()
@@ -3204,6 +3282,7 @@ impl Render for Explorer {
                     .child(div().flex_1())
                     .child(
                         Button::new("stats-panel")
+                            .toggled(self.stats_open)
                             .ghost()
                             .icon(if self.stats_open {
                                 IconName::ChevronUp
@@ -3268,7 +3347,56 @@ impl Render for Explorer {
             .into_any_element();
         div()
             .id("explorer-workspace")
+            .role(Role::Group)
+            .aria_label("MQTT Explorer workspace")
             .track_focus(&self.workspace_focus)
+            .on_action(
+                cx.listener(|this, _: &accessibility_ui::FocusSearch, window, cx| {
+                    if !this.editing && !window.has_active_dialog(cx) {
+                        this.fields
+                            .search
+                            .update(cx, |state, cx| state.focus(window, cx));
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &accessibility_ui::FocusTopics, window, cx| {
+                    this.focus_topics(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &accessibility_ui::FocusPublish, window, cx| {
+                        if !this.editing && !window.has_active_dialog(cx) {
+                            this.publish_open = true;
+                            cx.on_next_frame(window,|this,window,cx|{this.fields.payload.update(cx,|state,cx|state.focus(window,cx));});
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &accessibility_ui::FocusNextRegion, window, cx| {
+                    this.cycle_region(false, window, cx)
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &accessibility_ui::FocusPreviousRegion, window, cx| {
+                    this.cycle_region(true, window, cx)
+                },
+            ))
+            .on_action(
+                cx.listener(|this, _: &accessibility_ui::OpenPreferences, window, cx| {
+                    if !this.editing && !window.has_active_dialog(cx) {
+                        this.open_settings(window, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &accessibility_ui::OpenConnections, window, cx| {
+                        if !this.editing && !window.has_active_dialog(cx) {
+                        this.edit(this.selected_connection.is_some(), window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &menu_ui::DefaultSize, window, cx| {
                 this.change_zoom(10, window, cx)
             }))
@@ -3365,8 +3493,10 @@ impl Render for Explorer {
                     && (this.editing || this.drawer_open || this.settings_open)
                     && !window.has_active_dialog(cx)
                 {
+                    if this.settings_open {
+                        this.open_settings(window, cx);
+                    }
                     this.close_editor(window, cx);
-                    this.settings_open = false;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -3396,6 +3526,9 @@ impl Render for Explorer {
                             .h_full()
                             .child(
                                 div()
+                                    .id("toolbar-scroll")
+                                    .overflow_x_scroll()
+                                    .flex_shrink_0()
                                     .h(ui_px(64., cx))
                                     .px_4()
                                     .flex()
@@ -3407,6 +3540,8 @@ impl Render for Explorer {
                                         Button::new("menu")
                                             .ghost()
                                             .icon(IconName::Menu)
+                                            .accessibility_label("Settings")
+                                            .toggled(self.settings_open)
                                             .text_color(rgb(0xffffff))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_settings(window, cx)
@@ -3422,12 +3557,14 @@ impl Render for Explorer {
                                             .child(
                                                 Input::new(&self.fields.search)
                                                     .appearance(false)
+                                                    .cleanable(true)
                                                     .prefix(IconName::Search)
                                                     .aria_label("Topic search"),
                                             ),
                                     )
                                     .child(
                                         Button::new("search")
+                                            .accessibility_label("Apply topic search")
                                             .ghost()
                                             .text_color(rgb(0xffffff))
                                             .label("↵")
@@ -3443,6 +3580,7 @@ impl Render for Explorer {
                                     )
                                     .child(
                                         Button::new("live-toggle")
+                                            .toggled(self.paused)
                                             .ghost()
                                             .text_color(rgb(0xffffff))
                                             .icon(if self.paused {
@@ -3480,6 +3618,7 @@ impl Render for Explorer {
                                     .child(div().flex_1())
                                     .child(
                                         Button::new("charts-panel-toggle")
+                                            .toggled(self.charts_open)
                                             .ghost()
                                             .icon(IconName::ChartLine)
                                             .text_color(rgb(0xffffff))
@@ -3498,7 +3637,7 @@ impl Render for Explorer {
                                             .ghost()
                                             .text_color(rgb(0xffffff))
                                             .label("DISCONNECT")
-                                            .disabled(selected.is_none())
+                                            .disabled(!matches!(connection_state.as_str(),"Connected"|"Connecting"|"Backoff"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let (Some(core), Some(id)) =
                                                     (this.core.clone(), this.selected_connection)
@@ -3547,6 +3686,17 @@ impl Render for Explorer {
                                                 d.child(
                                                     div()
                                                         .id("charts-height-divider")
+                                                        .focus(|style|style.bg(rgb(0x1976d2)))
+                                                        .role(Role::Splitter)
+                                                        .aria_label("Chart panel height")
+                                                        .aria_description("Up increases chart height. Down decreases it. Home resets the panel height.")
+                                                        .aria_numeric_value(f64::from(self.chart_fraction*100.))
+                                                        .aria_min_numeric_value(18.)
+                                                        .aria_max_numeric_value(75.)
+                                                        .focusable().tab_stop(true)
+                                                        .on_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|{
+                                                            match event.keystroke.key.as_str(){"up"=>this.chart_fraction=(this.chart_fraction+0.05).min(0.75),"down"=>this.chart_fraction=(this.chart_fraction-0.05).max(0.18),"home"=>this.chart_fraction=0.42,_=>return};window.prevent_default();cx.stop_propagation();cx.notify();
+                                                        }))
                                                         .h(ui_px(5., cx))
                                                         .flex_shrink_0()
                                                         .bg(border)
@@ -3575,6 +3725,17 @@ impl Render for Explorer {
                                     .child(
                                         div()
                                             .id("workspace-divider")
+                                            .focus(|style|style.bg(rgb(0x1976d2)))
+                                            .role(Role::Splitter)
+                                            .aria_label("Topic and detail pane widths")
+                                            .aria_description("Left and Right resize the panes. Home restores the default split.")
+                                            .aria_numeric_value(f64::from(self.split_fraction*100.))
+                                            .aria_min_numeric_value(25.)
+                                            .aria_max_numeric_value(80.)
+                                            .focusable().tab_stop(true)
+                                            .on_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|{
+                                                match event.keystroke.key.as_str(){"left"=>this.split_fraction=(this.split_fraction-0.05).max(0.25),"right"=>this.split_fraction=(this.split_fraction+0.05).min(0.8),"home"=>this.split_fraction=0.6,_=>return};window.prevent_default();cx.stop_propagation();cx.notify();
+                                            }))
                                             .w(ui_px(5., cx))
                                             .h_full()
                                             .flex_shrink_0()
@@ -3610,6 +3771,27 @@ impl Render for Explorer {
                             )
                             .child(
                                 div()
+                                    .id("application-status")
+                                    .track_focus(&self.status_focus)
+                                    .tab_stop(true)
+                                    .role(if self.error.is_some() {
+                                        Role::Alert
+                                    } else {
+                                        Role::Status
+                                    })
+                                    .a11y_synthetic_children(|builder| {
+                                        builder
+                                            .parent_node()
+                                            .set_live(gpui_kit::accesskit::Live::Polite);
+                                        builder.parent_node().set_live_atomic();
+                                    })
+                                    .aria_label(self.error.clone().unwrap_or_else(|| {
+                                        if self.notice.is_empty() {
+                                            "Ready".into()
+                                        } else {
+                                            self.notice.clone()
+                                        }
+                                    }))
                                     .h(ui_px(24., cx))
                                     .px_4()
                                     .flex()

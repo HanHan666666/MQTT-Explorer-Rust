@@ -55,3 +55,9 @@ Stored history, Will text and configuration are plaintext on disk. Base64 is an 
 ## Validation status
 
 Earlier Windows checks covered topic selection, archived history and loopback MQTT 5 text and Hex publish/echo. The current modal, drawer and composer were reviewed in Linux Xvfb/Openbox using software OpenGL: settings dropdowns, light/dark switching, staged subscriptions, Save remaining open, confirmed connection, failed connection cancellation, JSON formatting, local publish/echo, pane dragging and Edit Select All were exercised. Full keyboard, focus, IME, file-dialog and accessibility review remains pending, as do physical Linux GPU/Wayland and macOS checks. See [reference layout](design/reference-layout.md) for the source comparison and known differences.
+
+## Interaction and accessibility details
+
+Topic rows match the desktop reference interaction: moving over a row gives a compact hover surface, the row uses the default pointer, and a branch row click selects it and toggles its expanded state. The inline triangle remains a pointer target and shares the same single toggle action. The broker header can collapse the complete visible tree. The search and publish-topic fields have clear controls; panel, chart, format and pause buttons expose their current state to assistive technology.
+
+The native GPUI surface exposes an AccessKit tree with named controls, a Topic tree with selected and expanded states, a modal connection dialog, live status text, chart summaries and keyboard separators. Use Ctrl+L for the topic tree, Ctrl+F for search, Ctrl+Shift+P for the payload editor and F6/Shift+F6 to cycle regions. Connection profiles and the editor stay inside a focus trap. These semantics are implemented in the desktop UI; physical screen-reader behavior still depends on the platform adapter.

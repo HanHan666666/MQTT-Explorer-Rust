@@ -226,6 +226,9 @@ impl Render for ChartWorkspace {
             .filter(|chart| Some(chart.connection_id) == self.connection)
             .count();
         div()
+            .id("saved-charts-workspace")
+            .role(Role::Group)
+            .aria_label("Saved charts for the selected connection")
             .w_full()
             .flex()
             .flex_wrap()
@@ -239,7 +242,15 @@ impl Render for ChartWorkspace {
                     ChartWidth::Auto if count < 5 => 0.5,
                     ChartWidth::Auto => 1.0 / 3.0,
                 };
-                div().w(relative(fraction)).p_1().child(card.clone())
+                let config = &card.read(cx).config;
+                div()
+                    .id(SharedString::from(format!(
+                        "chart-{}-{}-{:?}",
+                        config.connection_id.0, config.topic, config.path
+                    )))
+                    .w(relative(fraction))
+                    .p_1()
+                    .child(card.clone())
             }))
             .when(count > MAX_ACTIVE_CHARTS, |d| {
                 d.child(
@@ -287,6 +298,9 @@ impl Drop for ChartCard {
 impl ChartInteraction for ChartCard {
     fn set_chart_hover(&mut self, hover: Option<f32>) {
         self.hover = hover;
+    }
+    fn chart_hover(&self) -> Option<f32> {
+        self.hover
     }
 }
 
@@ -410,10 +424,10 @@ impl Render for ChartCard {
             self.config.topic.clone()
         };
         let border = cx.theme().border;
-        div().w_full().min_w_0().border_1().border_color(border).rounded_md().p_2().flex().flex_col().gap_1()
+        div().id("saved-chart").role(Role::Group).aria_label(format!("Chart: {title}")).w_full().min_w_0().border_1().border_color(border).rounded_md().p_2().flex().flex_col().gap_1()
             .child(div().w_full().min_w_0().truncate().text_sm().child(title))
             .child(div().w_full().flex().flex_wrap().items_center().gap_1()
-                .child(Button::new("pause-chart").ghost().icon(if self.paused { IconName::Play } else { IconName::Pause }).accessibility_label(if self.paused { "Resume chart" } else { "Pause chart" }).on_click(cx.listener(|this, _, _, cx| {
+                .child(Button::new("pause-chart").ghost().toggled(self.paused).icon(if self.paused { IconName::Play } else { IconName::Pause }).accessibility_label(if self.paused { "Resume chart" } else { "Pause chart" }).on_click(cx.listener(|this, _, _, cx| {
                     this.paused = !this.paused;
                     if this.paused { this.cancel(); }
                     else { this.refresh(cx); }

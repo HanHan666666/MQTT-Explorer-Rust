@@ -1,0 +1,285 @@
+//! Keyboard navigation and semantic helpers shared by the native workspace.
+
+use super::*;
+
+gpui_kit::actions!(
+    accessibility,
+    [
+        FocusSearch,
+        FocusTopics,
+        FocusPublish,
+        FocusNextRegion,
+        FocusPreviousRegion,
+        OpenPreferences,
+        OpenConnections
+    ]
+);
+
+pub(super) fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+            FocusSearch,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-l"
+            } else {
+                "ctrl-l"
+            },
+            FocusTopics,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-p"
+            } else {
+                "ctrl-shift-p"
+            },
+            FocusPublish,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-,"
+            } else {
+                "ctrl-,"
+            },
+            OpenPreferences,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-o"
+            } else {
+                "ctrl-o"
+            },
+            OpenConnections,
+            None,
+        ),
+        KeyBinding::new("f6", FocusNextRegion, None),
+        KeyBinding::new("shift-f6", FocusPreviousRegion, None),
+    ]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TreeCommand {
+    Select(usize),
+    Expand(usize, bool),
+    None,
+}
+
+/// Navigate the visible preorder rather than treating every row as a Tab stop.
+/// Depth identifies parents even for empty MQTT levels and filtered trees.
+pub(super) fn tree_command(
+    rows: &[app_core::TopicRow],
+    current: Option<usize>,
+    key: &str,
+) -> TreeCommand {
+    if rows.is_empty() {
+        return TreeCommand::None;
+    }
+    let index = current.unwrap_or(0).min(rows.len() - 1);
+    match key {
+        "up" => TreeCommand::Select(if current.is_none() {
+            0
+        } else {
+            index.saturating_sub(1)
+        }),
+        "down" => TreeCommand::Select(if current.is_none() {
+            0
+        } else {
+            (index + 1).min(rows.len() - 1)
+        }),
+        "home" => TreeCommand::Select(0),
+        "end" => TreeCommand::Select(rows.len() - 1),
+        "enter" | "space" if rows[index].has_children => {
+            TreeCommand::Expand(index, !rows[index].expanded)
+        }
+        "enter" | "space" => TreeCommand::Select(index),
+        "right" if rows[index].has_children && !rows[index].expanded => {
+            TreeCommand::Expand(index, true)
+        }
+        "right"
+            if rows
+                .get(index + 1)
+                .is_some_and(|next| next.depth > rows[index].depth) =>
+        {
+            TreeCommand::Select(index + 1)
+        }
+        "left" if rows[index].has_children && rows[index].expanded => {
+            TreeCommand::Expand(index, false)
+        }
+        "left" => (0..index)
+            .rev()
+            .find(|&i| rows[i].depth < rows[index].depth)
+            .map(TreeCommand::Select)
+            .unwrap_or(TreeCommand::None),
+        _ => TreeCommand::None,
+    }
+}
+
+impl Explorer {
+    pub(super) fn focus_topics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing || window.has_active_dialog(cx) {
+            return;
+        }
+        self.tree_focus.focus(window, cx);
+        if let Some(index) = self.snapshot.as_ref().and_then(|s| {
+            s.topics
+                .iter()
+                .position(|row| Some(row.id) == self.selected_topic)
+        }) {
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn tree_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_collapsed {
+            if matches!(key, "right" | "enter" | "space" | "down" | "home" | "end") {
+                self.tree_collapsed = false;
+                cx.notify();
+            }
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let current = snapshot
+            .topics
+            .iter()
+            .position(|row| Some(row.id) == self.selected_topic);
+        match tree_command(&snapshot.topics, current, key) {
+            TreeCommand::Select(index) => {
+                let id = snapshot.topics[index].id;
+                self.list_scroll
+                    .scroll_to_item(index, ScrollStrategy::Nearest);
+                self.select_topic(id, window, cx);
+                cx.notify();
+            }
+            TreeCommand::Expand(index, expanded) => {
+                let id = snapshot.topics[index].id;
+                if self.selected_topic != Some(id) {
+                    self.select_topic(id, window, cx);
+                }
+                self.set_topic_expanded(id, expanded, cx);
+            }
+            TreeCommand::None => {}
+        }
+    }
+
+    pub(super) fn set_topic_expanded(
+        &mut self,
+        id: TopicId,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(core), Some(connection)) = (self.core.clone(), self.selected_connection) {
+            self.action(
+                async move { core.expand_topic(connection, id, expanded).await },
+                "Topic updated",
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn cycle_region(
+        &mut self,
+        backwards: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Respect dialogs and the editor's focus trap. F6 never escapes a modal.
+        if self.editing || window.has_active_dialog(cx) {
+            return;
+        }
+        let mut regions = vec![self.fields.search.focus_handle(cx), self.tree_focus.clone()];
+        if self.selected_message.is_some() {
+            self.value_open = true;
+            regions.push(self.fields.preview.focus_handle(cx));
+        }
+        regions.extend([
+            self.fields.topic.focus_handle(cx),
+            self.fields.payload.focus_handle(cx),
+            self.status_focus.clone(),
+        ]);
+        let current = regions
+            .iter()
+            .position(|focus| focus.contains_focused(window, cx));
+        let next = if backwards {
+            current.map_or(regions.len() - 1, |i| {
+                (i + regions.len() - 1) % regions.len()
+            })
+        } else {
+            current.map_or(0, |i| (i + 1) % regions.len())
+        };
+        self.publish_open = true;
+        let target = regions[next].clone();
+        // Collapsed editors must be rendered before their focus handles can
+        // participate in the window's focus tree.
+        cx.on_next_frame(window, move |_, window, cx| target.focus(window, cx));
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TreeCommand, tree_command};
+    use app_core::TopicRow;
+    use domain::TopicId;
+
+    fn row(id: u64, depth: usize, children: bool, expanded: bool) -> TopicRow {
+        TopicRow {
+            id: TopicId(id),
+            name: format!("topic/{id}"),
+            count: 0,
+            subtopics: 0,
+            subtree_messages: 0,
+            last_received_at: None,
+            preview: None,
+            depth,
+            has_children: children,
+            expanded,
+        }
+    }
+
+    #[test]
+    fn tree_navigation_respects_hierarchy_and_visible_boundaries() {
+        let rows = [
+            row(1, 0, true, true),
+            row(2, 1, true, false),
+            row(3, 1, false, false),
+            row(4, 0, false, false),
+        ];
+        assert_eq!(tree_command(&rows, None, "down"), TreeCommand::Select(0));
+        assert_eq!(tree_command(&rows, Some(0), "up"), TreeCommand::Select(0));
+        assert_eq!(
+            tree_command(&rows, Some(0), "right"),
+            TreeCommand::Select(1)
+        );
+        assert_eq!(
+            tree_command(&rows, Some(1), "right"),
+            TreeCommand::Expand(1, true)
+        );
+        assert_eq!(tree_command(&rows, Some(2), "left"), TreeCommand::Select(0));
+        assert_eq!(
+            tree_command(&rows, Some(0), "left"),
+            TreeCommand::Expand(0, false)
+        );
+        assert_eq!(tree_command(&rows, Some(3), "down"), TreeCommand::Select(3));
+        assert_eq!(tree_command(&rows, Some(1), "end"), TreeCommand::Select(3));
+        assert_eq!(tree_command(&rows, Some(3), "home"), TreeCommand::Select(0));
+        assert_eq!(tree_command(&[], None, "down"), TreeCommand::None);
+        assert_eq!(
+            tree_command(&rows, Some(99), "enter"),
+            TreeCommand::Select(3)
+        );
+    }
+}

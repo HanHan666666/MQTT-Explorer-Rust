@@ -38,6 +38,9 @@ impl Explorer {
         let selected_time = settings.time_format;
 
         div()
+            .id("settings-region")
+            .role(Role::Group)
+            .aria_label("Settings")
             .w(ui_px(300., cx))
             .h_full()
             .flex()
@@ -56,12 +59,12 @@ impl Explorer {
                     .border_color(border)
                     .child(
                         Button::new("close-settings")
+                            .track_focus(&self.settings_focus)
                             .ghost()
                             .icon(IconName::ChevronRight)
                             .accessibility_label("Close settings")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = false;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings(window,cx);
                             })),
                     )
                     .child(div().text_xl().child("Settings")),
@@ -93,9 +96,9 @@ impl Explorer {
                                         .ghost()
                                         .w_full()
                                         .child(div().w_full().flex().justify_between()
-                                            .child(auto_expand)
+                                            .child(auto_expand.clone())
                                             .child("▾"))
-                                        .accessibility_label("Auto Expand")
+                                        .accessibility_label(format!("Auto Expand: {auto_expand}"))
                                         .dropdown_menu(move |menu, _, cx| {
                                             [("Collapsed", 0), ("≤ 2 topics", 2), ("≤ 5 topics", 5),
                                              ("≤ 15 topics", 15), ("≤ 30 topics", 30), ("All", 1_000_000)]
@@ -136,7 +139,7 @@ impl Explorer {
                                         .child(div().w_full().flex().justify_between()
                                             .child(topic_order)
                                             .child("▾"))
-                                        .accessibility_label("Topic Order")
+                                        .accessibility_label(format!("Topic Order: {topic_order}"))
                                         .dropdown_menu(move |menu, _, cx| {
                                             [("default", TopicOrder::Default), ("a-z", TopicOrder::Alphabetical),
                                              ("messages", TopicOrder::Messages), ("topics", TopicOrder::Topics)]
@@ -177,7 +180,7 @@ impl Explorer {
                                         .child(div().w_full().flex().justify_between()
                                             .child(time_format)
                                             .child("▾"))
-                                        .accessibility_label("Time Locale")
+                                        .accessibility_label(format!("Time Locale: {time_format}"))
                                         .dropdown_menu(move |menu, _, cx| {
                                             [("English", TimeFormat::English), ("ISO 8601", TimeFormat::ISO8601),
                                              ("UTC epoch", TimeFormat::UtcEpoch)]

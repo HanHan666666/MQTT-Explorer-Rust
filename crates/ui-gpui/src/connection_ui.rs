@@ -2,17 +2,22 @@ use super::*;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::{button::ButtonVariants as _, switch::Switch};
 
-fn field(label: &'static str, state: &Entity<InputState>) -> AnyElement {
+fn field(label: &'static str, state: &Entity<InputState>, cx: &App) -> AnyElement {
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_w_0()
-        .child(div().text_xs().text_color(rgb(0x777777)).child(label))
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
         .child(
             div()
                 .border_b_1()
-                .border_color(rgb(0xbdbdbd))
+                .border_color(cx.theme().border)
                 .child(Input::new(state).appearance(false).aria_label(label)),
         )
         .into_any_element()
@@ -45,8 +50,13 @@ impl Explorer {
         let tls = self.transport % 2 == 1;
         let can_subscribe = self.editor_subscriptions_loaded && !self.editor_saving;
         let subscriptions = self.editor_subscriptions.clone();
-        let width = window.viewport_size().width.min(ui_px(850., cx));
-        let height = window.viewport_size().height.min(ui_px(440., cx));
+        let width = (window.viewport_size().width - ui_px(24., cx))
+            .max(px(1.))
+            .min(ui_px(850., cx));
+        let height = (window.viewport_size().height - ui_px(24., cx))
+            .max(px(1.))
+            .min(ui_px(440., cx));
+        let compact = width < ui_px(820., cx);
         let yellow = rgb(0xffc107);
         let muted = cx.theme().muted_foreground;
         let background = cx.theme().background;
@@ -55,7 +65,7 @@ impl Explorer {
         let border = cx.theme().border;
 
         let sidebar = div()
-            .w(ui_px(190., cx))
+            .w(ui_px(if compact { 160. } else { 190. }, cx))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -71,12 +81,11 @@ impl Explorer {
                     .items_center()
                     .gap_3()
                     .child(
-                        div()
-                            .id("modal-add-profile")
-                            .focusable()
-                            .tab_stop(true)
-                            .role(Role::Button)
-                            .aria_label("Add connection")
+                        Button::new("modal-add-profile")
+                            .disabled(self.editor_saving || self.connecting_profile.is_some())
+                            .ghost()
+                            .accessibility_label("Add connection")
+                            .tooltip("Add connection")
                             .cursor_pointer()
                             .size(ui_px(32., cx))
                             .rounded_full()
@@ -104,16 +113,22 @@ impl Explorer {
                         let id = profile.id;
                         let active = Some(id) == self.edit_id;
                         let address = uri(&profile);
-                        div()
-                            .id(SharedString::from(format!("modal-profile-{}", id.0)))
-                            .focusable()
-                            .tab_stop(true)
-                            .role(Role::Button)
-                            .aria_label(profile.name.clone())
+                        Button::new(SharedString::from(format!("modal-profile-{}", id.0)))
+                            .disabled(self.editor_saving || self.connecting_profile.is_some())
+                            .ghost()
+                            .w_full()
+                            .h(ui_px(56., cx))
+                            .accessibility_label(format!(
+                                "Connection: {}. {}{}",
+                                profile.name,
+                                address,
+                                if active { ". Selected" } else { "" }
+                            ))
                             .cursor_pointer()
                             .px_4()
                             .py_2()
                             .when(active, |d| d.bg(border))
+                            .tooltip(profile.name.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.editor_saving || this.connecting_profile.is_some() {
                                     return;
@@ -124,16 +139,24 @@ impl Explorer {
                             }))
                             .child(
                                 div()
-                                    .text_size(ui_px(14., cx))
-                                    .truncate()
-                                    .child(profile.name),
-                            )
-                            .child(
-                                div()
-                                    .text_size(ui_px(10., cx))
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(address),
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(ui_px(14., cx))
+                                            .truncate()
+                                            .child(profile.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_px(10., cx))
+                                            .text_color(muted)
+                                            .truncate()
+                                            .child(address),
+                                    ),
                             )
                     })),
             );
@@ -144,7 +167,7 @@ impl Explorer {
             .px_6()
             .flex()
             .items_center()
-            .gap_8()
+            .gap_3()
             .child(div().text_size(ui_px(20., cx)).child("MQTT Connection"))
             .child(
                 div()
@@ -165,7 +188,7 @@ impl Explorer {
                             .flex()
                             .items_end()
                             .gap_2()
-                            .child(field("Topic filter", &self.fields.filter))
+                            .child(field("Topic filter", &self.fields.filter, cx))
                             .child(
                                 Button::new("modal-sub-qos")
                                     .label(format!("QoS {}", qos_number(self.subscription_qos)))
@@ -281,7 +304,7 @@ impl Explorer {
                             .flex()
                             .items_end()
                             .gap_3()
-                            .child(field("MQTT Client ID", &self.fields.client))
+                            .child(field("MQTT Client ID", &self.fields.client, cx))
                             .child(
                                 Button::new("modal-certificates")
                                     .icon(IconName::Lock)
@@ -306,9 +329,9 @@ impl Explorer {
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(field("CA certificate path", &self.fields.ca))
-                .child(field("Client certificate path", &self.fields.cert))
-                .child(field("Client private key path", &self.fields.key))
+                .child(field("CA certificate path", &self.fields.ca, cx))
+                .child(field("Client certificate path", &self.fields.cert, cx))
+                .child(field("Client private key path", &self.fields.key, cx))
                 .into_any_element(),
             3 => div()
                 .flex()
@@ -331,15 +354,15 @@ impl Explorer {
                                     cx.notify();
                                 })),
                         )
-                        .child(field("Proxy host", &self.fields.proxy_host))
-                        .child(field("Proxy port", &self.fields.proxy_port)),
+                        .child(field("Proxy host", &self.fields.proxy_host, cx))
+                        .child(field("Proxy port", &self.fields.proxy_port, cx)),
                 )
                 .child(
                     div()
                         .flex()
                         .items_end()
                         .gap_3()
-                        .child(field("Session expiry seconds", &self.fields.expiry))
+                        .child(field("Session expiry seconds", &self.fields.expiry, cx))
                         .child(
                             Checkbox::new("modal-clean-start")
                                 .label("Clean start")
@@ -366,8 +389,8 @@ impl Explorer {
                     div()
                         .flex()
                         .gap_3()
-                        .child(field("Will topic", &self.fields.will_topic))
-                        .child(field("Will payload", &self.fields.will_payload)),
+                        .child(field("Will topic", &self.fields.will_topic, cx))
+                        .child(field("Will payload", &self.fields.will_payload, cx)),
                 )
                 .child(
                     div()
@@ -408,7 +431,7 @@ impl Explorer {
                         .flex()
                         .items_end()
                         .gap_5()
-                        .child(div().flex_1().child(field("Name", &self.fields.name)))
+                        .child(div().flex_1().child(field("Name", &self.fields.name, cx)))
                         .child(
                             div()
                                 .w(ui_px(195., cx))
@@ -504,20 +527,21 @@ impl Explorer {
                                 "WebSocket URL (including port and path)"
                             },
                             &self.fields.host,
+                            cx,
                         ))
                         .when(self.transport < 2, |d| {
-                            d.child(
-                                div()
-                                    .w(ui_px(140., cx))
-                                    .child(field("Port", &self.fields.port)),
-                            )
+                            d.child(div().w(ui_px(140., cx)).child(field(
+                                "Port",
+                                &self.fields.port,
+                                cx,
+                            )))
                         }),
                 )
                 .child(
                     div()
                         .flex()
                         .gap_5()
-                        .child(field("Username", &self.fields.username))
+                        .child(field("Username", &self.fields.username, cx))
                         .child(
                             div()
                                 .flex()
@@ -539,16 +563,17 @@ impl Explorer {
         };
 
         let footer = div()
-            .h(ui_px(62., cx))
+            .min_h(ui_px(62., cx))
             .flex_shrink_0()
-            .px_6()
+            .px_3()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .when(self.editor_page == 0, |d| {
                 d.child(
                     Button::new("modal-delete")
-                        .w(ui_px(112., cx))
+                        .w(ui_px(if compact { 85. } else { 112. }, cx))
                         .h(ui_px(36., cx))
                         .label("DELETE")
                         .icon(IconName::Trash)
@@ -565,7 +590,7 @@ impl Explorer {
                 )
                 .child(
                     Button::new("modal-advanced")
-                        .w(ui_px(136., cx))
+                        .w(ui_px(if compact { 112. } else { 136. }, cx))
                         .h(ui_px(36., cx))
                         .label("ADVANCED")
                         .icon(IconName::Settings)
@@ -578,7 +603,7 @@ impl Explorer {
                 .child(div().flex_1())
                 .child(
                     Button::new("modal-save")
-                        .w(ui_px(94., cx))
+                        .w(ui_px(if compact { 80. } else { 94. }, cx))
                         .h(ui_px(36., cx))
                         .label("SAVE")
                         .icon(IconName::Save)
@@ -593,7 +618,7 @@ impl Explorer {
                 .child(
                     Button::new("modal-connect")
                         .primary()
-                        .w(ui_px(128., cx))
+                        .w(ui_px(if compact { 112. } else { 128. }, cx))
                         .h(ui_px(36., cx))
                         .label(if self.connecting_profile.is_some() {
                             "CANCEL"
@@ -643,6 +668,13 @@ impl Explorer {
             .child(
                 div()
                     .id("connection-modal-content")
+                    .role(Role::Dialog)
+                    .a11y_synthetic_children(|builder|builder.parent_node().set_modal())
+                    .aria_label("MQTT Connection")
+                    .aria_description("Connection profiles and broker settings. Tab and Shift+Tab move within this dialog. Escape closes it.")
+                    .on_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|{
+                        if event.keystroke.key=="escape" && !window.has_active_dialog(cx) {this.close_editor(window,cx);cx.stop_propagation();}
+                    }))
                     .track_focus(&self.modal_focus)
                     .focus_trap("connection-editor", &self.modal_focus)
                     .w(width)
@@ -690,6 +722,9 @@ impl Explorer {
                             .when_some(self.error.clone(), |d, error| {
                                 d.child(
                                     div()
+                                        .id("connection-error")
+                                        .role(Role::Alert)
+                                        .aria_label(error.clone())
                                         .px_6()
                                         .h(ui_px(28., cx))
                                         .flex_shrink_0()
