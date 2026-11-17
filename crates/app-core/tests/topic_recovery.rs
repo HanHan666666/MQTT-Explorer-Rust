@@ -171,6 +171,70 @@ async fn restored_message_aggregates_include_descendants_and_order_siblings() {
 }
 
 #[tokio::test]
+async fn restored_previews_use_latest_direct_payload_and_are_bounded() {
+    use std::time::Duration;
+    let path = temp_path();
+    std::fs::create_dir_all(&path).unwrap();
+    let connection = profile();
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    {
+        let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
+        let fixtures: Vec<(&str, u64, Vec<u8>)> = vec![
+            ("root/status", 1, b"old".to_vec()),
+            ("root/status", 2, b"online\nnow".to_vec()),
+            ("root/binary", 3, vec![0, 255, 1]),
+            ("root/long", 4, "界".repeat(100).into_bytes()),
+        ];
+        let records: Vec<_> = fixtures
+            .into_iter()
+            .map(|(name, seconds, data)| ArchiveRecord {
+                topic: TopicName::new(name).unwrap(),
+                meta: MessageMeta {
+                    id: MessageId::new(),
+                    connection_id: connection.id,
+                    topic_id: TopicId(1),
+                    received_at: base + Duration::from_secs(seconds),
+                    qos: QoS::AtMostOnce,
+                    retain: true,
+                    duplicate: false,
+                    payload_len: data.len() as u64,
+                    properties: None,
+                    payload_state: PayloadState::PendingArchive,
+                },
+                payload: Bytes::from(data),
+            })
+            .collect();
+        archive.append_batch(&records).unwrap();
+    }
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let mut settings = core.settings().await.unwrap();
+    settings.auto_expand_limit = 10;
+    core.set_settings(settings).await.unwrap();
+    let snapshot = core
+        .snapshot(Some(connection.id), None, String::new())
+        .await
+        .unwrap();
+    let preview = |name: &str| {
+        snapshot
+            .topics
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap()
+            .preview
+            .as_deref()
+    };
+    assert_eq!(preview("root"), None);
+    assert_eq!(preview("root/status"), Some("online now"));
+    assert_eq!(preview("root/binary"), Some("[binary: 3 B]"));
+    let long = preview("root/long").unwrap();
+    assert!(long.ends_with('…'));
+    assert!(long.len() <= 131);
+    assert!(long.chars().count() <= 97);
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn visual_settings_keep_existing_session() {
     let path = temp_path();
     let core = CoreHandle::open(path.clone()).unwrap();

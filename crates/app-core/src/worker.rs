@@ -69,9 +69,39 @@ pub struct TopicRow {
     /// Retained and unarchived messages at this node and all descendants.
     pub subtree_messages: u64,
     pub last_received_at: Option<SystemTime>,
+    /// Bounded, single-line preview of the latest direct message payload.
+    pub preview: Option<String>,
     pub depth: usize,
     pub has_children: bool,
     pub expanded: bool,
+}
+fn topic_payload_preview(prefix: &[u8], payload_len: u64) -> String {
+    const MAX_BYTES: usize = 128;
+    const MAX_CHARS: usize = 96;
+    let available = prefix.len().min(MAX_BYTES);
+    let visible = &prefix[..available];
+    let text = match std::str::from_utf8(visible) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() && payload_len > available as u64 => {
+            std::str::from_utf8(&visible[..error.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => return format!("[binary: {payload_len} B]"),
+    };
+    if text
+        .chars()
+        .any(|ch| ch.is_control() && !ch.is_whitespace())
+    {
+        return format!("[binary: {payload_len} B]");
+    }
+    let mut result = String::new();
+    let mut chars = text.chars();
+    for ch in chars.by_ref().take(MAX_CHARS) {
+        result.push(if ch.is_whitespace() { ' ' } else { ch });
+    }
+    if chars.next().is_some() || payload_len > available as u64 {
+        result.push('…');
+    }
+    result
 }
 fn row_order(order: TopicOrder) -> RowOrder {
     match order {
@@ -1093,9 +1123,21 @@ impl Worker {
                 (ids.into_iter().map(|id| (id, 0)).collect(), truncated)
             };
             topics_truncated = truncated;
+            let mut archived_preview_ids = Vec::new();
+            let mut archived_preview_rows = Vec::new();
             for (tid, depth) in rows {
                 let name = trie.topic(tid).unwrap_or_default();
                 let meta = trie.get(tid).ok_or(CoreError::Storage)?;
+                let preview = meta.direct_latest_message.and_then(|message| {
+                    if let Some(payload) = self.hot.hot_payload(message) {
+                        let prefix = &payload[..payload.len().min(129)];
+                        Some(topic_payload_preview(prefix, payload.len() as u64))
+                    } else {
+                        archived_preview_ids.push(message);
+                        archived_preview_rows.push(topics.len());
+                        None
+                    }
+                });
                 topics.push(TopicRow {
                     id: tid,
                     name,
@@ -1103,6 +1145,7 @@ impl Worker {
                     subtopics: view.subtree_topics(tid),
                     subtree_messages: meta.subtree_message_count,
                     last_received_at: meta.last_received_at,
+                    preview,
                     depth,
                     has_children: trie.has_children(tid),
                     expanded: self
@@ -1110,6 +1153,14 @@ impl Worker {
                         .get(&id.expect("trie selected"))
                         .is_some_and(|v| v.is_expanded(tid)),
                 });
+            }
+            let previews = self
+                .archive
+                .message_previews(&archived_preview_ids)
+                .map_err(|_| CoreError::Storage)?;
+            for (index, preview) in archived_preview_rows.into_iter().zip(previews) {
+                topics[index].preview = preview
+                    .map(|preview| topic_payload_preview(&preview.prefix, preview.payload_len));
             }
         }
         let (messages, messages_truncated) = if let (Some(id), Some(topic)) = (id, topic) {

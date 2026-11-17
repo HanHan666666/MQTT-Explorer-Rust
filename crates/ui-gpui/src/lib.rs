@@ -223,7 +223,8 @@ impl Fields {
             publish_properties: cx.new(|cx| TextareaState::new(window, cx).placeholder(
                 r#"Optional MQTT 5 JSON, e.g. {"content_type":"application/json","message_expiry_interval":60,"user_properties":[["source","explorer"]]}"#,
             )),
-            preview: cx.new(|cx| TextareaState::new(window, cx).placeholder("Select a message")),
+            // Empty payloads are valid MQTT messages, including retained clears.
+            preview: cx.new(|cx| TextareaState::new(window, cx)),
             properties_preview: cx.new(|cx| TextareaState::new(window, cx).placeholder("Select a message")),
             will_topic: cx.new(|cx| InputState::new(window, cx).placeholder("Will topic (optional)")),
             will_payload: cx.new(|cx| InputState::new(window, cx).placeholder("Will payload text")),
@@ -540,7 +541,7 @@ impl Explorer {
             qos: QoS::AtMostOnce,
             subscription_qos: QoS::AtMostOnce,
             retain: false,
-            payload_mode: PayloadInputMode::Utf8,
+            payload_mode: PayloadInputMode::Json,
             will_qos: QoS::AtMostOnce,
             will_retain: false,
             format: Format::Utf8,
@@ -999,6 +1000,32 @@ impl Explorer {
                         });
                     })
                     .detach();
+                    true
+                })
+        });
+    }
+    fn confirm_clear_retained(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(core), Some(id), Ok(topic)) = (
+            self.core.clone(),
+            self.selected_connection,
+            TopicName::new(self.selected_topic_name.clone()),
+        ) else {
+            return;
+        };
+        let weak = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let core = core.clone();
+            let topic = topic.clone();
+            let weak = weak.clone();
+            alert.title("Clear retained topic?")
+                .description(format!("Send an empty retained message to {} on the selected broker. This clears that topic's retained payload and keeps local history.", topic.as_str()))
+                .confirm().ok_text("Clear retained")
+                .on_ok(move |_, _, cx| {
+                    let core = core.clone();
+                    let topic = topic.clone();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.action(async move { core.publish(id, topic, bytes::Bytes::new(), QoS::AtMostOnce, true).await }, "Retained clear queued", cx);
+                    });
                     true
                 })
         });
@@ -1858,10 +1885,27 @@ impl Render for Explorer {
                                                         }),
                                                 ),
                                         )
-                                        .child(div().text_xs().text_color(muted).child(format!(
-                                            "  ({} topics, {} messages)",
-                                            topic.subtopics, topic.subtree_messages
-                                        )))
+                                        .when_some(topic.preview.clone(), |d, preview| {
+                                            d.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(14.))
+                                                    .child(format!(" = {preview}")),
+                                            )
+                                        })
+                                        .when(topic.has_children, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format!(
+                                                        "  ({} topics, {} messages)",
+                                                        topic.subtopics, topic.subtree_messages
+                                                    )),
+                                            )
+                                        })
                                 })
                                 .collect()
                         },
@@ -2023,7 +2067,10 @@ impl Render for Explorer {
                     ("payload-json", "json", PayloadInputMode::Json),
                 ].into_iter().map(|(id,label,mode)| Button::new(id).ghost()
                     .w(px(52.)).h(px(52.))
-                    .child(div().flex().flex_col().items_center().gap_1().child(label).child(if self.payload_mode == mode {"◉"} else {"○"}))
+                    .child(div().flex().flex_col().items_center().gap_2().child(label)
+                        .child(div().size(px(18.)).rounded_full().border_2().border_color(if self.payload_mode == mode {rgb(0x335c67)} else {rgb(0x888888)})
+                            .flex().items_center().justify_center()
+                            .when(self.payload_mode == mode, |d| d.child(div().size(px(8.)).rounded_full().bg(rgb(0x335c67))))))
                     .on_click(cx.listener(move|this,_,_,cx| { this.payload_mode=mode;cx.notify(); }))))
                 .child(div().flex_1())
                 .when(self.payload_mode == PayloadInputMode::Json, |d| d.child(
@@ -2182,6 +2229,17 @@ impl Render for Explorer {
                                 ));
                             })),
                     )
+                    .child(
+                        Button::new("clear-retained-topic")
+                            .ghost()
+                            .icon(IconName::Trash)
+                            .accessibility_label("Clear retained topic")
+                            .tooltip("Clear this topic's retained payload on the broker")
+                            .disabled(topic_name.is_empty() || connection_state != "Connected")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_clear_retained(window, cx)
+                            })),
+                    )
                     .child(div().flex_1())
                     .child(
                         Button::new("topic-panel")
@@ -2210,6 +2268,16 @@ impl Render for Explorer {
                         .gap_1()
                         .when(!topic_name.is_empty(), |d| {
                             d.children(topic_name.split('/').enumerate().map(|(i, part)| {
+                                let path = topic_name
+                                    .split('/')
+                                    .take(i + 1)
+                                    .collect::<Vec<_>>()
+                                    .join("/");
+                                let ancestor = self
+                                    .snapshot
+                                    .as_ref()
+                                    .and_then(|s| s.topics.iter().find(|topic| topic.name == path))
+                                    .map(|topic| topic.id);
                                 div()
                                     .flex()
                                     .items_center()
@@ -2217,6 +2285,13 @@ impl Render for Explorer {
                                     .when(i > 0, |d| d.child("/"))
                                     .child(
                                         div()
+                                            .id(("topic-crumb", i))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(id) = ancestor {
+                                                    this.select_topic(id, window, cx);
+                                                }
+                                            }))
                                             .px_1()
                                             .py_1()
                                             .bg(rgb(0x335c67))
@@ -2322,6 +2397,15 @@ impl Render for Explorer {
                                         .unwrap_or_default()
                                 )
                             )))
+                        .when(m.payload_len == 0, |d| {
+                            d.child(
+                                div()
+                                    .px_6()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Empty payload (0 bytes)"),
+                            )
+                        })
                     })
                     .child(
                         div().px_6().child(

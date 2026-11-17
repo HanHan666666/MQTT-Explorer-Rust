@@ -15,6 +15,51 @@ fn record(t: &mut TopicTrie, topic: &str) -> domain::TopicId {
 }
 
 #[test]
+fn direct_latest_excludes_descendants_and_survives_hydration_and_ensure() {
+    use std::time::{Duration, SystemTime};
+    let mut t = trie(100, 100, 1000);
+    let parent_topic = TopicName::new("a").unwrap();
+    let child_topic = TopicName::new("a/b").unwrap();
+    let one = MessageId::new();
+    let two = MessageId::new();
+    let (first, tied) = if one.0 < two.0 {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    let child_message = MessageId::new();
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let parent = t.record_at(&parent_topic, first, at).unwrap();
+    let child = t
+        .record_at(&child_topic, child_message, at + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(t.get(parent).unwrap().direct_latest_message, Some(first));
+    assert_eq!(t.get(parent).unwrap().latest_message, Some(child_message));
+    t.record_existing(parent, tied, at).unwrap();
+    assert_eq!(t.get(parent).unwrap().direct_latest_message, Some(tied));
+    assert_eq!(t.get(parent).unwrap().direct_last_received_at, Some(at));
+    t.ensure(&TopicName::new("a/b/c").unwrap()).unwrap();
+    assert_eq!(t.get(parent).unwrap().direct_latest_message, Some(tied));
+    assert_eq!(
+        t.get(child).unwrap().direct_latest_message,
+        Some(child_message)
+    );
+    t.reset_message_aggregates();
+    assert_eq!(t.get(parent).unwrap().direct_latest_message, None);
+    t.add_message_aggregate(child, 4, Some((child_message, at + Duration::from_secs(1))))
+        .unwrap();
+    t.add_message_aggregate(parent, 2, Some((tied, at)))
+        .unwrap();
+    t.add_message_aggregate(parent, 1, Some((first, at)))
+        .unwrap();
+    let meta = t.get(parent).unwrap();
+    assert_eq!(meta.direct_message_count, 3);
+    assert_eq!(meta.direct_latest_message, Some(tied));
+    assert_eq!(meta.direct_last_received_at, Some(at));
+    assert_eq!(meta.latest_message, Some(child_message));
+}
+
+#[test]
 fn mqtt_filter_semantics_preserve_levels_and_system_namespace() {
     for (filter, topic, expected) in [
         ("a/+", "a/", true),

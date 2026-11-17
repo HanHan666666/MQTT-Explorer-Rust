@@ -41,6 +41,54 @@ fn record(connection: ConnectionId, id: MessageId, payload: Bytes) -> ArchiveRec
     }
 }
 #[test]
+fn message_previews_are_bounded_ordered_and_respect_retention() {
+    let db = Db::new();
+    let connection = ConnectionId::new();
+    let mut repo = Repository::open(&db.0).unwrap();
+    let mut older = record(
+        connection,
+        MessageId::new(),
+        Bytes::from_static(&[0, 255, 1]),
+    );
+    older.meta.received_at = UNIX_EPOCH + Duration::from_secs(1);
+    let mut latest = record(connection, MessageId::new(), Bytes::from(vec![b'x'; 4096]));
+    latest.meta.received_at = UNIX_EPOCH + Duration::from_secs(2);
+    let mut child = record(
+        connection,
+        MessageId::new(),
+        Bytes::from_static("é".as_bytes()),
+    );
+    child.topic = TopicName::new("a//b/child").unwrap();
+    child.meta.received_at = UNIX_EPOCH + Duration::from_secs(3);
+    repo.append_batch(&[older.clone(), latest.clone(), child.clone()])
+        .unwrap();
+    let missing = MessageId::new();
+    let rows = repo
+        .message_previews(&[latest.meta.id, missing, older.meta.id, child.meta.id])
+        .unwrap();
+    let newest = rows[0].as_ref().unwrap();
+    assert_eq!(newest.id, latest.meta.id);
+    assert_eq!(newest.received_at, latest.meta.received_at);
+    assert_eq!(newest.payload_len, 4096);
+    assert_eq!(newest.prefix, vec![b'x'; 129]);
+    assert_eq!(rows[1], None);
+    assert_eq!(rows[2].as_ref().unwrap().prefix, [0, 255, 1]);
+    assert_eq!(rows[3].as_ref().unwrap().prefix, "é".as_bytes());
+    assert!(repo.message_previews(&vec![missing; 501]).is_err());
+    repo.prune(RetentionPolicy {
+        max_messages: Some(1),
+        max_logical_bytes: None,
+        before: None,
+        max_tombstones: 10,
+    })
+    .unwrap();
+    assert_eq!(
+        repo.message_previews(&[latest.meta.id]).unwrap(),
+        vec![None]
+    );
+    assert!(repo.message_previews(&[child.meta.id]).unwrap()[0].is_some());
+}
+#[test]
 fn equal_timestamp_pages_and_binary_payload_survive_restart() {
     let db = Db::new();
     let conn = ConnectionId::new();

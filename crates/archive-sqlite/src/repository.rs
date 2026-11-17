@@ -50,6 +50,14 @@ pub struct TopicAggregate {
     pub count: u64,
     pub latest: Option<(MessageId, SystemTime)>,
 }
+/// Bounded payload prefix for a retained message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopicPreview {
+    pub id: MessageId,
+    pub received_at: SystemTime,
+    pub payload_len: u64,
+    pub prefix: Vec<u8>,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub received_at_ns: i64,
@@ -445,6 +453,37 @@ impl Repository {
                 count,
                 latest,
             });
+        }
+        Ok(result)
+    }
+    /// Looks up at most 500 messages, preserving input order. Each lookup uses
+    /// the primary key and returns only the first 129 payload bytes.
+    pub fn message_previews(&self, ids: &[MessageId]) -> Result<Vec<Option<TopicPreview>>, Error> {
+        if ids.len() > 500 {
+            return Err(Error::InvalidData("preview batch exceeds 500 messages"));
+        }
+        let mut statement = self.connection.prepare_cached(
+            "SELECT received_at_ns,payload_len,substr(payload,1,129) FROM archived_messages WHERE id=?1",
+        )?;
+        let mut result = Vec::with_capacity(ids.len());
+        for id in ids {
+            let row: Option<(i64, i64, Vec<u8>)> = statement
+                .query_row([id.0.to_string()], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional()?;
+            result.push(
+                row.map(|(ns, len, prefix)| {
+                    Ok::<TopicPreview, Error>(TopicPreview {
+                        id: *id,
+                        received_at: time(ns)?,
+                        payload_len: u64::try_from(len)
+                            .map_err(|_| Error::InvalidData("payload length"))?,
+                        prefix,
+                    })
+                })
+                .transpose()?,
+            );
         }
         Ok(result)
     }

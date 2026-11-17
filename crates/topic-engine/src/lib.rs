@@ -38,7 +38,20 @@ struct Node {
     count: u64,
     latest: Option<MessageId>,
     direct_count: u64,
+    direct_latest: Option<MessageId>,
+    direct_last_received_at: Option<SystemTime>,
     last_received_at: Option<SystemTime>,
+}
+// Match archive ordering: latest receive time, then highest message ID.
+fn is_newer(
+    message: MessageId,
+    at: SystemTime,
+    previous_message: Option<MessageId>,
+    previous_at: Option<SystemTime>,
+) -> bool {
+    previous_at.is_none_or(|old| {
+        at > old || (at == old && previous_message.is_none_or(|id| message.0 > id.0))
+    })
 }
 impl Node {
     fn new(parent: Option<TopicId>, segment: Option<usize>) -> Self {
@@ -50,6 +63,8 @@ impl Node {
             count: 0,
             latest: None,
             direct_count: 0,
+            direct_latest: None,
+            direct_last_received_at: None,
             last_received_at: None,
         }
     }
@@ -75,6 +90,8 @@ pub struct TopicMeta {
     pub terminal: bool,
     pub subtree_message_count: u64,
     pub direct_message_count: u64,
+    pub direct_latest_message: Option<MessageId>,
+    pub direct_last_received_at: Option<SystemTime>,
     pub latest_message: Option<MessageId>,
     pub last_received_at: Option<SystemTime>,
 }
@@ -159,10 +176,12 @@ impl TopicTrie {
         }
         let mut current = TopicId(0);
         self.nodes[0].count = self.nodes[0].count.saturating_add(1);
-        if self.nodes[0]
-            .last_received_at
-            .is_none_or(|at| received_at > at)
-        {
+        if is_newer(
+            message,
+            received_at,
+            self.nodes[0].latest,
+            self.nodes[0].last_received_at,
+        ) {
             self.nodes[0].latest = Some(message);
             self.nodes[0].last_received_at = Some(received_at);
         }
@@ -188,7 +207,7 @@ impl TopicTrie {
             };
             let node = &mut self.nodes[current.0 as usize];
             node.count = node.count.saturating_add(1);
-            if node.last_received_at.is_none_or(|at| received_at > at) {
+            if is_newer(message, received_at, node.latest, node.last_received_at) {
                 node.latest = Some(message);
                 node.last_received_at = Some(received_at);
             }
@@ -197,6 +216,16 @@ impl TopicTrie {
         self.nodes[current.0 as usize].direct_count = self.nodes[current.0 as usize]
             .direct_count
             .saturating_add(1);
+        let node = &mut self.nodes[current.0 as usize];
+        if is_newer(
+            message,
+            received_at,
+            node.direct_latest,
+            node.direct_last_received_at,
+        ) {
+            node.direct_latest = Some(message);
+            node.direct_last_received_at = Some(received_at);
+        }
         Ok(current)
     }
     /// Records a message at a path already created by ensure.
@@ -214,6 +243,8 @@ impl TopicTrie {
         for node in &mut self.nodes {
             node.count = 0;
             node.direct_count = 0;
+            node.direct_latest = None;
+            node.direct_last_received_at = None;
             node.latest = None;
             node.last_received_at = None;
         }
@@ -230,14 +261,25 @@ impl TopicTrie {
         if !self.node(id).is_some_and(|node| node.terminal) {
             return Err(Error::UnknownTopic);
         }
-        self.nodes[id.0 as usize].direct_count =
-            self.nodes[id.0 as usize].direct_count.saturating_add(count);
+        let node = &mut self.nodes[id.0 as usize];
+        node.direct_count = node.direct_count.saturating_add(count);
+        if let Some((message, at)) = latest
+            && is_newer(
+                message,
+                at,
+                node.direct_latest,
+                node.direct_last_received_at,
+            )
+        {
+            node.direct_latest = Some(message);
+            node.direct_last_received_at = Some(at);
+        }
         let mut current = Some(id);
         while let Some(node_id) = current {
             let node = &mut self.nodes[node_id.0 as usize];
             node.count = node.count.saturating_add(count);
             if let Some((message, at)) = latest
-                && node.last_received_at.is_none_or(|previous| at > previous)
+                && is_newer(message, at, node.latest, node.last_received_at)
             {
                 node.latest = Some(message);
                 node.last_received_at = Some(at);
@@ -288,6 +330,8 @@ impl TopicTrie {
             node.last_received_at = at;
         }
         self.nodes[id.0 as usize].direct_count -= 1;
+        self.nodes[id.0 as usize].direct_latest = None;
+        self.nodes[id.0 as usize].direct_last_received_at = None;
         Ok(id)
     }
     pub fn get(&self, id: TopicId) -> Option<TopicMeta> {
@@ -296,6 +340,8 @@ impl TopicTrie {
             terminal: n.terminal,
             subtree_message_count: n.count,
             direct_message_count: n.direct_count,
+            direct_latest_message: n.direct_latest,
+            direct_last_received_at: n.direct_last_received_at,
             latest_message: n.latest,
             last_received_at: n.last_received_at,
         })
