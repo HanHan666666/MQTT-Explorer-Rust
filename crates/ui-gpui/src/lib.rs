@@ -233,6 +233,7 @@ pub struct Explorer {
     snapshot: Option<Snapshot>,
     selected_connection: Option<ConnectionId>,
     selected_topic: Option<TopicId>,
+    selected_topic_name: String,
     selected_message: Option<MessageId>,
     published: Vec<PublishedEntry>,
     publish_generation: HashMap<ConnectionId, u64>,
@@ -390,6 +391,7 @@ impl Explorer {
             snapshot: None,
             selected_connection: None,
             selected_topic: None,
+            selected_topic_name: String::new(),
             selected_message: None,
             published: Vec::new(),
             publish_generation: HashMap::new(),
@@ -593,6 +595,7 @@ impl Explorer {
     fn select_connection(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_connection = Some(id);
         self.selected_topic = None;
+        self.selected_topic_name.clear();
         // The snapshot still contains the previous connection until the next poll.
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.topics.clear();
@@ -677,6 +680,8 @@ impl Explorer {
             .and_then(|s| s.topics.iter().find(|t| t.id == id))
             .map(|t| t.name.clone())
         {
+            // A tree search can hide this row while its detail remains selected.
+            self.selected_topic_name = name.clone();
             self.fields
                 .topic
                 .update(cx, |state, cx| state.set_value(name, window, cx));
@@ -837,6 +842,7 @@ impl Explorer {
                                             this.sizes = Rc::new(Vec::new());
                                         }
                                         this.selected_topic = None;
+                                        this.selected_topic_name.clear();
                                         this.reset_selection(window, cx);
                                     }
                                     this.notice = if delete_profile {
@@ -2096,12 +2102,7 @@ impl Render for Explorer {
             ("Hex", Format::Hex),
             ("Base64", Format::Base64),
         ];
-        let topic_name = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| selected_topic.and_then(|id| s.topics.iter().find(|t| t.id == id)))
-            .map(|t| t.name.clone())
-            .unwrap_or_default();
+        let topic_name = self.selected_topic_name.clone();
         let selected_meta = self
             .table
             .read(cx)
@@ -2154,17 +2155,10 @@ impl Render for Explorer {
                                     .label("Copy")
                                     .disabled(topic_name.is_empty())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(name) = this
-                                            .snapshot
-                                            .as_ref()
-                                            .and_then(|s| {
-                                                this.selected_topic.and_then(|id| {
-                                                    s.topics.iter().find(|t| t.id == id)
-                                                })
-                                            })
-                                            .map(|t| t.name.clone())
-                                        {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(name));
+                                        if this.selected_topic.is_some() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                this.selected_topic_name.clone(),
+                                            ));
                                             this.notice = "Topic copied".into();
                                             cx.notify();
                                         }
@@ -2217,7 +2211,11 @@ impl Render for Explorer {
                             move |this, _, window, cx| {
                                 this.format = format;
                                 if let Some(id) = this.selected_message {
+                                    let was_paused = this.paused;
                                     this.select_message(id, window, cx);
+                                    // Changing a decoder does not change whether live updates
+                                    // follow the latest message.
+                                    this.paused = was_paused;
                                 } else {
                                     cx.notify();
                                 }
