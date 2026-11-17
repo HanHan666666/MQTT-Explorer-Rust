@@ -141,8 +141,10 @@ Gate: core operates independently through mock UI and integration tests.
 - [x] Restore archived subtree counts, latest timestamps and message ordering with paged materialized topic aggregates and migration/retention regression coverage.
 - [x] Add application menus, a draggable pane divider, raw/xml/json composer text modes, explicit bounded JSON formatting and separate binary encodings. Exercise selected interactions in Linux Xvfb/software OpenGL.
 - [x] Pass 89 workspace tests and strict workspace Clippy on Windows and Linux; build and smoke the updated Windows release and Linux desktop; assemble the reference UI alpha portable package for local evaluation.
+- [x] Add bounded inline direct-payload previews, restored preview metadata, JSON-default composer radios, ancestor breadcrumb selection and confirmed single-topic retained clearing. Exercise the clear action against the local broker and preserve local history.
+- [x] Add bounded background payload file reads and composer import controls, with text/binary/empty/oversize tests. Exercise Ctrl+Enter publish/echo; native picker interaction still requires a desktop portal or Windows verification.
 
-Precise pixel matching, syntax highlighting, charts, editor file import, full menu/shortcut equivalence and physical-platform interaction acceptance remain open. See [reference comparison](design/reference-layout.md).
+Precise pixel matching, syntax highlighting, charts, native file picker verification, full menu/shortcut equivalence and physical-platform interaction acceptance remain open. See [reference comparison](design/reference-layout.md).
 
 - [ ] Implement main window/layout, connection sidebar and editor.
 - [ ] Implement virtual topic tree and message table.
