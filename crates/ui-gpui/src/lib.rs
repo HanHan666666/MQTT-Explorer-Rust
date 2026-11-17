@@ -773,6 +773,10 @@ impl Explorer {
                                     if this.selected_connection == Some(id) {
                                         if delete_profile {
                                             this.selected_connection = None;
+                                            this.published.retain(|entry| entry.connection != id);
+                                            this.saved_subscriptions.clear();
+                                            this.subscription_revision =
+                                                this.subscription_revision.wrapping_add(1);
                                         }
                                         this.selected_topic = None;
                                         this.reset_selection(window, cx);
