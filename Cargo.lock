@@ -7280,6 +7280,7 @@ name = "ui-gpui"
 version = "0.1.0"
 dependencies = [
  "app-core",
+ "archive-sqlite",
  "base64 0.22.1",
  "bytes",
  "chrono",
@@ -7287,6 +7288,8 @@ dependencies = [
  "gpui-kit",
  "serde_json",
  "session-manager",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

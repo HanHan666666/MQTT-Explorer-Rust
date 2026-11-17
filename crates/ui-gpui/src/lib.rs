@@ -1,8 +1,13 @@
 //! Native GPUI presentation over the application facade.
+mod chart_data;
+mod chart_fields;
+mod chart_ui;
+mod chart_workspace;
 mod connection_ui;
 mod menu_ui;
 mod publish_payload;
 mod settings_ui;
+mod syntax_ui;
 
 use app_core::{Content, CoreHandle, Format, Snapshot};
 use domain::{
@@ -17,7 +22,7 @@ use gpui_kit::{
         ActiveTheme, VirtualListScrollHandle, WindowExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
-        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_virtual_list,
@@ -26,12 +31,21 @@ use gpui_kit::{
     *,
 };
 use publish_payload::{PayloadInputMode, parse_payload};
-use std::{collections::HashMap, rc::Rc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    time::Duration,
+};
 
 const MAX_PROPERTIES_INPUT: usize = 16 * 1024;
 const MAX_PROPERTIES_PREVIEW: usize = 64 * 1024;
 const MAX_PUBLISH_HISTORY: usize = 20;
 const MAX_HISTORY_INPUT_BYTES: usize = 64 * 1024;
+
+/// Scale design pixels with rem units so zoom applies to controls and hit areas.
+pub(crate) fn ui_px(value: f32, cx: &App) -> Pixels {
+    px(value * f32::from(cx.theme().font_size) / 16.)
+}
 
 fn qos_number(qos: QoS) -> u8 {
     match qos {
@@ -153,14 +167,15 @@ impl TableDelegate for MessageTable {
     fn rows_count(&self, _: &App) -> usize {
         self.rows.len()
     }
-    fn column(&self, col: usize, _: &App) -> Column {
+    fn column(&self, col: usize, cx: &App) -> Column {
+        let scale = f32::from(cx.theme().font_size) / 16.;
         match col {
-            0 => Column::new("time", "Received").width(190.),
-            1 => Column::new("topic", "Topic").width(260.),
-            2 => Column::new("qos", "QoS").width(120.),
-            3 => Column::new("retain", "Retain").width(80.),
-            4 => Column::new("length", "Bytes").width(90.),
-            _ => Column::new("storage", "Payload").width(130.),
+            0 => Column::new("time", "Received").width(190. * scale),
+            1 => Column::new("topic", "Topic").width(260. * scale),
+            2 => Column::new("qos", "QoS").width(120. * scale),
+            3 => Column::new("retain", "Retain").width(80. * scale),
+            4 => Column::new("length", "Bytes").width(90. * scale),
+            _ => Column::new("storage", "Payload").width(130. * scale),
         }
     }
     fn render_td(
@@ -187,9 +202,9 @@ struct Fields {
     search: Entity<InputState>,
     filter: Entity<InputState>,
     topic: Entity<InputState>,
-    payload: Entity<TextareaState>,
+    payload: Entity<EditorState>,
     publish_properties: Entity<TextareaState>,
-    preview: Entity<TextareaState>,
+    preview: Entity<EditorState>,
     properties_preview: Entity<TextareaState>,
     will_topic: Entity<InputState>,
     will_payload: Entity<InputState>,
@@ -201,6 +216,9 @@ struct Fields {
     expiry: Entity<InputState>,
     hot_limit: Entity<InputState>,
     archive_limit: Entity<InputState>,
+    chart_path: Entity<InputState>,
+    chart_y_min: Entity<InputState>,
+    chart_y_max: Entity<InputState>,
 }
 impl Fields {
     fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
@@ -219,12 +237,12 @@ impl Fields {
             search: cx.new(|cx| InputState::new(window, cx).placeholder("Search topics")),
             filter: cx.new(|cx| InputState::new(window, cx).default_value("#")),
             topic: cx.new(|cx| InputState::new(window, cx).placeholder("Publish topic")),
-            payload: cx.new(|cx| TextareaState::new(window, cx).placeholder("Payload text")),
+            payload: cx.new(|cx| EditorState::new(window, cx).language("json").auto_close(false).folding(false).placeholder("Payload text")),
             publish_properties: cx.new(|cx| TextareaState::new(window, cx).placeholder(
                 r#"Optional MQTT 5 JSON, e.g. {"content_type":"application/json","message_expiry_interval":60,"user_properties":[["source","explorer"]]}"#,
             )),
             // Empty payloads are valid MQTT messages, including retained clears.
-            preview: cx.new(|cx| TextareaState::new(window, cx)),
+            preview: cx.new(|cx| EditorState::new(window, cx).language("text").auto_close(false).folding(false).line_number(false)),
             properties_preview: cx.new(|cx| TextareaState::new(window, cx).placeholder("Select a message")),
             will_topic: cx.new(|cx| InputState::new(window, cx).placeholder("Will topic (optional)")),
             will_payload: cx.new(|cx| InputState::new(window, cx).placeholder("Will payload text")),
@@ -245,6 +263,9 @@ impl Fields {
             }),
             hot_limit: cx.new(|cx| InputState::new(window, cx)),
             archive_limit: cx.new(|cx| InputState::new(window, cx)),
+            chart_path: cx.new(|cx| InputState::new(window, cx).placeholder("JSON path (optional)")),
+            chart_y_min: cx.new(|cx| InputState::new(window,cx).placeholder("auto")),
+            chart_y_max: cx.new(|cx| InputState::new(window,cx).placeholder("auto")),
         }
     }
 }
@@ -273,11 +294,34 @@ pub struct Explorer {
     editor_subscriptions: Vec<domain::Subscription>,
     editor_subscriptions_loaded: bool,
     modal_focus: FocusHandle,
+    workspace_focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
     last_edit_focus: Option<FocusHandle>,
     split_fraction: f32,
     split_dragging: bool,
     import_pending: bool,
+    zoom_steps: u8,
+    app_menu: Entity<menu_ui::ExplorerMenuBar>,
+    chart: Option<chart_data::ChartData>,
+    chart_open: bool,
+    chart_loading: bool,
+    chart_paused: bool,
+    chart_revision: u64,
+    chart_hover: Option<f32>,
+    chart_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    chart_range: Option<Duration>,
+    chart_cleared_at: Option<std::time::SystemTime>,
+    chart_last_loaded: std::time::Instant,
+    chart_newest: Option<MessageId>,
+    chart_path: Option<String>,
+    chart_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    chart_options: chart_ui::ChartOptions,
+    chart_settings_open: bool,
+    chart_workspace: Entity<chart_workspace::ChartWorkspace>,
+    charts_open: bool,
+    chart_fields: Vec<(String, f64)>,
+    chart_fraction: f32,
+    chart_dragging: bool,
     protocol: ProtocolVersion,
     transport: usize,
     proxy_kind: usize,
@@ -295,6 +339,7 @@ pub struct Explorer {
     preferences_revision: u64,
     preferences_pending: bool,
     persisted_settings: Option<app_core::config::AppSettings>,
+    deleted_connections: HashSet<ConnectionId>,
     topic_open: bool,
     value_open: bool,
     publish_open: bool,
@@ -311,6 +356,8 @@ pub struct Explorer {
     search: String,
     revision: u64,
     decode_revision: u64,
+    syntax_preview_revision: u64,
+    syntax_preview_format: Format,
     sizes: Rc<Vec<Size<Pixels>>>,
     list_scroll: VirtualListScrollHandle,
     table: Entity<TableState<MessageTable>>,
@@ -348,6 +395,19 @@ impl Explorer {
             }
         });
         let fields = Fields::new(window, cx);
+        let workspace_focus = cx.focus_handle();
+        workspace_focus.focus(window, cx);
+        let chart_workspace = cx.new(|cx| chart_workspace::ChartWorkspace::new(core.clone(), cx));
+        let workspace_subscription = cx.subscribe(&chart_workspace, |this, _, event, cx| {
+            let chart_workspace::ChartWorkspaceEvent::Changed(charts) = event;
+            if let Some(settings) = &mut this.settings {
+                settings.saved_charts = charts.clone();
+                this.persist_preferences(cx);
+            }
+        });
+        fields.payload.update(cx, syntax_ui::install_highlighter);
+        fields.preview.update(cx, syntax_ui::install_highlighter);
+        let app_menu = menu_ui::init(cx);
         let subscription_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter saved subscriptions"));
         let search_subscription = cx.subscribe(&subscription_search, |_, _, event, cx| {
@@ -366,7 +426,12 @@ impl Explorer {
             }
         });
         // Menus must target the editor that was focused before the popup.
-        let mut subscriptions = vec![selection, search_subscription, topic_search_subscription];
+        let mut subscriptions = vec![
+            selection,
+            search_subscription,
+            topic_search_subscription,
+            workspace_subscription,
+        ];
         for state in [
             &fields.name,
             &fields.host,
@@ -396,17 +461,23 @@ impl Explorer {
                 }
             }));
         }
-        for state in [
-            &fields.payload,
-            &fields.publish_properties,
-            &fields.preview,
-            &fields.properties_preview,
-        ] {
+        for state in [&fields.publish_properties, &fields.properties_preview] {
             subscriptions.push(cx.subscribe(state, |this, state, event, cx| {
                 if matches!(event, InputEvent::Focus) {
                     this.last_edit_focus = Some(state.focus_handle(cx));
                     cx.notify();
                 }
+            }));
+        }
+        for state in [&fields.payload, &fields.preview] {
+            subscriptions.push(cx.subscribe(state, |this, state, event, cx| {
+                if matches!(event, InputEvent::Focus) {
+                    this.last_edit_focus = Some(state.focus_handle(cx));
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.sync_syntax(cx);
+                }
+                cx.notify();
             }));
         }
         // One coalesced poll is in flight at a time. The revision rejects
@@ -420,6 +491,20 @@ impl Explorer {
                             let theme = settings.theme;
                             this.persisted_settings = Some(settings.clone());
                             this.settings = Some(settings);
+                            let charts = this
+                                .settings
+                                .as_ref()
+                                .map(|s| s.saved_charts.clone())
+                                .unwrap_or_default();
+                            this.chart_workspace
+                                .update(cx, |workspace, cx| workspace.set_charts(charts, cx));
+                            this.charts_open = this
+                                .settings
+                                .as_ref()
+                                .is_some_and(|s| !s.saved_charts.is_empty());
+                            this.chart_workspace.update(cx, |workspace, cx| {
+                                workspace.set_visible(this.charts_open, cx)
+                            });
                             match theme {
                                 app_core::config::ThemeMode::Light => {
                                     gpui_kit::component::theme::Theme::change(
@@ -512,11 +597,34 @@ impl Explorer {
             editor_subscriptions: Vec::new(),
             editor_subscriptions_loaded: false,
             modal_focus: cx.focus_handle(),
+            workspace_focus,
             previous_focus: None,
             last_edit_focus: None,
             split_fraction: 0.6,
             split_dragging: false,
             import_pending: false,
+            zoom_steps: 10,
+            app_menu,
+            chart: None,
+            chart_open: false,
+            chart_loading: false,
+            chart_paused: false,
+            chart_revision: 0,
+            chart_hover: None,
+            chart_bounds: Rc::new(std::cell::Cell::new(None)),
+            chart_range: None,
+            chart_cleared_at: None,
+            chart_last_loaded: std::time::Instant::now(),
+            chart_newest: None,
+            chart_path: None,
+            chart_cancel: Default::default(),
+            chart_options: Default::default(),
+            chart_settings_open: false,
+            chart_workspace,
+            charts_open: false,
+            chart_fields: Vec::new(),
+            chart_fraction: 0.42,
+            chart_dragging: false,
             protocol: ProtocolVersion::V5,
             transport: 0,
             proxy_kind: 0,
@@ -527,6 +635,7 @@ impl Explorer {
             preferences_revision: 0,
             preferences_pending: false,
             persisted_settings: None,
+            deleted_connections: HashSet::new(),
             topic_open: true,
             value_open: true,
             publish_open: true,
@@ -550,6 +659,8 @@ impl Explorer {
             search: String::new(),
             revision: 0,
             decode_revision: 0,
+            syntax_preview_revision: u64::MAX,
+            syntax_preview_format: Format::Raw,
             sizes: Rc::new(Vec::new()),
             list_scroll: VirtualListScrollHandle::new(),
             table,
@@ -574,7 +685,10 @@ impl Explorer {
                 _ => {}
             }
         }
-        self.sizes = Rc::new(vec![size(px(220.), px(20.)); snapshot.topics.len()]);
+        self.sizes = Rc::new(vec![
+            size(ui_px(220., cx), ui_px(20., cx));
+            snapshot.topics.len()
+        ]);
         let time_format = self
             .settings
             .as_ref()
@@ -598,12 +712,106 @@ impl Explorer {
         } else {
             None
         };
+        let chart_newest = snapshot.messages.first().map(|message| message.id);
         self.snapshot = Some(snapshot);
         if let Some(id) = newest {
             self.select_message(id, window, cx);
             self.paused = false;
         }
+        if self.chart_open
+            && !self.chart_paused
+            && !self.chart_loading
+            && chart_newest != self.chart_newest
+            && self.chart_last_loaded.elapsed() >= Duration::from_secs(2)
+        {
+            self.refresh_chart(cx);
+        }
         cx.notify();
+    }
+    fn refresh_chart(&mut self, cx: &mut Context<Self>) {
+        let (Some(core), Some(connection), Some(topic)) = (
+            self.core.clone(),
+            self.selected_connection,
+            self.selected_topic,
+        ) else {
+            return;
+        };
+        if self.chart_loading {
+            return;
+        }
+        self.chart_loading = true;
+        self.chart_revision = self.chart_revision.wrapping_add(1);
+        let revision = self.chart_revision;
+        let path = self.chart_path.clone();
+        let newest = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.messages.first().map(|message| message.id));
+        let previous = self.chart.clone();
+        self.chart_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.chart_cancel = Default::default();
+        let cancellation = self.chart_cancel.clone();
+        self.chart_last_loaded = std::time::Instant::now();
+        cx.spawn(async move |view, cx| {
+            let result = chart_data::load_chart_cached(
+                core,
+                connection,
+                topic,
+                path,
+                previous,
+                cancellation,
+            )
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.chart_revision != revision
+                    || this.selected_connection != Some(connection)
+                    || this.selected_topic != Some(topic)
+                {
+                    return;
+                }
+                this.chart_loading = false;
+                match result {
+                    Ok(mut chart) => {
+                        if let Some(after) = this.chart_cleared_at {
+                            chart.points.retain(|point| point.received_at > after);
+                        }
+                        this.chart = Some(chart);
+                        this.chart_newest = newest;
+                    }
+                    Err(error) => {
+                        this.chart_newest = None;
+                        this.error = Some(format!("Chart history failed: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn sync_syntax(&mut self, cx: &mut Context<Self>) {
+        let language = syntax_ui::language_for_publish(
+            self.payload_mode,
+            self.fields.payload.read(cx).text().len(),
+        );
+        self.fields.payload.update(cx, |state, cx| {
+            if state.language_name() != language {
+                state.set_highlighter(language, cx);
+            }
+        });
+        if self.syntax_preview_revision != self.decode_revision
+            || self.syntax_preview_format != self.format
+        {
+            let language =
+                syntax_ui::language_for_preview(self.format, &self.fields.preview.read(cx).value());
+            self.fields.preview.update(cx, |state, cx| {
+                if state.language_name() != language {
+                    state.set_highlighter(language, cx);
+                }
+            });
+            self.syntax_preview_revision = self.decode_revision;
+            self.syntax_preview_format = self.format;
+        }
     }
     fn select_message(&mut self, id: MessageId, window: &mut Window, cx: &mut Context<Self>) {
         // Freeze the displayed page while inspecting a message so arrivals do
@@ -628,6 +836,7 @@ impl Explorer {
         self.fields
             .preview
             .update(cx, |state, cx| state.set_value("Loading…", window, cx));
+        self.chart_fields.clear();
         let Some(core) = self.core.clone() else {
             return;
         };
@@ -653,6 +862,9 @@ impl Explorer {
                 }
                 let text = match result {
                     Ok(preview) => {
+                        let can_chart = !preview.truncated
+                            && preview.total_input_bytes <= 4096
+                            && matches!(format, Format::Utf8 | Format::Json);
                         let content = match preview.content {
                             Content::Text(text) => text,
                             Content::Bytes(bytes) => bytes
@@ -661,6 +873,9 @@ impl Explorer {
                                 .collect::<Vec<_>>()
                                 .join(" "),
                         };
+                        if can_chart {
+                            this.chart_fields = chart_fields::numeric_fields(&content);
+                        }
                         let content = if binary_fallback {
                             format!("[Binary payload shown as Hex]\n{content}")
                         } else {
@@ -677,6 +892,7 @@ impl Explorer {
                     }
                     Err(error) => format!("Unable to load payload: {error}"),
                 };
+                this.syntax_preview_revision = u64::MAX;
                 this.fields
                     .preview
                     .update(cx, |state, cx| state.set_value(text, window, cx));
@@ -894,6 +1110,8 @@ impl Explorer {
         .detach();
     }
     fn select_connection(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        self.chart_workspace
+            .update(cx, |workspace, cx| workspace.set_connection(Some(id), cx));
         self.selected_connection = Some(id);
         self.selected_topic = None;
         self.selected_topic_name.clear();
@@ -947,6 +1165,46 @@ impl Explorer {
         })
         .detach();
     }
+    fn pin_chart(&mut self, cx: &mut Context<Self>) {
+        use app_core::config::{ChartInterpolation, ChartWidth, SavedChart};
+        let (Some(connection), Some(_)) = (self.selected_connection, self.selected_topic) else {
+            return;
+        };
+        let interpolation = match self.chart_options.interpolation {
+            chart_ui::Interpolation::Curve => ChartInterpolation::Curve,
+            chart_ui::Interpolation::Linear => ChartInterpolation::Linear,
+            chart_ui::Interpolation::Basis => ChartInterpolation::Basis,
+            chart_ui::Interpolation::StepBefore => ChartInterpolation::StepBefore,
+            chart_ui::Interpolation::StepAfter => ChartInterpolation::StepAfter,
+        };
+        let chart = SavedChart {
+            connection_id: connection,
+            topic: self.selected_topic_name.clone(),
+            path: self.chart_path.clone(),
+            interpolation,
+            color: self.chart_options.color.map(|c| {
+                let c: Rgba = c.into();
+                ((c.r * 255.).round() as u32) << 16
+                    | ((c.g * 255.).round() as u32) << 8
+                    | (c.b * 255.).round() as u32
+            }),
+            y_min: self.chart_options.y_min,
+            y_max: self.chart_options.y_max,
+            width: ChartWidth::Auto,
+        };
+        let added = self
+            .chart_workspace
+            .update(cx, |workspace, cx| workspace.add_chart(chart, cx));
+        if !added {
+            self.error = Some("The saved chart limit of 64 has been reached".into());
+            cx.notify();
+            return;
+        }
+        self.charts_open = true;
+        self.chart_workspace
+            .update(cx, |workspace, cx| workspace.set_visible(true, cx));
+        cx.notify();
+    }
     fn subscription_action(
         &mut self,
         connection: ConnectionId,
@@ -976,6 +1234,12 @@ impl Explorer {
         .detach();
     }
     fn select_topic(&mut self, id: TopicId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_topic != Some(id) {
+            self.chart_path = None;
+            self.fields
+                .chart_path
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
         self.selected_topic = Some(id);
         if let Some(name) = self
             .snapshot
@@ -992,6 +1256,19 @@ impl Explorer {
         self.reset_selection(window, cx);
     }
     fn reset_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chart_fields.clear();
+        self.chart_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.chart_revision = self.chart_revision.wrapping_add(1);
+        self.chart_loading = false;
+        self.chart = None;
+        self.chart_newest = None;
+        self.chart_cleared_at = None;
+        self.chart_hover = None;
+        self.chart_paused = false;
+        if self.chart_open {
+            self.refresh_chart(cx);
+        }
         self.selected_message = None;
         self.paused = false;
         self.history_loading = false;
@@ -1104,6 +1381,27 @@ impl Explorer {
                             match result {
                                 Ok(()) => {
                                     if delete_profile {
+                                        this.deleted_connections.insert(id);
+                                        if let Some(settings) = &mut this.settings {
+                                            settings
+                                                .saved_charts
+                                                .retain(|chart| chart.connection_id != id);
+                                        }
+                                        if let Some(settings) = &mut this.persisted_settings {
+                                            settings
+                                                .saved_charts
+                                                .retain(|chart| chart.connection_id != id);
+                                        }
+                                        let charts = this
+                                            .settings
+                                            .as_ref()
+                                            .map(|s| s.saved_charts.clone())
+                                            .unwrap_or_default();
+                                        this.chart_workspace.update(cx, |workspace, cx| {
+                                            workspace.set_charts(charts, cx)
+                                        });
+                                        // Queue cleanup after any preference write already in flight.
+                                        this.persist_preferences(cx);
                                         // Invalidate old polls and pending publish callbacks, even
                                         // when the user switched profiles while deletion ran.
                                         this.revision = this.revision.wrapping_add(1);
@@ -1123,6 +1421,9 @@ impl Explorer {
                                     if this.selected_connection == Some(id) {
                                         if delete_profile {
                                             this.selected_connection = None;
+                                            this.chart_workspace.update(cx, |workspace, cx| {
+                                                workspace.set_connection(None, cx)
+                                            });
                                             this.saved_subscriptions.clear();
                                             this.subscription_revision =
                                                 this.subscription_revision.wrapping_add(1);
@@ -1272,14 +1573,10 @@ impl Explorer {
         }
         cx.notify();
     }
-    fn persist_preferences(&mut self, cx: &mut Context<Self>) {
-        let (Some(core), Some(settings)) = (self.core.clone(), self.settings.clone()) else {
+    fn apply_preference_theme(&self, cx: &mut Context<Self>) {
+        let Some(settings) = &self.settings else {
             return;
         };
-        self.preferences_revision = self.preferences_revision.wrapping_add(1);
-        self.preferences_pending = true;
-        let revision = self.preferences_revision;
-        // Theme feedback is immediate; persistence never blocks the UI thread.
         match settings.theme {
             app_core::ThemeMode::Light => gpui_kit::component::theme::Theme::change(
                 gpui_kit::component::theme::ThemeMode::Light,
@@ -1295,47 +1592,61 @@ impl Explorer {
                 gpui_kit::component::theme::Theme::sync_system_appearance(None, cx)
             }
         }
-        let committed = settings.clone();
+    }
+    fn persist_preferences(&mut self, cx: &mut Context<Self>) {
+        self.preferences_revision = self.preferences_revision.wrapping_add(1);
+        self.apply_preference_theme(cx);
+        self.flush_preferences(cx);
+    }
+    fn flush_preferences(&mut self, cx: &mut Context<Self>) {
+        // Only one write may be outstanding. Later changes coalesce into the
+        // latest desired settings, so an older async task cannot overwrite them.
+        if self.preferences_pending {
+            return;
+        }
+        let (Some(core), Some(committed)) = (self.core.clone(), self.settings.clone()) else {
+            return;
+        };
+        self.preferences_pending = true;
+        let revision = self.preferences_revision;
         cx.spawn(async move |view, cx| {
-            let result = core.set_settings(settings).await;
+            let result = core.set_settings(committed.clone()).await;
             let _ = view.update(cx, |this, cx| {
-                if this.preferences_revision != revision {
-                    return;
-                }
                 this.preferences_pending = false;
+                let superseded = this.preferences_revision != revision;
                 match result {
                     Ok(()) => {
+                        let mut committed = committed;
+                        // Profile deletion also removes its saved charts. A write
+                        // that completed just before deletion must not restore them
+                        // into the UI's rollback baseline.
+                        committed.saved_charts.retain(|chart| {
+                            !this.deleted_connections.contains(&chart.connection_id)
+                        });
                         this.persisted_settings = Some(committed);
-                        this.error = None;
-                        this.notice = "Preferences saved".into();
+                        if !superseded {
+                            this.error = None;
+                            this.notice = "Preferences saved".into();
+                            this.storage_settings_open = false;
+                        }
                     }
                     Err(error) => {
-                        this.settings = this.persisted_settings.clone();
-                        if let Some(settings) = &this.settings {
-                            match settings.theme {
-                                app_core::ThemeMode::Light => {
-                                    gpui_kit::component::theme::Theme::change(
-                                        gpui_kit::component::theme::ThemeMode::Light,
-                                        None,
-                                        cx,
-                                    )
-                                }
-                                app_core::ThemeMode::Dark => {
-                                    gpui_kit::component::theme::Theme::change(
-                                        gpui_kit::component::theme::ThemeMode::Dark,
-                                        None,
-                                        cx,
-                                    )
-                                }
-                                app_core::ThemeMode::System => {
-                                    gpui_kit::component::theme::Theme::sync_system_appearance(
-                                        None, cx,
-                                    )
-                                }
-                            }
+                        if !superseded {
+                            this.settings = this.persisted_settings.clone();
+                            let charts = this
+                                .settings
+                                .as_ref()
+                                .map(|s| s.saved_charts.clone())
+                                .unwrap_or_default();
+                            this.chart_workspace
+                                .update(cx, |workspace, cx| workspace.set_charts(charts, cx));
+                            this.apply_preference_theme(cx);
                         }
                         this.error = Some(error.to_string());
                     }
+                }
+                if superseded {
+                    this.flush_preferences(cx);
                 }
                 cx.notify();
             });
@@ -1364,54 +1675,9 @@ impl Explorer {
             cx.notify();
             return;
         }
-        let Some(core) = self.core.clone() else {
-            return;
-        };
-        // Cache the submitted limits before another preference can be changed.
-        // Every subsequent write then carries the latest storage values.
-        let previous = self.settings.replace(settings.clone());
-        self.preferences_pending = true;
-        let committed = settings.clone();
-        cx.spawn(async move |view, cx| {
-            let theme = settings.theme;
-            let result = core.set_settings(settings).await;
-            let _ = view.update(cx, |this, cx| {
-                this.preferences_pending = false;
-                match result {
-                    Ok(()) => {
-                        this.persisted_settings = Some(committed);
-                        this.settings_open = false;
-                        this.notice = "Settings saved; reconnect sessions to apply changes".into();
-                        this.error = None;
-                        match theme {
-                            app_core::config::ThemeMode::Light => {
-                                gpui_kit::component::theme::Theme::change(
-                                    gpui_kit::component::theme::ThemeMode::Light,
-                                    None,
-                                    cx,
-                                )
-                            }
-                            app_core::config::ThemeMode::Dark => {
-                                gpui_kit::component::theme::Theme::change(
-                                    gpui_kit::component::theme::ThemeMode::Dark,
-                                    None,
-                                    cx,
-                                )
-                            }
-                            app_core::config::ThemeMode::System => {
-                                gpui_kit::component::theme::Theme::sync_system_appearance(None, cx)
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        this.settings = previous;
-                        this.error = Some(error.to_string());
-                    }
-                };
-                cx.notify();
-            });
-        })
-        .detach();
+        self.settings = Some(settings);
+        self.persist_preferences(cx);
+        cx.notify();
     }
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor_saving || self.connecting_profile.is_some() {
@@ -1810,6 +2076,12 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_syntax(cx);
+        // Theme changes reload typography; retain this window's chosen zoom.
+        let expected = 16. * f32::from(self.zoom_steps) / 10.;
+        if (f32::from(cx.theme().font_size) - expected).abs() > 0.01 {
+            self.change_zoom(self.zoom_steps, window, cx);
+        }
         let theme = cx.theme();
         let bg = theme.background;
         let fg = theme.foreground;
@@ -1821,6 +2093,9 @@ impl Render for Explorer {
         let show_activity = self.settings.as_ref().is_none_or(|s| s.show_activity);
         let selected = self.selected_connection;
         let qos_view = cx.weak_entity();
+        let curve_view = cx.weak_entity();
+        let color_view = cx.weak_entity();
+        let height_view = cx.weak_entity();
         let encoding_view = cx.weak_entity();
         let selected_topic = self.selected_topic;
         let topics = self
@@ -1896,8 +2171,8 @@ impl Render for Explorer {
                 |d, name| {
                     d.child(
                         div()
-                            .h(px(20.))
-                            .text_size(px(14.))
+                            .h(ui_px(20., cx))
+                            .text_size(ui_px(14., cx))
                             .font_weight(if cfg!(target_os = "windows") {
                                 FontWeight::BOLD
                             } else {
@@ -1953,9 +2228,9 @@ impl Render for Explorer {
                                             },
                                             topic.count
                                         ))
-                                        .h(px(20.))
+                                        .h(ui_px(20., cx))
                                         .w_full()
-                                        .pl(px(4. + (topic.depth.min(32) as f32 * 14.)))
+                                        .pl(ui_px(4. + (topic.depth.min(32) as f32 * 14.), cx))
                                         .pr_2()
                                         .flex()
                                         .items_center()
@@ -1986,7 +2261,7 @@ impl Render for Explorer {
                                                     row.child(
                                                         div()
                                                             .id(("expand-topic", id.0))
-                                                            .w(px(12.))
+                                                            .w(ui_px(12., cx))
                                                             .cursor_pointer()
                                                             .child(if expanded {
                                                                 "▾"
@@ -2049,7 +2324,7 @@ impl Render for Explorer {
                                                 div()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_size(px(14.))
+                                                    .text_size(ui_px(14., cx))
                                                     .child(format!(" = {preview}")),
                                             )
                                         })
@@ -2233,11 +2508,11 @@ impl Render for Explorer {
                     ("payload-xml", "xml", PayloadInputMode::Xml),
                     ("payload-json", "json", PayloadInputMode::Json),
                 ].into_iter().map(|(id,label,mode)| Button::new(id).ghost()
-                    .w(px(52.)).h(px(52.))
+                    .w(ui_px(52., cx)).h(ui_px(52., cx))
                     .child(div().flex().flex_col().items_center().gap_2().child(label)
-                        .child(div().size(px(18.)).rounded_full().border_2().border_color(if self.payload_mode == mode {rgb(0x335c67)} else {rgb(0x888888)})
+                        .child(div().size(ui_px(18., cx)).rounded_full().border_2().border_color(if self.payload_mode == mode {rgb(0x335c67)} else {rgb(0x888888)})
                             .flex().items_center().justify_center()
-                            .when(self.payload_mode == mode, |d| d.child(div().size(px(8.)).rounded_full().bg(rgb(0x335c67))))))
+                            .when(self.payload_mode == mode, |d| d.child(div().size(ui_px(8., cx)).rounded_full().bg(rgb(0x335c67))))))
                     .on_click(cx.listener(move|this,_,_,cx| { this.payload_mode=mode;cx.notify(); }))))
                 .child(div().flex_1())
                 .when(self.payload_mode == PayloadInputMode::Json, |d| d.child(
@@ -2267,8 +2542,7 @@ impl Render for Explorer {
                                 this.publish_composer(cx);
                             }))))
             .child(div().flex().bg(surface).border_t_1().border_color(border)
-                .child(div().w(px(32.)).h(px(200.)).bg(border))
-                .child(Textarea::new(&self.fields.payload).appearance(false).h(px(200.)).aria_label("Publish payload")))
+                .child(Editor::new(&self.fields.payload).appearance(false).h(ui_px(200., cx)).aria_label("Publish payload")))
             .child(div().flex().items_center().justify_end().gap_3()
                 .child(Button::new("binary-encoding").ghost().label(match self.payload_mode { PayloadInputMode::Hex => "Hex ▾", PayloadInputMode::Base64 => "Base64 ▾", _ => "UTF-8 ▾" })
                     .accessibility_label("Publish byte encoding")
@@ -2296,7 +2570,7 @@ impl Render for Explorer {
             )
             .when(self.publish_properties_open, |d| {
                 d.child(div().text_xs().text_color(muted).child("Optional JSON, up to 16 KiB"))
-                    .child(Textarea::new(&self.fields.publish_properties).h(px(60.)).aria_label("MQTT 5 publish properties JSON"))
+                    .child(Textarea::new(&self.fields.publish_properties).h(ui_px(60., cx)).aria_label("MQTT 5 publish properties JSON"))
             })
             .child(
                 Button::new("subscriptions-toggle")
@@ -2334,12 +2608,12 @@ impl Render for Explorer {
             .border_color(border)
             .child(
                 div()
-                    .h(px(56.))
+                    .h(ui_px(56., cx))
                     .px_6()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_size(px(15.)).child("Topic"))
+                    .child(div().text_size(ui_px(15., cx)).child("Topic"))
                     .child(
                         Button::new("copy-topic")
                             .ghost()
@@ -2382,7 +2656,7 @@ impl Render for Explorer {
             .when(self.topic_open, |d| {
                 d.child(
                     div()
-                        .min_h(px(64.))
+                        .min_h(ui_px(64., cx))
                         .px_6()
                         .pb_5()
                         .flex()
@@ -2420,7 +2694,7 @@ impl Render for Explorer {
                                             .bg(rgb(0x335c67))
                                             .text_color(rgb(0xffffff))
                                             .rounded_sm()
-                                            .text_size(px(14.))
+                                            .text_size(ui_px(14., cx))
                                             .child(part.to_string()),
                                     )
                             }))
@@ -2438,12 +2712,42 @@ impl Render for Explorer {
             .border_color(border)
             .child(
                 div()
-                    .h(px(56.))
+                    .h(ui_px(56., cx))
                     .px_6()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_size(px(15.)).child("Value"))
+                    .child(div().text_size(ui_px(15., cx)).child("Value"))
+                    .child(Button::new("toggle-chart").ghost().icon(IconName::ChartLine)
+                        .accessibility_label(if self.chart_open {"Hide chart"} else {"Show chart"})
+                        .disabled(selected_topic.is_none()).on_click(cx.listener(|this,_,_,cx|{
+                            this.chart_cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+                            this.chart_revision=this.chart_revision.wrapping_add(1);this.chart_loading=false;
+                            this.chart_open = !this.chart_open;if this.chart_open {this.refresh_chart(cx);}cx.notify();
+                        })))
+                    .when(!self.chart_fields.is_empty(),|d| {
+                        let fields=self.chart_fields.clone();
+                        let view=cx.weak_entity();
+                        d.child(Button::new("chart-numeric-field").ghost().label("Plot ▾")
+                            .accessibility_label("Add numeric value to charts")
+                            .dropdown_menu(move |menu,_,_|fields.iter().fold(menu,|menu,(path,value)| {
+                                let path=path.clone();let view=view.clone();
+                                let label=if path.is_empty(){format!("Value: {value}")}else{format!("{path}: {value}")};
+                                menu.item(PopupMenuItem::new(label).on_click(move |_,window,cx|{
+                                    let _=view.update(cx,|this,cx|{
+                                        this.chart_path=(!path.is_empty()).then_some(path.clone());
+                                        this.fields.chart_path.update(cx,|state,cx|state.set_value(path.clone(),window,cx));
+                                        this.chart_cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+                                        this.chart_revision=this.chart_revision.wrapping_add(1);
+                                        this.chart_loading=false;
+                                        this.chart=None;
+                                        this.chart_newest=None;
+                                        if this.chart_open && !this.chart_paused {this.refresh_chart(cx);}
+                                        this.pin_chart(cx);
+                                    });
+                                }))
+                            })))
+                    })
                     .child(
                         Button::new("copy-preview")
                             .ghost()
@@ -2473,7 +2777,145 @@ impl Render for Explorer {
                     ),
             )
             .when(self.value_open, |d| {
-                d.when(selected_meta.is_some() || self.history_open, |d| {
+                d.when(self.chart_open, |d| {
+                    let display = self
+                        .chart
+                        .clone()
+                        .unwrap_or_default()
+                        .filtered(self.chart_range, std::time::SystemTime::now());
+                    d.child(
+                        div()
+                            .px_6()
+                            .pb_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Input::new(&self.fields.chart_path)
+                                            .aria_label("Chart JSON path")
+                                            .appearance(false),
+                                    )
+                                    .child(
+                                        Button::new("chart-path-apply")
+                                            .ghost()
+                                            .label("Apply")
+                                            .disabled(self.chart_loading)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    let path=this.fields.chart_path.read(cx).value().trim().to_owned();
+                                                    this.chart_path=(!path.is_empty()).then_some(path);
+                                                    this.chart_paused=false;
+                                                    this.refresh_chart(cx)
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("chart-pause")
+                                            .ghost()
+                                            .icon(if self.chart_paused {
+                                                IconName::Play
+                                            } else {
+                                                IconName::Pause
+                                            })
+                                            .accessibility_label("Pause or resume chart")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.chart_paused = !this.chart_paused;
+                                                if this.chart_paused {
+                                                    this.chart_cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+                                                    this.chart_revision =
+                                                        this.chart_revision.wrapping_add(1);
+                                                    this.chart_loading = false;
+                                                }
+                                                if !this.chart_paused {
+                                                    this.refresh_chart(cx);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("chart-clear")
+                                            .ghost()
+                                            .icon(IconName::Trash)
+                                            .accessibility_label("Clear chart")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.chart_cleared_at =
+                                                    Some(std::time::SystemTime::now());
+                                                this.chart = Some(Default::default());
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(Button::new("pin-chart").ghost().icon(IconName::Plus).accessibility_label("Add to charts panel").on_click(cx.listener(|this,_,_,cx|this.pin_chart(cx))))
+                                    .child(Button::new("chart-settings-toggle").ghost().icon(IconName::Settings).accessibility_label("Chart settings").on_click(cx.listener(|this,_,_,cx|{this.chart_settings_open = !this.chart_settings_open;cx.notify();}))),
+                            )
+                            .when(self.chart_settings_open, |d| d.child(div().flex().flex_col().gap_1()
+                                .child(div().flex().flex_wrap().gap_1()
+                                    .child(Button::new("chart-interpolation").ghost().label(format!("{:?} ▾",self.chart_options.interpolation)).dropdown_menu(move |menu,_,_| {
+                                        use chart_ui::Interpolation::*;
+                                        [("curve",Curve),("linear",Linear),("step before",StepBefore),("step after",StepAfter),("cubic basis spline",Basis)].into_iter().fold(menu,|menu,(name,value)|{let view=curve_view.clone();menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.chart_options.interpolation=value;cx.notify();});}))})
+                                    }))
+                                    .child(Button::new("chart-color").ghost().label("Color ▾").dropdown_menu(move|menu,_,_|{
+                                        [("Teal",0x335c67),("Blue",0x1976d2),("Orange",0xed6c02),("Green",0x2e7d32),("Purple",0x9c27b0)].into_iter().fold(menu,|menu,(name,color)|{let view=color_view.clone();menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.chart_options.color=Some(rgb(color).into());cx.notify();});}))})
+                                    }))
+                                    .child(Button::new("chart-height").ghost().label("Height ▾").dropdown_menu(move|menu,_,_|{
+                                        [("Small",110.),("Medium",180.),("Large",280.)].into_iter().fold(menu,|menu,(name,height)|{let view=height_view.clone();menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.chart_options.height=px(height);cx.notify();});}))})
+                                    })))
+                                .child(div().flex().items_center().gap_1()
+                                    .child(div().text_xs().child("Y min"))
+                                    .child(Input::new(&self.fields.chart_y_min).aria_label("Chart Y minimum"))
+                                    .child(div().text_xs().child("Y max"))
+                                    .child(Input::new(&self.fields.chart_y_max).aria_label("Chart Y maximum"))
+                                    .child(Button::new("chart-y-apply").ghost().label("Apply").on_click(cx.listener(|this,_,_,cx|{
+                                        let parse=|text:SharedString|->Result<Option<f64>,()> {if text.trim().is_empty(){Ok(None)}else{text.parse::<f64>().ok().filter(|n|n.is_finite()).map(Some).ok_or(())}};
+                                        match (parse(this.fields.chart_y_min.read(cx).value()),parse(this.fields.chart_y_max.read(cx).value())) {
+                                            (Ok(min),Ok(max)) if min.zip(max).is_none_or(|(a,b)|a<b)=>{this.chart_options.y_min=min;this.chart_options.y_max=max;this.error=None;}
+                                            _=>this.error=Some("Chart bounds must be finite numbers with minimum below maximum".into()),
+                                        }cx.notify();
+                                    }))))))
+                            .child(
+                                div().flex().gap_1().children(
+                                    [
+                                        ("All", None),
+                                        ("1m", Some(Duration::from_secs(60))),
+                                        ("5m", Some(Duration::from_secs(300))),
+                                        ("1h", Some(Duration::from_secs(3600))),
+                                    ]
+                                    .into_iter()
+                                    .map(
+                                        |(label, duration)| {
+                                            Button::new(label).ghost().label(label).on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.chart_range = duration;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        },
+                                    ),
+                                ),
+                            )
+                            .when(self.chart_loading, |d| {
+                                d.child(div().text_xs().child("Loading chart…"))
+                            })
+                            .child(chart_ui::render_chart(
+                                &display,
+                                self.chart_hover,
+                                self.chart_bounds.clone(),
+                                chart_ui::ChartOptions{height:ui_px(f32::from(self.chart_options.height),cx),..self.chart_options},
+                                cx,
+                            ))
+                            .when(display.skipped > 0, |d| {
+                                d.child(div().text_xs().text_color(muted).child(format!(
+                                    "{} messages omitted (non-numeric, expired or above 4 KiB)",
+                                    display.skipped
+                                )))
+                            }),
+                    )
+                })
+                .when(selected_meta.is_some() || self.history_open, |d| {
                     d.child(
                         div()
                             .px_6()
@@ -2532,23 +2974,25 @@ impl Render for Explorer {
                     })
                     .child(
                         div().px_6().child(
-                            Textarea::new(&self.fields.preview)
+                            Editor::new(&self.fields.preview)
                                 .appearance(false)
                                 .readonly(true)
                                 // Grow short structured values so line two is
                                 // not clipped by the History bar; long values
                                 // keep an independently scrollable viewport.
-                                .h(px((self
-                                    .fields
-                                    .preview
-                                    .read(cx)
-                                    .value()
-                                    .lines()
-                                    .count()
-                                    .clamp(1, 8)
-                                    as f32
-                                    * 20.)
-                                    + 12.))
+                                .h(ui_px(
+                                    (self
+                                        .fields
+                                        .preview
+                                        .read(cx)
+                                        .value()
+                                        .lines()
+                                        .count()
+                                        .clamp(1, 8) as f32
+                                        * 20.)
+                                        + 12.,
+                                    cx,
+                                ))
                                 .aria_label("Message payload preview"),
                         ),
                     )
@@ -2610,17 +3054,21 @@ impl Render for Explorer {
                         d.child(div().text_xs().text_color(muted).child("End of history"))
                     })
                     .child(
-                        div().h(px(180.)).border_1().border_color(border).child(
-                            DataTable::new(&self.table)
-                                .accessibility_label("Messages")
-                                .bordered(false),
-                        ),
+                        div()
+                            .h(ui_px(180., cx))
+                            .border_1()
+                            .border_color(border)
+                            .child(
+                                DataTable::new(&self.table)
+                                    .accessibility_label("Messages")
+                                    .bordered(false),
+                            ),
                     )
                     .child(div().text_xs().text_color(muted).child("MQTT 5 properties"))
                     .child(
                         Textarea::new(&self.fields.properties_preview)
                             .readonly(true)
-                            .h(px(70.))
+                            .h(ui_px(70., cx))
                             .aria_label("Message MQTT 5 properties"),
                     )
                 })
@@ -2636,11 +3084,11 @@ impl Render for Explorer {
             .border_color(border)
             .child(
                 div()
-                    .h(px(56.))
+                    .h(ui_px(56., cx))
                     .px_6()
                     .flex()
                     .items_center()
-                    .child(div().text_size(px(15.)).child("Publish"))
+                    .child(div().text_size(ui_px(15., cx)).child("Publish"))
                     .child(div().flex_1())
                     .child(
                         Button::new("publish-panel")
@@ -2748,11 +3196,11 @@ impl Render for Explorer {
             .border_color(border)
             .child(
                 div()
-                    .h(px(56.))
+                    .h(ui_px(56., cx))
                     .px_6()
                     .flex()
                     .items_center()
-                    .child(div().text_size(px(15.)).child("Stats"))
+                    .child(div().text_size(ui_px(15., cx)).child("Stats"))
                     .child(div().flex_1())
                     .child(
                         Button::new("stats-panel")
@@ -2820,15 +3268,73 @@ impl Render for Explorer {
             .into_any_element();
         div()
             .id("explorer-workspace")
+            .track_focus(&self.workspace_focus)
+            .on_action(cx.listener(|this, _: &menu_ui::DefaultSize, window, cx| {
+                this.change_zoom(10, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menu_ui::IncreaseSize, window, cx| {
+                this.change_zoom(this.zoom_steps.saturating_add(1), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menu_ui::ReduceSize, window, cx| {
+                this.change_zoom(this.zoom_steps.saturating_sub(1), window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &menu_ui::AboutApplication, window, cx| {
+                    this.show_about(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &menu_ui::DeveloperTools, window, cx| {
+                    this.show_dev_tools(window, cx)
+                }),
+            )
+            .on_action(|_: &menu_ui::QuitApplication, _, cx| cx.quit())
+            .on_action(cx.listener(|this, _: &menu_ui::OpenMenuBar, window, cx| {
+                this.app_menu
+                    .update(cx, |menu, cx| menu.toggle_first(window, cx))
+            }))
+            .on_action(
+                cx.listener(|this, _: &menu_ui::OpenApplicationMenu, window, cx| {
+                    this.app_menu
+                        .update(cx, |menu, cx| menu.open(0, window, cx))
+                }),
+            )
+            .on_action(cx.listener(|this, _: &menu_ui::OpenEditMenu, window, cx| {
+                this.app_menu
+                    .update(cx, |menu, cx| menu.open(1, window, cx))
+            }))
+            .on_action(cx.listener(|this, _: &menu_ui::OpenViewMenu, window, cx| {
+                this.app_menu
+                    .update(cx, |menu, cx| menu.open(2, window, cx))
+            }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.chart_dragging {
+                    if !event.dragging() {
+                        this.chart_dragging = false;
+                        return;
+                    }
+                    let height = f32::from(window.viewport_size().height);
+                    let workspace = (height - f32::from(ui_px(110., cx))).max(1.);
+                    this.chart_fraction =
+                        ((height - f32::from(ui_px(24., cx)) - f32::from(event.position.y))
+                            / workspace)
+                            .clamp(0.18, 0.75);
+                    cx.notify();
+                }
                 if this.split_dragging {
                     if !event.dragging() {
                         this.split_dragging = false;
                         return;
                     }
                     let width = f32::from(window.viewport_size().width);
-                    let drawer = if this.settings_open { 300. } else { 0. };
-                    let x = f32::from(event.position.x).clamp(drawer + 180., width - 250.);
+                    let drawer = if this.settings_open {
+                        f32::from(ui_px(300., cx))
+                    } else {
+                        0.
+                    };
+                    let high = (width - f32::from(ui_px(250., cx))).max(0.);
+                    let low = (drawer + f32::from(ui_px(180., cx))).min(high);
+                    let x = f32::from(event.position.x).clamp(low, high);
                     this.split_fraction = (x / width).clamp(0.25, 0.8);
                     cx.notify();
                 }
@@ -2837,6 +3343,7 @@ impl Render for Explorer {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.split_dragging = false;
+                    this.chart_dragging = false;
                     cx.notify();
                 }),
             )
@@ -2889,7 +3396,7 @@ impl Render for Explorer {
                             .h_full()
                             .child(
                                 div()
-                                    .h(px(64.))
+                                    .h(ui_px(64., cx))
                                     .px_4()
                                     .flex()
                                     .items_center()
@@ -2971,6 +3478,20 @@ impl Render for Explorer {
                                             })),
                                     )
                                     .child(div().flex_1())
+                                    .child(
+                                        Button::new("charts-panel-toggle")
+                                            .ghost()
+                                            .icon(IconName::ChartLine)
+                                            .text_color(rgb(0xffffff))
+                                            .accessibility_label("Toggle charts panel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.charts_open = !this.charts_open;
+                                                this.chart_workspace.update(cx, |workspace, cx| {
+                                                    workspace.set_visible(this.charts_open, cx)
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
                                     .child(div().text_sm().child(connection_state.clone()))
                                     .child(
                                         Button::new("toolbar-disconnect")
@@ -3011,14 +3532,50 @@ impl Render for Explorer {
                                             .flex_1()
                                             .min_w_0()
                                             .h_full()
+                                            .flex()
+                                            .flex_col()
                                             .id("workspace-scroll")
-                                            .overflow_y_scroll()
-                                            .child(tree),
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_h_0()
+                                                    .id("topic-area-scroll")
+                                                    .overflow_y_scroll()
+                                                    .child(tree),
+                                            )
+                                            .when(self.charts_open, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("charts-height-divider")
+                                                        .h(ui_px(5., cx))
+                                                        .flex_shrink_0()
+                                                        .bg(border)
+                                                        .cursor_row_resize()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.chart_dragging = true;
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("charts-panel-scroll")
+                                                        .overflow_y_scroll()
+                                                        .h(relative(self.chart_fraction))
+                                                        .min_h(ui_px(160., cx))
+                                                        .border_t_1()
+                                                        .border_color(border)
+                                                        .child(self.chart_workspace.clone()),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .id("workspace-divider")
-                                            .w(px(5.))
+                                            .w(ui_px(5., cx))
                                             .h_full()
                                             .flex_shrink_0()
                                             .bg(border)
@@ -3036,7 +3593,7 @@ impl Render for Explorer {
                                         div()
                                             .w((window.viewport_size().width
                                                 * (1. - self.split_fraction))
-                                                .max(px(250.)))
+                                                .max(ui_px(250., cx)))
                                             .bg(surface)
                                             .flex_shrink_0()
                                             .min_w_0()
@@ -3053,7 +3610,7 @@ impl Render for Explorer {
                             )
                             .child(
                                 div()
-                                    .h(px(24.))
+                                    .h(ui_px(24., cx))
                                     .px_4()
                                     .flex()
                                     .items_center()

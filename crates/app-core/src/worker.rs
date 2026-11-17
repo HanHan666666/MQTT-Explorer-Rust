@@ -196,6 +196,7 @@ enum Request {
         Reply<Snapshot>,
     ),
     Expand(ConnectionId, TopicId, bool, Reply<()>),
+    TopicId(ConnectionId, TopicName, Reply<TopicId>),
     History(
         ConnectionId,
         TopicId,
@@ -505,6 +506,13 @@ impl CoreHandle {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
         self.send(Request::Expand(id, topic, expanded, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    /// Resolve an existing terminal topic, restoring its archive index if needed.
+    pub async fn topic_id(&self, id: ConnectionId, topic: TopicName) -> Result<TopicId, CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::TopicId(id, topic, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn history(
@@ -1596,6 +1604,9 @@ impl Worker {
                         self.config
                             .delete_profile(id)
                             .map_err(|_| CoreError::Configuration)?;
+                        self.settings
+                            .saved_charts
+                            .retain(|chart| chart.connection_id != id);
                         self.hot
                             .clear_connection(id)
                             .map_err(|_| CoreError::Storage)?;
@@ -1614,6 +1625,15 @@ impl Worker {
                 Request::SetSettings(s, tx) => {
                     let result = (|| {
                         s.validate().map_err(|_| CoreError::Configuration)?;
+                        // A queued settings update may have been prepared before
+                        // profile deletion. Reject it before changing storage or
+                        // stopping sessions, so orphan charts cannot be restored.
+                        for chart in &s.saved_charts {
+                            self.config
+                                .profile(chart.connection_id)
+                                .map_err(|_| CoreError::Configuration)?
+                                .ok_or(CoreError::Configuration)?;
+                        }
                         // Visual preferences update while the existing broker
                         // sessions and hot-store contents continue untouched.
                         if s.hot_bytes == self.settings.hot_bytes
@@ -1835,6 +1855,18 @@ impl Worker {
                             view.collapse(topic)
                         }
                         .map_err(|_| CoreError::NotFound)
+                    })();
+                    let _ = tx.send(result);
+                }
+                Request::TopicId(id, topic, tx) => {
+                    let result = (|| {
+                        if !self.tries.contains_key(&id) {
+                            self.restore(id)?;
+                        }
+                        self.tries
+                            .get(&id)
+                            .and_then(|trie| trie.find(&topic))
+                            .ok_or(CoreError::NotFound)
                     })();
                     let _ = tx.send(result);
                 }

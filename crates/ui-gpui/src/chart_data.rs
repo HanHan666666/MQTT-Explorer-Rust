@@ -1,0 +1,559 @@
+//! Bounded numeric history for a topic chart.
+
+use app_core::{CoreError, CoreHandle, PayloadLookup};
+use domain::{ConnectionId, MessageId, TopicId};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
+
+pub const MAX_CHART_MESSAGES: usize = 500;
+const MAX_NUMERIC_PAYLOAD_BYTES: u64 = 4 * 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartPoint {
+    pub id: MessageId,
+    pub received_at: SystemTime,
+    pub value: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChartData {
+    pub points: Vec<ChartPoint>,
+    /// Messages skipped because payloads were missing, too large, or non-numeric.
+    pub skipped: usize,
+    pub truncated: bool,
+    cache: Option<ChartCache>,
+}
+#[derive(Clone, Debug)]
+struct ChartCache {
+    connection: ConnectionId,
+    topic: TopicId,
+    path: Option<String>,
+    values: HashMap<MessageId, Option<f64>>,
+}
+impl ChartData {
+    /// Select a trailing duration without mutating the underlying chart buffer.
+    pub fn filtered(&self, duration: Option<Duration>, now: SystemTime) -> Self {
+        let threshold = duration.and_then(|duration| now.checked_sub(duration));
+        Self {
+            points: self
+                .points
+                .iter()
+                .filter(|point| threshold.is_none_or(|t| point.received_at >= t))
+                .cloned()
+                .collect(),
+            skipped: self.skipped,
+            truncated: self.truncated,
+            cache: None,
+        }
+    }
+    /// Return the sample nearest to an x coordinate in the visible plot.
+    pub fn nearest(&self, x: f32) -> Option<&ChartPoint> {
+        let positions = normalized(&self.points);
+        positions
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (a.0 - x).abs().total_cmp(&(b.0 - x).abs()))
+            .and_then(|(index, _)| self.points.get(index))
+    }
+}
+
+fn parse_scalar(value: &str) -> Option<f64> {
+    let text = value.trim();
+    let number = if text.eq_ignore_ascii_case("on") || text.eq_ignore_ascii_case("true") {
+        1.0
+    } else if text.eq_ignore_ascii_case("off") || text.eq_ignore_ascii_case("false") {
+        0.0
+    } else if text.contains(',') && !text.contains('.') && text.matches(',').count() == 1 {
+        text.replace(',', ".").parse().ok()?
+    } else {
+        text.parse().ok()?
+    };
+    f64::is_finite(number).then_some(number)
+}
+
+/// Parse dot-prop paths, preserving escaped dots and bracketed array indices.
+fn path_segments(path: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut part = String::new();
+    let mut chars = path.chars().peekable();
+    let mut after_dot = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                part.push(chars.next()?);
+                after_dot = false;
+            }
+            '.' => {
+                if part.is_empty() {
+                    return None;
+                }
+                segments.push(std::mem::take(&mut part));
+                after_dot = true;
+            }
+            '[' => {
+                if after_dot {
+                    return None;
+                }
+                if !part.is_empty() {
+                    segments.push(std::mem::take(&mut part));
+                }
+                let mut index = String::new();
+                let mut closed = false;
+                for ch in chars.by_ref() {
+                    if ch == ']' {
+                        closed = true;
+                        break;
+                    }
+                    if !ch.is_ascii_digit() {
+                        return None;
+                    }
+                    index.push(ch);
+                }
+                if index.is_empty() || !closed {
+                    return None;
+                }
+                segments.push(index);
+                if chars.peek() == Some(&'.') {
+                    chars.next();
+                    after_dot = true;
+                } else if chars.peek().is_some_and(|ch| *ch != '[') {
+                    return None;
+                }
+            }
+            ']' => return None,
+            _ => {
+                part.push(ch);
+                after_dot = false;
+            }
+        }
+    }
+    if !part.is_empty() {
+        segments.push(part);
+    } else if path.ends_with('.') {
+        return None;
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+/// Parse a scalar payload or a nested JSON value selected by a dot-separated path.
+pub fn numeric_payload(payload: &[u8], path: Option<&str>) -> Option<f64> {
+    let text = std::str::from_utf8(payload).ok()?;
+    match path.filter(|path| !path.is_empty()) {
+        None => parse_scalar(text).or_else(|| {
+            serde_json::from_str::<String>(text)
+                .ok()
+                .and_then(|value| parse_scalar(&value))
+        }),
+        Some(path) => {
+            let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
+            let value =
+                path_segments(path)?
+                    .iter()
+                    .try_fold(&parsed, |value, segment| match value {
+                        serde_json::Value::Object(object) => object.get(segment),
+                        serde_json::Value::Array(array) => {
+                            segment.parse::<usize>().ok().and_then(|i| array.get(i))
+                        }
+                        _ => None,
+                    })?;
+            match value {
+                serde_json::Value::Number(number) => number.as_f64().filter(|n| n.is_finite()),
+                serde_json::Value::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
+                serde_json::Value::String(text) => parse_scalar(text),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Load at most 500 recent messages and fetch their payloads sequentially.
+/// Payloads larger than 4 KiB are skipped before any read; no retained bytes
+/// survive each iteration. A payload-budget or database failure is reported.
+#[cfg(test)]
+pub async fn load_chart(
+    core: CoreHandle,
+    connection: ConnectionId,
+    topic: TopicId,
+    path: Option<String>,
+) -> Result<ChartData, CoreError> {
+    load_chart_cached(
+        core,
+        connection,
+        topic,
+        path,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+}
+
+/// Reuse parsed values for unchanged message IDs. At most 500 entries are
+/// retained and a changed connection, topic, or JSON path invalidates the cache.
+pub async fn load_chart_cached(
+    core: CoreHandle,
+    connection: ConnectionId,
+    topic: TopicId,
+    path: Option<String>,
+    previous: Option<ChartData>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<ChartData, CoreError> {
+    let mut old = previous
+        .and_then(|data| data.cache)
+        .filter(|cache| {
+            cache.connection == connection && cache.topic == topic && cache.path == path
+        })
+        .map(|cache| cache.values)
+        .unwrap_or_default();
+    let mut messages = Vec::new();
+    let mut cursor = None;
+    let mut truncated = false;
+    while messages.len() < MAX_CHART_MESSAGES {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(CoreError::Stopped);
+        }
+        let limit = (MAX_CHART_MESSAGES - messages.len()).min(200);
+        let page = core.history(connection, topic, cursor, limit).await?;
+        messages.extend(page.messages);
+        cursor = page.next;
+        truncated = cursor.is_some();
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let mut data = ChartData {
+        truncated,
+        ..Default::default()
+    };
+    let mut values = HashMap::with_capacity(messages.len());
+    for message in messages.into_iter().rev() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(CoreError::Stopped);
+        }
+        let parsed = if let Some(cached) = old.remove(&message.id) {
+            cached
+        } else if message.payload_len > MAX_NUMERIC_PAYLOAD_BYTES {
+            None
+        } else {
+            match core.payload(message.id).await? {
+                PayloadLookup::Present(bytes) => numeric_payload(&bytes, path.as_deref()),
+                // Retry transiently unavailable payloads on the next refresh.
+                PayloadLookup::Expired | PayloadLookup::Unknown => {
+                    data.skipped += 1;
+                    continue;
+                }
+            }
+        };
+        values.insert(message.id, parsed);
+        if let Some(value) = parsed {
+            data.points.push(ChartPoint {
+                id: message.id,
+                received_at: message.received_at,
+                value,
+            });
+        } else {
+            data.skipped += 1;
+        }
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(CoreError::Stopped);
+    }
+    data.cache = Some(ChartCache {
+        connection,
+        topic,
+        path,
+        values,
+    });
+    Ok(data)
+}
+
+/// Extents with padding for a constant series and finite normalized positions.
+pub fn bounds(points: &[ChartPoint]) -> Option<(SystemTime, SystemTime, f64, f64)> {
+    let first = points.first()?;
+    let (mut min, mut max) = (first.value, first.value);
+    for point in points.iter().skip(1) {
+        min = min.min(point.value);
+        max = max.max(point.value);
+    }
+    if min == max {
+        let padding = (min.abs() * 0.05).max(1.0);
+        let lower = min - padding;
+        let upper = max + padding;
+        if lower.is_finite() {
+            min = lower;
+        }
+        if upper.is_finite() {
+            max = upper;
+        }
+    }
+    Some((first.received_at, points.last()?.received_at, min, max))
+}
+
+pub fn normalized(points: &[ChartPoint]) -> Vec<(f32, f32)> {
+    normalized_with_range(points, None)
+}
+
+pub fn normalized_with_range(points: &[ChartPoint], range: Option<(f64, f64)>) -> Vec<(f32, f32)> {
+    let Some((start, end, min, max)) = bounds(points) else {
+        return Vec::new();
+    };
+    let (min, max) = range
+        .filter(|(min, max)| min.is_finite() && max.is_finite() && min < max)
+        .unwrap_or((min, max));
+    let duration = end
+        .duration_since(start)
+        .unwrap_or(Duration::ZERO)
+        .as_secs_f64();
+    // Scaling separately before subtraction avoids overflow on opposite extremes.
+    let scale = min.abs().max(max.abs()).max(f64::MIN_POSITIVE);
+    let low = min / scale;
+    let span = max / scale - low;
+    points
+        .iter()
+        .map(|point| {
+            let x = if duration == 0.0 {
+                0.5
+            } else {
+                point
+                    .received_at
+                    .duration_since(start)
+                    .unwrap_or(Duration::ZERO)
+                    .as_secs_f64()
+                    / duration
+            };
+            let y = if span == 0.0 {
+                // Adjacent floats can collapse when divided by a huge scale.
+                (point.value - min) / (max - min)
+            } else {
+                (point.value / scale - low) / span
+            };
+            (x.clamp(0.0, 1.0) as f32, y.clamp(0.0, 1.0) as f32)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archive_sqlite::repository::{ArchiveRecord, Repository, RetentionPolicy};
+    use bytes::Bytes;
+    use domain::{MessageMeta, PayloadState, QoS, TopicId, TopicName};
+
+    #[test]
+    fn numeric_values_and_nested_json() {
+        for (input, expected) in [
+            ("1.25", 1.25),
+            (" 2,5 ", 2.5),
+            ("ON", 1.0),
+            ("off", 0.0),
+            ("true", 1.0),
+        ] {
+            assert_eq!(numeric_payload(input.as_bytes(), None), Some(expected));
+        }
+        assert_eq!(
+            numeric_payload(
+                br#"{"sensor":{"values":[false,"3.2"]}}"#,
+                Some("sensor.values.1")
+            ),
+            Some(3.2)
+        );
+        assert_eq!(numeric_payload(br#""2.5""#, None), Some(2.5));
+        assert_eq!(numeric_payload(br#""off""#, None), Some(0.0));
+        assert_eq!(
+            numeric_payload(br#"{"a.b":[{"v":4}]}"#, Some(r"a\.b[0].v")),
+            Some(4.0)
+        );
+        assert_eq!(numeric_payload(br#"{"a":[1]}"#, Some("a[0")), None);
+        assert_eq!(numeric_payload(br#"{"a":[1]}"#, Some("a[0].")), None);
+        assert_eq!(
+            numeric_payload(br#"{"sensor":{"values":[false]}}"#, Some("sensor.values.0")),
+            Some(0.0)
+        );
+        for value in ["", "nan", "infinity", "4x", "{}"] {
+            assert_eq!(numeric_payload(value.as_bytes(), None), None);
+        }
+        assert_eq!(numeric_payload(&[255], None), None);
+        assert_eq!(numeric_payload(br#"{"x":1}"#, Some("y")), None);
+    }
+
+    #[test]
+    fn positions_handle_constant_equal_time_and_large_values() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let point = |value| ChartPoint {
+            id: MessageId::new(),
+            received_at: at,
+            value,
+        };
+        let positions = normalized(&[point(8.0), point(8.0)]);
+        assert_eq!(positions, vec![(0.5, 0.5), (0.5, 0.5)]);
+        let positions = normalized(&[point(-1e300), point(1e300)]);
+        assert_eq!(positions, vec![(0.5, 0.0), (0.5, 1.0)]);
+        for values in [
+            [f64::MAX, f64::MAX],
+            [-f64::MAX, f64::MAX],
+            [f64::from_bits(1), f64::from_bits(2)],
+            [1e300, f64::from_bits(1e300f64.to_bits() + 1)],
+        ] {
+            assert!(
+                normalized(&[point(values[0]), point(values[1])])
+                    .iter()
+                    .all(|(x, y)| x.is_finite() && y.is_finite())
+            );
+        }
+        assert!(normalized(&[]).is_empty());
+    }
+
+    #[test]
+    fn range_and_nearest_preserve_source() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let point = |offset, value| ChartPoint {
+            id: MessageId::new(),
+            received_at: at + Duration::from_secs(offset),
+            value,
+        };
+        let data = ChartData {
+            points: vec![point(0, 2.0), point(5, 3.0), point(10, 4.0)],
+            ..Default::default()
+        };
+        let filtered = data.filtered(Some(Duration::from_secs(6)), at + Duration::from_secs(10));
+        assert_eq!(filtered.points.len(), 2);
+        assert_eq!(data.points.len(), 3);
+        assert_eq!(data.nearest(0.55).unwrap().value, 3.0);
+    }
+
+    #[tokio::test]
+    async fn loads_newest_500_archive_messages_in_time_order_and_skips_invalid() {
+        let dir = std::env::temp_dir().join(format!("mqtt-chart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let connection = ConnectionId::new();
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        {
+            let mut archive = Repository::open(dir.join("history.sqlite")).unwrap();
+            let records: Vec<_> = (0..503u64)
+                .map(|i| {
+                    let payload = match i {
+                        501 => Bytes::from_static(b"not numeric"),
+                        502 => Bytes::from(vec![b'x'; 4097]),
+                        _ => Bytes::from(i.to_string()),
+                    };
+                    ArchiveRecord {
+                        topic: TopicName::new("sensor/value").unwrap(),
+                        meta: MessageMeta {
+                            id: MessageId::new(),
+                            connection_id: connection,
+                            topic_id: TopicId(1),
+                            received_at: start + Duration::from_secs(i),
+                            qos: QoS::AtMostOnce,
+                            retain: false,
+                            duplicate: false,
+                            payload_len: payload.len() as u64,
+                            properties: None,
+                            payload_state: PayloadState::PendingArchive,
+                        },
+                        payload,
+                    }
+                })
+                .collect();
+            archive.append_batch(&records[..500]).unwrap();
+            archive.append_batch(&records[500..]).unwrap();
+        }
+        let core = CoreHandle::open(dir.clone()).unwrap();
+        let snapshot = core
+            .snapshot(Some(connection), None, String::new())
+            .await
+            .unwrap();
+        let topic = snapshot
+            .topics
+            .iter()
+            .find(|row| row.name == "sensor/value")
+            .unwrap()
+            .id;
+        let chart = load_chart(core.clone(), connection, topic, None)
+            .await
+            .unwrap();
+        assert!(chart.truncated);
+        assert_eq!(chart.skipped, 2);
+        assert_eq!(chart.points.len(), 498);
+        assert_eq!(chart.points.first().unwrap().value, 3.0);
+        assert_eq!(chart.points.last().unwrap().value, 500.0);
+        assert!(
+            chart
+                .points
+                .windows(2)
+                .all(|w| w[0].received_at <= w[1].received_at)
+        );
+        let cached = load_chart_cached(
+            core.clone(),
+            connection,
+            topic,
+            None,
+            Some(chart.clone()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached.points, chart.points);
+        assert_eq!(cached.skipped, chart.skipped);
+        assert_eq!(cached.cache.as_ref().unwrap().values.len(), 500);
+        let changed_path = load_chart_cached(
+            core.clone(),
+            connection,
+            topic,
+            Some("value".into()),
+            Some(cached),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(changed_path.points.is_empty());
+        assert_eq!(changed_path.skipped, 500);
+        assert!(matches!(
+            load_chart_cached(
+                core.clone(),
+                connection,
+                topic,
+                None,
+                None,
+                Arc::new(AtomicBool::new(true))
+            )
+            .await,
+            Err(CoreError::Stopped)
+        ));
+        core.shutdown().await.unwrap();
+        {
+            let mut archive = Repository::open(dir.join("history.sqlite")).unwrap();
+            archive
+                .prune(RetentionPolicy {
+                    max_logical_bytes: None,
+                    max_messages: Some(2),
+                    before: None,
+                    max_tombstones: 10,
+                })
+                .unwrap();
+        }
+        let reopened = CoreHandle::open(dir.clone()).unwrap();
+        let snapshot = reopened
+            .snapshot(Some(connection), None, String::new())
+            .await
+            .unwrap();
+        let topic = snapshot
+            .topics
+            .iter()
+            .find(|row| row.name == "sensor/value")
+            .unwrap()
+            .id;
+        let chart = load_chart(reopened.clone(), connection, topic, None)
+            .await
+            .unwrap();
+        assert!(!chart.truncated);
+        assert_eq!(chart.skipped, 2);
+        assert!(chart.points.is_empty());
+        reopened.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

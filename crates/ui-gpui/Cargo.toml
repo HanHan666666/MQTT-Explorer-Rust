@@ -12,3 +12,8 @@ bytes.workspace = true
 serde_json.workspace = true
 base64 = "0.22"
 chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+archive-sqlite = { path = "../archive-sqlite" }
+tokio.workspace = true
+uuid.workspace = true

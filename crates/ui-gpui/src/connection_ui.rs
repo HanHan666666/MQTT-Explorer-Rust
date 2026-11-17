@@ -45,8 +45,8 @@ impl Explorer {
         let tls = self.transport % 2 == 1;
         let can_subscribe = self.editor_subscriptions_loaded && !self.editor_saving;
         let subscriptions = self.editor_subscriptions.clone();
-        let width = window.viewport_size().width.min(px(850.));
-        let height = window.viewport_size().height.min(px(440.));
+        let width = window.viewport_size().width.min(ui_px(850., cx));
+        let height = window.viewport_size().height.min(ui_px(440., cx));
         let yellow = rgb(0xffc107);
         let muted = cx.theme().muted_foreground;
         let background = cx.theme().background;
@@ -55,7 +55,7 @@ impl Explorer {
         let border = cx.theme().border;
 
         let sidebar = div()
-            .w(px(190.))
+            .w(ui_px(190., cx))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -65,7 +65,7 @@ impl Explorer {
             .border_color(border)
             .child(
                 div()
-                    .h(px(64.))
+                    .h(ui_px(64., cx))
                     .px_4()
                     .flex()
                     .items_center()
@@ -78,21 +78,21 @@ impl Explorer {
                             .role(Role::Button)
                             .aria_label("Add connection")
                             .cursor_pointer()
-                            .size(px(32.))
+                            .size(ui_px(32., cx))
                             .rounded_full()
                             .bg(yellow)
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_color(rgb(0x222222))
-                            .text_size(px(25.))
+                            .text_size(ui_px(25., cx))
                             .child("+")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.edit(false, window, cx);
                                 this.editor_page = 0;
                             })),
                     )
-                    .child(div().text_size(px(16.)).child("Connections")),
+                    .child(div().text_size(ui_px(16., cx)).child("Connections")),
             )
             .child(
                 div()
@@ -122,10 +122,15 @@ impl Explorer {
                                 this.edit(true, window, cx);
                                 this.editor_page = 0;
                             }))
-                            .child(div().text_size(px(14.)).truncate().child(profile.name))
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(ui_px(14., cx))
+                                    .truncate()
+                                    .child(profile.name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_px(10., cx))
                                     .text_color(muted)
                                     .truncate()
                                     .child(address),
@@ -134,13 +139,13 @@ impl Explorer {
             );
 
         let header = div()
-            .h(px(64.))
+            .h(ui_px(64., cx))
             .flex_shrink_0()
             .px_6()
             .flex()
             .items_center()
             .gap_8()
-            .child(div().text_size(px(20.)).child("MQTT Connection"))
+            .child(div().text_size(ui_px(20., cx)).child("MQTT Connection"))
             .child(
                 div()
                     .text_xs()
@@ -216,7 +221,7 @@ impl Explorer {
                     .child(
                         div()
                             .id("modal-saved-subscriptions")
-                            .h(px(180.))
+                            .h(ui_px(180., cx))
                             .overflow_y_scroll()
                             .bg(surface)
                             .when(!can_subscribe, |d| {
@@ -406,7 +411,7 @@ impl Explorer {
                         .child(div().flex_1().child(field("Name", &self.fields.name)))
                         .child(
                             div()
-                                .w(px(195.))
+                                .w(ui_px(195., cx))
                                 .flex()
                                 .flex_col()
                                 .items_center()
@@ -428,7 +433,7 @@ impl Explorer {
                         )
                         .child(
                             div()
-                                .w(px(130.))
+                                .w(ui_px(130., cx))
                                 .flex()
                                 .flex_col()
                                 .items_center()
@@ -470,7 +475,7 @@ impl Explorer {
                         .gap_5()
                         .child(
                             div()
-                                .w(px(85.))
+                                .w(ui_px(85., cx))
                                 .flex()
                                 .flex_col()
                                 .child(div().text_xs().text_color(muted).child("Protocol"))
@@ -501,7 +506,11 @@ impl Explorer {
                             &self.fields.host,
                         ))
                         .when(self.transport < 2, |d| {
-                            d.child(div().w(px(140.)).child(field("Port", &self.fields.port)))
+                            d.child(
+                                div()
+                                    .w(ui_px(140., cx))
+                                    .child(field("Port", &self.fields.port)),
+                            )
                         }),
                 )
                 .child(
@@ -530,7 +539,7 @@ impl Explorer {
         };
 
         let footer = div()
-            .h(px(62.))
+            .h(ui_px(62., cx))
             .flex_shrink_0()
             .px_6()
             .flex()
@@ -539,8 +548,8 @@ impl Explorer {
             .when(self.editor_page == 0, |d| {
                 d.child(
                     Button::new("modal-delete")
-                        .w(px(112.))
-                        .h(px(36.))
+                        .w(ui_px(112., cx))
+                        .h(ui_px(36., cx))
                         .label("DELETE")
                         .icon(IconName::Trash)
                         .disabled(
@@ -556,8 +565,8 @@ impl Explorer {
                 )
                 .child(
                     Button::new("modal-advanced")
-                        .w(px(136.))
-                        .h(px(36.))
+                        .w(ui_px(136., cx))
+                        .h(ui_px(36., cx))
                         .label("ADVANCED")
                         .icon(IconName::Settings)
                         .disabled(self.editor_saving || self.connecting_profile.is_some())
@@ -569,8 +578,8 @@ impl Explorer {
                 .child(div().flex_1())
                 .child(
                     Button::new("modal-save")
-                        .w(px(94.))
-                        .h(px(36.))
+                        .w(ui_px(94., cx))
+                        .h(ui_px(36., cx))
                         .label("SAVE")
                         .icon(IconName::Save)
                         .disabled(self.editor_saving || self.connecting_profile.is_some())
@@ -584,8 +593,8 @@ impl Explorer {
                 .child(
                     Button::new("modal-connect")
                         .primary()
-                        .w(px(128.))
-                        .h(px(36.))
+                        .w(ui_px(128., cx))
+                        .h(ui_px(36., cx))
                         .label(if self.connecting_profile.is_some() {
                             "CANCEL"
                         } else if self.editor_saving {
@@ -639,7 +648,7 @@ impl Explorer {
                     .w(width)
                     .h(height)
                     .flex()
-                    .rounded(px(4.))
+                    .rounded(ui_px(4., cx))
                     .bg(background)
                     .text_color(foreground)
                     .shadow_lg()
@@ -682,7 +691,7 @@ impl Explorer {
                                 d.child(
                                     div()
                                         .px_6()
-                                        .h(px(28.))
+                                        .h(ui_px(28., cx))
                                         .flex_shrink_0()
                                         .text_xs()
                                         .text_color(rgb(0xc0392b))

@@ -246,7 +246,17 @@ async fn visual_settings_keep_existing_session() {
     let mut settings = core.settings().await.unwrap();
     settings.topic_order = TopicOrder::Alphabetical;
     settings.auto_expand_limit = 4;
-    core.set_settings(settings).await.unwrap();
+    settings.saved_charts.push(app_core::config::SavedChart {
+        connection_id: profile.id,
+        topic: "sensors/temp".into(),
+        path: None,
+        interpolation: Default::default(),
+        color: None,
+        y_min: None,
+        y_max: None,
+        width: Default::default(),
+    });
+    core.set_settings(settings.clone()).await.unwrap();
     let snapshot = core
         .snapshot(Some(profile.id), None, String::new())
         .await
@@ -262,6 +272,90 @@ async fn visual_settings_keep_existing_session() {
         Ok(()) | Err(app_core::CoreError::Connection)
     ));
     core.shutdown().await.unwrap();
+    let reopened = CoreHandle::open(path.clone()).unwrap();
+    assert_eq!(
+        reopened.settings().await.unwrap().saved_charts,
+        settings.saved_charts
+    );
+    reopened.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn deleting_profile_updates_worker_settings_and_stays_deleted_after_resave() {
+    let path = temp_path();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let deleted = profile();
+    let retained = profile();
+    core.upsert_profile_with_password(deleted.clone(), None)
+        .await
+        .unwrap();
+    core.upsert_profile_with_password(retained.clone(), None)
+        .await
+        .unwrap();
+    let chart = |connection_id| app_core::config::SavedChart {
+        connection_id,
+        topic: "sensor/value".into(),
+        path: None,
+        interpolation: Default::default(),
+        color: None,
+        y_min: None,
+        y_max: None,
+        width: Default::default(),
+    };
+    let mut settings = core.settings().await.unwrap();
+    settings.saved_charts = vec![chart(deleted.id), chart(retained.id)];
+    core.set_settings(settings).await.unwrap();
+    core.delete_profile(deleted.id).await.unwrap();
+    let filtered = core.settings().await.unwrap();
+    assert_eq!(filtered.saved_charts, vec![chart(retained.id)]);
+    core.set_settings(filtered.clone()).await.unwrap();
+    core.shutdown().await.unwrap();
+    let reopened = CoreHandle::open(path.clone()).unwrap();
+    assert_eq!(reopened.settings().await.unwrap(), filtered);
+    assert_eq!(reopened.profiles().await.unwrap(), vec![retained]);
+    reopened.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn stale_settings_save_referencing_deleted_profile_is_rejected_atomically() {
+    let path = temp_path();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let deleted = profile();
+    let retained = profile();
+    core.upsert_profile_with_password(deleted.clone(), None)
+        .await
+        .unwrap();
+    core.upsert_profile_with_password(retained.clone(), None)
+        .await
+        .unwrap();
+    let chart = app_core::config::SavedChart {
+        connection_id: deleted.id,
+        topic: "sensor/value".into(),
+        path: None,
+        interpolation: Default::default(),
+        color: None,
+        y_min: None,
+        y_max: None,
+        width: Default::default(),
+    };
+    let mut settings = core.settings().await.unwrap();
+    settings.saved_charts = vec![chart];
+    core.set_settings(settings.clone()).await.unwrap();
+    core.delete_profile(deleted.id).await.unwrap();
+    let filtered = core.settings().await.unwrap();
+    assert!(filtered.saved_charts.is_empty());
+    assert!(matches!(
+        core.set_settings(settings).await,
+        Err(app_core::CoreError::Configuration)
+    ));
+    assert_eq!(core.settings().await.unwrap(), filtered);
+    assert_eq!(core.profiles().await.unwrap(), vec![retained]);
+    core.shutdown().await.unwrap();
+    let reopened = CoreHandle::open(path.clone()).unwrap();
+    assert!(reopened.settings().await.unwrap().saved_charts.is_empty());
+    reopened.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(path);
 }
 
@@ -296,6 +390,15 @@ async fn leading_empty_level_is_browsable_after_restore() {
     core.upsert_profile_with_password(profile.clone(), None)
         .await
         .unwrap();
+    let resolved = core
+        .topic_id(profile.id, TopicName::new("/sensors/temp").unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        core.topic_id(profile.id, TopicName::new("missing/topic").unwrap())
+            .await,
+        Err(app_core::CoreError::NotFound)
+    ));
     let snapshot = core
         .snapshot(Some(profile.id), None, String::new())
         .await
@@ -336,6 +439,7 @@ async fn leading_empty_level_is_browsable_after_restore() {
         .iter()
         .find(|row| row.name == "/sensors/temp")
         .unwrap();
+    assert_eq!(leaf.id, resolved);
     assert_eq!(leaf.count, 1);
     let selected = core
         .snapshot(Some(profile.id), Some(leaf.id), String::new())

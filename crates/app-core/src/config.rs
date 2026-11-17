@@ -1,5 +1,7 @@
 //! Blocking configuration and credential interfaces. Keep calls off UI and async worker threads.
-use domain::{ConnectionId, ConnectionProfile, CredentialReference, Subscription, Transport};
+use domain::{
+    ConnectionId, ConnectionProfile, CredentialReference, Subscription, TopicName, Transport,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -91,13 +93,41 @@ pub enum TimeFormat {
     ISO8601,
     UtcEpoch,
 }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ChartInterpolation {
+    #[default]
+    Curve,
+    Linear,
+    Basis,
+    StepBefore,
+    StepAfter,
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ChartWidth {
+    #[default]
+    Auto,
+    Big,
+    Medium,
+    Small,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedChart {
+    pub connection_id: ConnectionId,
+    pub topic: String,
+    pub path: Option<String>,
+    pub interpolation: ChartInterpolation,
+    pub color: Option<u32>,
+    pub y_min: Option<f64>,
+    pub y_max: Option<f64>,
+    pub width: ChartWidth,
+}
 fn default_auto_expand_limit() -> u32 {
     2
 }
 fn default_show_activity() -> bool {
     true
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub hot_bytes: u64,
     pub archive_bytes: u64,
@@ -115,6 +145,8 @@ pub struct AppSettings {
     pub quick_preview: bool,
     #[serde(default)]
     pub time_format: TimeFormat,
+    #[serde(default)]
+    pub saved_charts: Vec<SavedChart>,
 }
 impl Default for AppSettings {
     fn default() -> Self {
@@ -130,11 +162,29 @@ impl Default for AppSettings {
             show_activity: default_show_activity(),
             quick_preview: false,
             time_format: TimeFormat::default(),
+            saved_charts: Vec::new(),
         }
     }
 }
 impl AppSettings {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.saved_charts.len() > 64 {
+            return Err(ConfigError::Settings("too many saved charts"));
+        }
+        for chart in &self.saved_charts {
+            if TopicName::new(chart.topic.clone()).is_err()
+                || chart.path.as_ref().is_some_and(|path| path.len() > 512)
+                || chart.color.is_some_and(|color| color > 0xFF_FFFF)
+                || chart.y_min.is_some_and(|v| !v.is_finite())
+                || chart.y_max.is_some_and(|v| !v.is_finite())
+                || chart
+                    .y_min
+                    .zip(chart.y_max)
+                    .is_some_and(|(min, max)| min >= max)
+            {
+                return Err(ConfigError::Settings("invalid saved chart"));
+            }
+        }
         if self.auto_expand_limit > 1_000_000 {
             return Err(ConfigError::Settings("auto expand limit out of range"));
         }
@@ -270,10 +320,29 @@ impl ConfigStore {
         Ok(profiles)
     }
     pub fn delete_profile(&mut self, id: ConnectionId) -> Result<bool, ConfigError> {
-        Ok(self
-            .connection
-            .execute("DELETE FROM profiles WHERE id=?1", [id.0.to_string()])?
-            != 0)
+        let tx = self.connection.transaction()?;
+        let deleted = tx.execute("DELETE FROM profiles WHERE id=?1", [id.0.to_string()])? != 0;
+        if deleted {
+            let json: Option<String> = tx
+                .query_row("SELECT json FROM settings WHERE id=1", [], |row| row.get(0))
+                .optional()?;
+            if let Some(json) = json {
+                let mut settings: AppSettings = bounded_parse(&json)?;
+                settings.validate()?;
+                let previous_len = settings.saved_charts.len();
+                settings
+                    .saved_charts
+                    .retain(|chart| chart.connection_id != id);
+                if settings.saved_charts.len() != previous_len {
+                    tx.execute(
+                        "UPDATE settings SET json=?1 WHERE id=1",
+                        [bounded_json(&settings)?],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
     pub fn set_subscriptions(
         &mut self,
@@ -551,6 +620,119 @@ mod tests {
         };
         store.set_settings(&zero).unwrap();
         assert_eq!(store.settings().unwrap(), zero);
+    }
+    #[test]
+    fn saved_charts_round_trip_and_validation_preserves_previous_settings() {
+        let mut store = ConfigStore::open(":memory:").unwrap();
+        let chart = SavedChart {
+            connection_id: ConnectionId::new(),
+            topic: "sensors/temperature".into(),
+            path: Some("reading.value".into()),
+            interpolation: ChartInterpolation::StepAfter,
+            color: Some(0x12_3456),
+            y_min: Some(-10.0),
+            y_max: Some(100.0),
+            width: ChartWidth::Medium,
+        };
+        let mut settings = AppSettings {
+            saved_charts: vec![chart.clone()],
+            ..Default::default()
+        };
+        store.set_settings(&settings).unwrap();
+        assert_eq!(store.settings().unwrap(), settings);
+        for invalid in [
+            SavedChart {
+                topic: "bad/+".into(),
+                ..chart.clone()
+            },
+            SavedChart {
+                path: Some("x".repeat(513)),
+                ..chart.clone()
+            },
+            SavedChart {
+                color: Some(0x100_0000),
+                ..chart.clone()
+            },
+            SavedChart {
+                y_min: Some(f64::NAN),
+                ..chart.clone()
+            },
+            SavedChart {
+                y_min: Some(100.0),
+                ..chart.clone()
+            },
+        ] {
+            settings.saved_charts = vec![invalid];
+            assert!(matches!(
+                store.set_settings(&settings),
+                Err(ConfigError::Settings(_))
+            ));
+            assert_eq!(store.settings().unwrap().saved_charts, vec![chart.clone()]);
+        }
+        settings.saved_charts = vec![chart.clone(); 65];
+        assert!(matches!(
+            store.set_settings(&settings),
+            Err(ConfigError::Settings(_))
+        ));
+        assert_eq!(store.settings().unwrap().saved_charts, vec![chart]);
+    }
+    #[test]
+    fn deleting_profile_atomically_removes_only_its_saved_charts_after_reopen() {
+        let path =
+            std::env::temp_dir().join(format!("mqtt-config-charts-{}.db", uuid::Uuid::new_v4()));
+        let deleted = profile();
+        let retained = profile();
+        let chart = |connection_id| SavedChart {
+            connection_id,
+            topic: "sensor/value".into(),
+            path: None,
+            interpolation: ChartInterpolation::Curve,
+            color: None,
+            y_min: None,
+            y_max: None,
+            width: ChartWidth::Auto,
+        };
+        {
+            let mut store = ConfigStore::open(&path).unwrap();
+            store.upsert_profile(&deleted).unwrap();
+            store.upsert_profile(&retained).unwrap();
+            let settings = AppSettings {
+                saved_charts: vec![chart(deleted.id), chart(retained.id), chart(deleted.id)],
+                ..Default::default()
+            };
+            store.set_settings(&settings).unwrap();
+            assert!(!store.delete_profile(ConnectionId::new()).unwrap());
+            assert_eq!(store.settings().unwrap(), settings);
+            assert!(store.delete_profile(deleted.id).unwrap());
+        }
+        {
+            let store = ConfigStore::open(&path).unwrap();
+            assert!(store.profile(deleted.id).unwrap().is_none());
+            assert_eq!(store.profile(retained.id).unwrap(), Some(retained.clone()));
+            assert_eq!(
+                store.settings().unwrap().saved_charts,
+                vec![chart(retained.id)]
+            );
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn invalid_settings_roll_back_profile_deletion() {
+        let mut store = ConfigStore::open(":memory:").unwrap();
+        let p = profile();
+        store.upsert_profile(&p).unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO settings(id,json) VALUES (1,?1)",
+                ["invalid json"],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.delete_profile(p.id),
+            Err(ConfigError::Data(_))
+        ));
+        assert_eq!(store.profile(p.id).unwrap(), Some(p));
     }
     #[test]
     fn will_payload_limit_is_enforced_before_saving() {

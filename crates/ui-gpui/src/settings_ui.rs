@@ -38,7 +38,7 @@ impl Explorer {
         let selected_time = settings.time_format;
 
         div()
-            .w(px(300.))
+            .w(ui_px(300., cx))
             .h_full()
             .flex()
             .flex_col()
@@ -48,7 +48,7 @@ impl Explorer {
             .border_color(border)
             .child(
                 div()
-                    .h(px(64.))
+                    .h(ui_px(64., cx))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -87,7 +87,7 @@ impl Explorer {
                                     .child("Auto Expand"),
                             )
                             .child(
-                                div().w(px(150.)).border_b_1().border_color(muted).child(
+                                div().w(ui_px(150., cx)).border_b_1().border_color(muted).child(
                                     Button::new("auto-expand")
                                         .disabled(self.preferences_pending)
                                         .ghost()
@@ -96,10 +96,10 @@ impl Explorer {
                                             .child(auto_expand)
                                             .child("▾"))
                                         .accessibility_label("Auto Expand")
-                                        .dropdown_menu(move |menu, _, _| {
+                                        .dropdown_menu(move |menu, _, cx| {
                                             [("Collapsed", 0), ("≤ 2 topics", 2), ("≤ 5 topics", 5),
                                              ("≤ 15 topics", 15), ("≤ 30 topics", 30), ("All", 1_000_000)]
-                                                .into_iter().fold(menu.min_w(px(150.)), |menu, (label, value)| {
+                                                .into_iter().fold(menu.min_w(ui_px(150., cx)), |menu, (label, value)| {
                                                     let view = auto_view.clone();
                                                     menu.item(PopupMenuItem::new(label).checked(selected_auto == value)
                                                         .on_click(move |_, _, cx| {
@@ -128,7 +128,7 @@ impl Explorer {
                                     .child("Topic Order"),
                             )
                             .child(
-                                div().w(px(150.)).border_b_1().border_color(muted).child(
+                                div().w(ui_px(150., cx)).border_b_1().border_color(muted).child(
                                     Button::new("topic-order")
                                         .disabled(self.preferences_pending)
                                         .ghost()
@@ -137,10 +137,10 @@ impl Explorer {
                                             .child(topic_order)
                                             .child("▾"))
                                         .accessibility_label("Topic Order")
-                                        .dropdown_menu(move |menu, _, _| {
+                                        .dropdown_menu(move |menu, _, cx| {
                                             [("default", TopicOrder::Default), ("a-z", TopicOrder::Alphabetical),
                                              ("messages", TopicOrder::Messages), ("topics", TopicOrder::Topics)]
-                                                .into_iter().fold(menu.min_w(px(150.)), |menu, (label, value)| {
+                                                .into_iter().fold(menu.min_w(ui_px(150., cx)), |menu, (label, value)| {
                                                     let view = order_view.clone();
                                                     menu.item(PopupMenuItem::new(label).checked(selected_order == value)
                                                         .on_click(move |_, _, cx| {
@@ -169,7 +169,7 @@ impl Explorer {
                                     .child("Time Locale"),
                             )
                             .child(
-                                div().w(px(150.)).border_b_1().border_color(muted).child(
+                                div().w(ui_px(150., cx)).border_b_1().border_color(muted).child(
                                     Button::new("time-locale")
                                         .disabled(self.preferences_pending)
                                         .ghost()
@@ -178,10 +178,10 @@ impl Explorer {
                                             .child(time_format)
                                             .child("▾"))
                                         .accessibility_label("Time Locale")
-                                        .dropdown_menu(move |menu, _, _| {
+                                        .dropdown_menu(move |menu, _, cx| {
                                             [("English", TimeFormat::English), ("ISO 8601", TimeFormat::ISO8601),
                                              ("UTC epoch", TimeFormat::UtcEpoch)]
-                                                .into_iter().fold(menu.min_w(px(150.)), |menu, (label, value)| {
+                                                .into_iter().fold(menu.min_w(ui_px(150., cx)), |menu, (label, value)| {
                                                     let view = time_view.clone();
                                                     menu.item(PopupMenuItem::new(label).checked(selected_time == value)
                                                         .on_click(move |_, _, cx| {
@@ -269,6 +269,11 @@ impl Explorer {
                                         }
                                     })),
                             ),
+                    )
+                    .child(
+                        div().border_t_1().border_color(border).p_2().flex().flex_col().gap_1()
+                            .child(Button::new("reset-pane-sizes").ghost().label("Reset pane sizes").on_click(cx.listener(|this,_,_,cx|{this.split_fraction=0.6;this.chart_fraction=0.42;cx.notify();})))
+                            .child(Button::new("clear-local-history").ghost().label("Clear connection history").disabled(self.selected_connection.is_none()).on_click(cx.listener(|this,_,window,cx|this.confirm_clear(false,window,cx))))
                     )
                     .child(
                         div().border_t_1().border_color(border).px_2().pt_2().child(
