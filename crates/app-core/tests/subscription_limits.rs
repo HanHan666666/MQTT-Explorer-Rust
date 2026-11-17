@@ -26,6 +26,7 @@ fn subscription_limit_preserves_saved_filters() {
         keep_alive_seconds: 30,
         clean_start: true,
         session_expiry_seconds: None,
+        will: None,
     };
     let subscriptions: Vec<_> = (0..1_000)
         .map(|i| Subscription {
@@ -51,6 +52,11 @@ fn subscription_limit_preserves_saved_filters() {
     }
     let core = CoreHandle::open(dir.clone()).unwrap();
     futures_lite::future::block_on(async {
+        assert_eq!(core.subscriptions(profile.id).await.unwrap().len(), 1_000);
+        assert!(matches!(
+            core.subscriptions(ConnectionId::new()).await,
+            Err(CoreError::NotFound)
+        ));
         assert!(matches!(
             core.subscribe(profile.id, extra.filter, extra.qos).await,
             Err(CoreError::Configuration)
@@ -63,11 +69,33 @@ fn subscription_limit_preserves_saved_filters() {
         )
         .await
         .unwrap();
+        let saved = core.subscriptions(profile.id).await.unwrap();
+        assert!(
+            saved
+                .iter()
+                .any(|s| { s.filter == subscriptions[0].filter && s.qos == QoS::AtLeastOnce })
+        );
+        core.unsubscribe(profile.id, subscriptions[1].filter.clone())
+            .await
+            .unwrap();
+        core.shutdown().await.unwrap();
+    });
+    // A fresh worker reads the desired filters from configuration while offline.
+    let core = CoreHandle::open(dir.clone()).unwrap();
+    futures_lite::future::block_on(async {
+        let saved = core.subscriptions(profile.id).await.unwrap();
+        assert_eq!(saved.len(), 999);
+        assert!(
+            saved
+                .iter()
+                .any(|s| { s.filter == subscriptions[0].filter && s.qos == QoS::AtLeastOnce })
+        );
+        assert!(!saved.iter().any(|s| s.filter == subscriptions[1].filter));
         core.shutdown().await.unwrap();
     });
     let store = ConfigStore::open(dir.join("config.sqlite")).unwrap();
     let saved = store.subscriptions(profile.id).unwrap();
-    assert_eq!(saved.len(), 1_000);
+    assert_eq!(saved.len(), 999);
     assert!(
         saved
             .iter()

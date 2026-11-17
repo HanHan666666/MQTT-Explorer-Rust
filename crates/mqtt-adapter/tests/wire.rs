@@ -105,6 +105,7 @@ async fn exercise(protocol: Protocol) {
         manual_ack: true,
         clean_start: true,
         session_expiry_seconds: None,
+        will: None,
     })
     .unwrap();
     let (events, mut incoming) = mpsc::channel(16);
@@ -201,6 +202,7 @@ async fn mqtt5_properties_round_trip_on_wire() {
             manual_ack: true,
             clean_start: true,
             session_expiry_seconds: None,
+            will: None,
         })
         .unwrap();
         let (tx, mut rx) = mpsc::channel(1);
@@ -298,6 +300,7 @@ async fn qos2_manual_ack_delays_pubrec_until_application_approval() {
                 manual_ack: true,
                 clean_start: true,
                 session_expiry_seconds: None,
+                will: None,
             })
             .unwrap();
             let (events, mut rx) = mpsc::channel(1);
@@ -364,6 +367,7 @@ async fn bounded_request_queue_waits_until_driver_polls() {
                 manual_ack: true,
                 clean_start: true,
                 session_expiry_seconds: None,
+                will: None,
             })
             .unwrap();
             // With the driver paused, one request occupies the only slot.
@@ -435,6 +439,7 @@ async fn rejects_acknowledgement_from_another_session() {
                 manual_ack: true,
                 clean_start: true,
                 session_expiry_seconds: None,
+                will: None,
             };
             let (_client, mut driver) = build(opts()).unwrap();
             let (other, _other_driver) = build(opts()).unwrap();
@@ -472,6 +477,7 @@ async fn packet_limit_rejects_outbound_overhead() {
             manual_ack: false,
             clean_start: true,
             session_expiry_seconds: None,
+            will: None,
         })
         .unwrap();
         assert!(matches!(
@@ -547,6 +553,7 @@ async fn receives_binary_payload_above_default_limit() {
                 manual_ack: false,
                 clean_start: true,
                 session_expiry_seconds: None,
+                will: None,
             })
             .unwrap();
             loop {
@@ -608,6 +615,7 @@ async fn rejects_oversized_incoming_packet() {
                 manual_ack: false,
                 clean_start: true,
                 session_expiry_seconds: None,
+                will: None,
             })
             .unwrap();
             loop {
@@ -642,6 +650,7 @@ fn constructs_transports_and_rejects_mismatched_websocket_schemes() {
             manual_ack: false,
             clean_start: true,
             session_expiry_seconds: None,
+            will: None,
         };
         // Construction checks routing and URL types only. Placeholder PEM is
         // not evidence of a TLS handshake or certificate validation.
@@ -684,4 +693,59 @@ fn constructs_transports_and_rejects_mismatched_websocket_schemes() {
             .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn last_will_is_encoded_in_connect_for_both_protocols() {
+    timeout(Duration::from_secs(10), async {
+        for protocol in [Protocol::V311, Protocol::V5] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let broker = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (header, data) = packet(&mut stream).await;
+                assert_eq!(header, 0x10);
+                assert_eq!(data[6], if protocol == Protocol::V5 { 5 } else { 4 });
+                assert_eq!(data[7] & 0x3c, 0x2c); // Will, QoS 1, retained.
+                let mut expected = vec![];
+                if protocol == Protocol::V5 {
+                    expected.push(0);
+                } // Will properties.
+                expected.extend_from_slice(&[
+                    0, 6, b's', b't', b'a', b't', b'u', b's', 0, 3, b'b', b'y', b'e',
+                ]);
+                assert!(data.ends_with(&expected));
+            });
+            let (_client, mut driver) = build(Options {
+                protocol,
+                client_id: "will-test".into(),
+                transport: Transport::Tcp {
+                    host: "127.0.0.1".into(),
+                    port,
+                },
+                credentials: None,
+                proxy: None,
+                keep_alive_seconds: 30,
+                capacity: NonZeroUsize::new(2).unwrap(),
+                max_packet_bytes: NonZeroUsize::new(4096).unwrap(),
+                manual_ack: false,
+                clean_start: true,
+                session_expiry_seconds: None,
+                will: Some(mqtt_adapter::Will {
+                    topic: "status".into(),
+                    payload: Bytes::from_static(b"bye"),
+                    qos: QoS::AtLeastOnce,
+                    retain: true,
+                }),
+            })
+            .unwrap();
+            let poller = tokio::spawn(async move {
+                let _ = driver.poll().await;
+            });
+            broker.await.unwrap();
+            poller.abort();
+        }
+    })
+    .await
+    .unwrap();
 }

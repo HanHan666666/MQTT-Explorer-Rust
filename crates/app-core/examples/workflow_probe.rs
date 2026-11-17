@@ -56,6 +56,7 @@ async fn run(
         keep_alive_seconds: 30,
         clean_start: true,
         session_expiry_seconds: None,
+        will: None,
     };
     // Open databases off the caller runtime, just as desktop startup must.
     let dir = path.clone();

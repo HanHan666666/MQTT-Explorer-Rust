@@ -2,9 +2,9 @@
 
 A native desktop MQTT explorer for Windows, macOS and Linux, built in Rust. This repository is an independent implementation; no source code or artwork from the original MQTT Explorer is included.
 
-**Development status: functional alpha.** The desktop connects to brokers through the application core, browses topics and message history, inspects payloads, publishes text and exports history. The implementation and its platform validation are incomplete; it has not met the full v1 acceptance gates. See the [desktop guide](docs/UI.md) and [validation status](docs/VALIDATION.md) for capabilities, evidence and known limits.
+**Development status: functional alpha.** The desktop connects to brokers through the application core, browses topics and message history, inspects payloads and properties, publishes UTF-8, Hex or Base64 input, configures text Last Wills and exports history. The implementation and its platform validation are incomplete; it has not met the full v1 acceptance gates. See the [desktop guide](docs/UI.md) and [validation status](docs/VALIDATION.md) for capabilities, evidence and known limits.
 
-On 2026-11-16, the current Windows workspace passed 58 tests, formatting, Clippy and native startup checks; the current release binary also passed a startup smoke test. An experimental [Windows portable archive](dist/mqtt-explorer-next-0.1.0-windows-portable.zip) was assembled for local evaluation. Linux workspace tests passed on an earlier snapshot; the current desktop passed Linux checks, Clippy, linking and headless startup. Installer, upgrade and full platform acceptance remain open.
+On 2026-11-16, the Windows workspace passed 65 tests and Clippy on the feature snapshot. Formatting and native startup checks, a Windows release build and Linux checks, linking and headless startup passed on earlier snapshots. An experimental [Windows portable archive](dist/mqtt-explorer-next-0.1.0-windows-portable.zip) was assembled for local evaluation; it predates Will, publish properties and binary input support. An updated release build and archive, installer and upgrade tests, and full platform acceptance remain open.
 
 ## Prerequisites
 

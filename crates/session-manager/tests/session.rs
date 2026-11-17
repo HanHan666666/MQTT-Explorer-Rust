@@ -42,6 +42,7 @@ fn profile(port: u16) -> ConnectionProfile {
         keep_alive_seconds: 30,
         clean_start: true,
         session_expiry_seconds: None,
+        will: None,
     }
 }
 fn limits() -> Limits {
@@ -111,7 +112,9 @@ async fn reconnect_resubscribes_and_ack_waits_for_acceptance() {
         first_rx.recv().await.unwrap();
         message.acknowledge().await.unwrap();
         broker.await.unwrap();
-        manager.stop(id).await.unwrap();
+        // The mock broker has closed its socket; shutdown may race with backoff.
+        let result = manager.stop(id).await;
+        assert!(result.is_ok() || matches!(result, Err(session_manager::Error::DisconnectFailed)));
         assert_eq!(handle.status.borrow().state, State::Stopped);
     })
     .await
@@ -172,6 +175,8 @@ async fn mqtt5_properties_reach_session_consumer() {
                 .await
                 .unwrap();
             let _ = done_rx.await;
+            // Keep the mock connection alive until the client sends DISCONNECT.
+            assert_eq!(packet(&mut stream).await.0, 0xe0);
         });
         let mut p = profile(port);
         p.protocol = ProtocolVersion::V5;
@@ -198,8 +203,98 @@ async fn mqtt5_properties_reach_session_consumer() {
         assert_eq!(handle.status.borrow().reconnects, 0);
         msg.acknowledge().await.unwrap();
         done.send(()).unwrap();
-        broker.await.unwrap();
         manager.stop(id).await.unwrap();
+        broker.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn profile_will_reaches_connect_and_oversize_is_rejected() {
+    timeout(Duration::from_secs(10), async {
+        for protocol in [ProtocolVersion::V311, ProtocolVersion::V5] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut p = profile(listener.local_addr().unwrap().port());
+            p.protocol = protocol;
+            p.will = Some(domain::WillConfig {
+                topic: domain::TopicName::new("status").unwrap(),
+                payload: "offline".into(),
+                qos: QoS::ExactlyOnce,
+                retain: true,
+            });
+            let mut too_large = p.clone();
+            too_large.will.as_mut().unwrap().payload = "x".repeat(16 * 1024 + 1);
+            let mut manager = SessionManager::new(NonZeroUsize::new(1).unwrap());
+            assert!(
+                manager
+                    .start(too_large, SecretConnectOptions::default(), limits(), vec![])
+                    .is_err()
+            );
+            let id = p.id;
+            let (mut handle, _rx) = manager
+                .start(p, SecretConnectOptions::default(), limits(), vec![])
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (header, data) = packet(&mut stream).await;
+            assert_eq!(header, 0x10);
+            assert_eq!(data[7] & 0x3c, 0x34);
+            assert!(data.ends_with(b"\0\x06status\0\x07offline"));
+            stream
+                .write_all(if protocol == ProtocolVersion::V5 {
+                    &[0x20, 3, 0, 0, 0][..]
+                } else {
+                    &[0x20, 2, 0, 0][..]
+                })
+                .await
+                .unwrap();
+            while handle.status.borrow().state != State::Connected {
+                handle.status.changed().await.unwrap();
+            }
+            let stop = tokio::spawn(async move { manager.stop(id).await });
+            assert_eq!(packet(&mut stream).await.0, 0xe0);
+            stop.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stop_waits_for_graceful_disconnect_packet() {
+    timeout(Duration::from_secs(10), async {
+        for protocol in [ProtocolVersion::V311, ProtocolVersion::V5] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut p = profile(listener.local_addr().unwrap().port());
+            p.protocol = protocol;
+            p.will = Some(domain::WillConfig {
+                topic: domain::TopicName::new("status").unwrap(),
+                payload: "offline".into(),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+            });
+            let id = p.id;
+            let mut manager = SessionManager::new(NonZeroUsize::new(1).unwrap());
+            let (mut handle, _rx) = manager
+                .start(p, SecretConnectOptions::default(), limits(), vec![])
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0x10);
+            stream
+                .write_all(if protocol == ProtocolVersion::V5 {
+                    &[0x20, 3, 0, 0, 0][..]
+                } else {
+                    &[0x20, 2, 0, 0][..]
+                })
+                .await
+                .unwrap();
+            while handle.status.borrow().state != State::Connected {
+                handle.status.changed().await.unwrap();
+            }
+            let stop = tokio::spawn(async move { manager.stop(id).await });
+            assert_eq!(packet(&mut stream).await.0, 0xe0);
+            stop.await.unwrap().unwrap();
+        }
     })
     .await
     .unwrap();

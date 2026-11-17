@@ -37,6 +37,13 @@ pub struct Proxy {
     pub credentials: Option<(String, String)>,
 }
 #[derive(Clone)]
+pub struct Will {
+    pub topic: String,
+    pub payload: Bytes,
+    pub qos: QoS,
+    pub retain: bool,
+}
+#[derive(Clone)]
 pub struct Options {
     pub protocol: Protocol,
     pub client_id: String,
@@ -50,6 +57,7 @@ pub struct Options {
     pub manual_ack: bool,
     pub clean_start: bool,
     pub session_expiry_seconds: Option<u32>,
+    pub will: Option<Will>,
 }
 #[derive(Debug, Error)]
 pub enum Error {
@@ -170,6 +178,12 @@ fn tls(t: &Tls) -> mqtt311::TlsConfiguration {
 }
 /// Constructs the clients without connecting to the broker.
 pub fn build(options: Options) -> Result<(Client, Driver), Error> {
+    if let Some(will) = &options.will
+        && (domain::TopicName::new(will.topic.clone()).is_err()
+            || will.payload.len() > u16::MAX as usize)
+    {
+        return Err(Error::Transport("invalid Will topic or payload".into()));
+    }
     let packet_limit = u32::try_from(options.max_packet_bytes.get())
         .map_err(|_| Error::Transport("packet limit exceeds u32".into()))?;
     let session = Arc::new(());
@@ -245,6 +259,14 @@ pub fn build(options: Options) -> Result<(Client, Driver), Error> {
                                                   n: u32,
                                                   o: &Options|
          -> Result<(), Error> {
+            if let Some(w) = &o.will {
+                m.set_last_will(mqtt311::LastWill::new(
+                    w.topic.clone(),
+                    w.payload.to_vec(),
+                    qos(w.qos),
+                    w.retain,
+                ));
+            }
             m.set_max_packet_size(n as usize, n as usize);
             m.try_set_clean_session(o.clean_start)
                 .map_err(|e| Error::Transport(e.to_string()))?;
@@ -257,6 +279,15 @@ pub fn build(options: Options) -> Result<(Client, Driver), Error> {
                                             n: u32,
                                             o: &Options|
          -> Result<(), Error> {
+            if let Some(w) = &o.will {
+                m.set_last_will(mqtt5::LastWill::new(
+                    w.topic.clone(),
+                    w.payload.to_vec(),
+                    qos(w.qos),
+                    w.retain,
+                    None,
+                ));
+            }
             m.set_max_packet_size(Some(n));
             m.set_clean_start(o.clean_start);
             m.set_session_expiry_interval(o.session_expiry_seconds);

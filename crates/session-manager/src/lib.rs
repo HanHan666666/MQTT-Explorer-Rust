@@ -99,6 +99,8 @@ pub enum Error {
     Request,
     #[error("acknowledgement could not be queued")]
     Acknowledgement,
+    #[error("graceful disconnect could not be confirmed")]
+    DisconnectFailed,
 }
 
 /// Payload budget is held until this envelope is dropped or acknowledged.
@@ -254,7 +256,7 @@ impl SessionHandle {
 }
 struct Entry {
     handle: SessionHandle,
-    task: JoinHandle<()>,
+    task: JoinHandle<Result<(), Error>>,
 }
 pub struct SessionManager {
     max: NonZeroUsize,
@@ -335,11 +337,15 @@ impl SessionManager {
         let entry = self.entries.remove(&id).ok_or(Error::Disconnected)?;
         entry.handle.stop();
         let mut task = entry.task;
-        if timeout(Duration::from_secs(5), &mut task).await.is_err() {
-            task.abort();
-            let _ = task.await;
+        match timeout(Duration::from_secs(5), &mut task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(Error::DisconnectFailed),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                Err(Error::DisconnectFailed)
+            }
         }
-        Ok(())
     }
 }
 impl Drop for SessionManager {
@@ -483,7 +489,20 @@ fn adapter_options(
             })
         })
         .transpose()?;
+    if profile
+        .will
+        .as_ref()
+        .is_some_and(|will| will.payload.len() > 16 * 1024)
+    {
+        return Err(Error::Unsupported("Will payload exceeds 16 KiB"));
+    }
     Ok(mqtt::Options {
+        will: profile.will.as_ref().map(|will| mqtt::Will {
+            topic: will.topic.as_str().to_owned(),
+            payload: Bytes::copy_from_slice(will.payload.as_bytes()),
+            qos: adapter_qos(will.qos),
+            retain: will.retain,
+        }),
         protocol: match profile.protocol {
             ProtocolVersion::V311 => mqtt::Protocol::V311,
             ProtocolVersion::V5 => mqtt::Protocol::V5,
@@ -518,9 +537,8 @@ struct DriveContext {
 async fn drive(
     mut driver: mqtt::Driver,
     client: mqtt::Client,
-    mut stop: watch::Receiver<bool>,
     context: DriveContext,
-) -> mqtt::Driver {
+) -> (mqtt::Driver, bool) {
     let DriveContext {
         budget,
         messages,
@@ -530,7 +548,7 @@ async fn drive(
         limits,
     } = context;
     loop {
-        let event = tokio::select! { _ = stop.changed() => break, event = driver.poll() => event };
+        let event = driver.poll().await;
         match event {
             Ok(mqtt::Event::Connected { session_present }) => {
                 status.send_modify(|s| {
@@ -546,6 +564,7 @@ async fn drive(
                     break;
                 }
             }
+            Ok(mqtt::Event::Disconnected) => return (driver, true),
             Ok(mqtt::Event::Subscribed { accepted: false }) => {
                 let _ = control.try_send(PollEvent::SubscriptionRejected);
             }
@@ -615,7 +634,7 @@ async fn drive(
             }
         }
     }
-    driver
+    (driver, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -631,12 +650,13 @@ async fn run(
     mut reset_rx: watch::Receiver<u64>,
     mut client: mqtt::Client,
     mut driver: mqtt::Driver,
-) {
+) -> Result<(), Error> {
     let mut subscriptions: BTreeMap<TopicFilter, QoS> =
         initial.into_iter().map(|s| (s.filter, s.qos)).collect();
     let budget = Arc::new(Semaphore::new(limits.payload_bytes.get()));
     let mut backoff = limits.retry_initial;
     let mut first = true;
+    let mut stop_result = Ok(());
     'session: loop {
         if *stop.borrow() {
             break;
@@ -646,11 +666,9 @@ async fn run(
             s.connection_attempts = s.connection_attempts.saturating_add(1);
         });
         let (control_tx, mut control_rx) = mpsc::channel(limits.commands.get());
-        let poll_stop = stop.clone();
         let mut poller = tokio::spawn(drive(
             driver,
             client.clone(),
-            poll_stop,
             DriveContext {
                 budget: budget.clone(),
                 messages: messages.clone(),
@@ -663,7 +681,17 @@ async fn run(
         let mut reset_connection = false;
         loop {
             tokio::select! {
-                _ = stop.changed() => { let _ = timeout(Duration::from_secs(1), client.disconnect()).await; poller.abort(); break 'session; }
+                _ = stop.changed() => {
+                    let sent = matches!(timeout(Duration::from_secs(1), client.disconnect()).await, Ok(Ok(())));
+                    let completed = if sent {
+                        matches!(timeout(Duration::from_secs(2), &mut poller).await, Ok(Ok((_, true))))
+                    } else { false };
+                    if !completed {
+                        poller.abort();
+                        stop_result = Err(Error::DisconnectFailed);
+                    }
+                    break 'session;
+                }
                 _ = reset_rx.changed() => { reset_connection = true; break; }
                 event = control_rx.recv() => match event {
                     Some(PollEvent::Connected { session_present }) => {
@@ -714,7 +742,7 @@ async fn run(
             }
         } else {
             match (&mut poller).await {
-                Ok(returned) => driver = returned,
+                Ok((returned, _)) => driver = returned,
                 Err(_) => break,
             }
         }
@@ -726,4 +754,5 @@ async fn run(
         backoff = backoff.saturating_mul(2).min(limits.retry_max);
     }
     status.send_modify(|s| s.state = State::Stopped);
+    stop_result
 }

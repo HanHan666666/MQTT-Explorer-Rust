@@ -212,6 +212,15 @@ pub struct ProxyOptions {
     pub username: Option<String>,
     pub password: Option<CredentialReference>,
 }
+/// Last Will payload is UTF-8 text persisted in the profile; do not put secrets in it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WillConfig {
+    pub topic: TopicName,
+    pub payload: String,
+    pub qos: QoS,
+    pub retain: bool,
+}
+
 /// Profile metadata contains references to secrets, never credentials or key bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionProfile {
@@ -226,6 +235,8 @@ pub struct ConnectionProfile {
     pub keep_alive_seconds: u16,
     pub clean_start: bool,
     pub session_expiry_seconds: Option<u32>,
+    #[serde(default)]
+    pub will: Option<WillConfig>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscription {

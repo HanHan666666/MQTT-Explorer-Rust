@@ -44,6 +44,7 @@ fn profile(port: u16) -> ConnectionProfile {
         keep_alive_seconds: 30,
         clean_start: true,
         session_expiry_seconds: None,
+        will: None,
     }
 }
 fn temp_path() -> PathBuf {

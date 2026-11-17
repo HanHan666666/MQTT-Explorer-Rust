@@ -122,6 +122,13 @@ impl AppSettings {
     }
 }
 fn validate_profile(profile: &ConnectionProfile) -> Result<(), ConfigError> {
+    if profile
+        .will
+        .as_ref()
+        .is_some_and(|will| will.payload.len() > 16 * 1024)
+    {
+        return Err(ConfigError::Settings("Will payload exceeds 16 KiB"));
+    }
     let (text, expected) = match &profile.transport {
         Transport::WebSocket { url } => (url, "ws"),
         Transport::SecureWebSocket { url, .. } => (url, "wss"),
@@ -385,6 +392,7 @@ mod tests {
             keep_alive_seconds: 30,
             clean_start: true,
             session_expiry_seconds: None,
+            will: None,
         }
     }
     #[test]
@@ -451,6 +459,25 @@ mod tests {
             Err(ConfigError::WebSocketUrl)
         ));
         assert!(store.profiles().unwrap().is_empty());
+    }
+    #[test]
+    fn will_payload_limit_is_enforced_before_saving() {
+        let mut store = ConfigStore::open(":memory:").unwrap();
+        let mut p = profile();
+        p.will = Some(domain::WillConfig {
+            topic: domain::TopicName::new("status").unwrap(),
+            payload: "x".repeat(16 * 1024),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+        });
+        store.upsert_profile(&p).unwrap();
+        let saved = p.clone();
+        p.will.as_mut().unwrap().payload.push('x');
+        assert!(matches!(
+            store.upsert_profile(&p),
+            Err(ConfigError::Settings(_))
+        ));
+        assert_eq!(store.profile(p.id).unwrap(), Some(saved));
     }
     #[test]
     fn future_schema_is_rejected() {

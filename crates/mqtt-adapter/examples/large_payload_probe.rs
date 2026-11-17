@@ -44,6 +44,7 @@ async fn run(protocol: Protocol, ip: IpAddr, port: u16) -> Result<(), Box<dyn Er
         manual_ack: true,
         clean_start: true,
         session_expiry_seconds: None,
+        will: None,
     })?;
     // Carry at most one payload event. The poller never awaits this queue or
     // any ACK request; a full queue fails visibly instead of accumulating data.

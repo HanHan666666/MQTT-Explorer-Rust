@@ -109,6 +109,7 @@ enum Request {
     SetSettings(AppSettings, Reply<()>),
     Connect(ConnectionId, Reply<()>),
     Disconnect(ConnectionId, Reply<()>),
+    Subscriptions(ConnectionId, Reply<Vec<Subscription>>),
     Subscribe(ConnectionId, Subscription, OwnedSemaphorePermit, Reply<()>),
     Unsubscribe(ConnectionId, TopicFilter, OwnedSemaphorePermit, Reply<()>),
     Publish(
@@ -117,6 +118,7 @@ enum Request {
         Bytes,
         QoS,
         bool,
+        Option<domain::PublishProperties>,
         OwnedSemaphorePermit,
         OwnedSemaphorePermit,
         Reply<()>,
@@ -296,6 +298,14 @@ impl CoreHandle {
         self.send(Request::Disconnect(id, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
+    /// List the saved desired subscriptions, including when the profile is disconnected.
+    /// Broker acceptance is reported separately in session status.
+    pub async fn subscriptions(&self, id: ConnectionId) -> Result<Vec<Subscription>, CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Subscriptions(id, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
     pub async fn subscribe(
         &self,
         id: ConnectionId,
@@ -341,6 +351,19 @@ impl CoreHandle {
         qos: QoS,
         retain: bool,
     ) -> Result<(), CoreError> {
+        self.publish_with_properties(id, topic, payload, qos, retain, None)
+            .await
+    }
+    /// Queue a publish with optional MQTT 5 properties through the session actor.
+    pub async fn publish_with_properties(
+        &self,
+        id: ConnectionId,
+        topic: TopicName,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+        properties: Option<domain::PublishProperties>,
+    ) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         if payload.len() > 16 * 1024 * 1024 {
             return Err(CoreError::Storage);
@@ -357,6 +380,7 @@ impl CoreHandle {
             payload,
             qos,
             retain,
+            properties,
             permit,
             self.requests
                 .clone()
@@ -1407,6 +1431,19 @@ impl Worker {
                     };
                     let _ = tx.send(result);
                 }
+                Request::Subscriptions(id, tx) => {
+                    let result = (|| {
+                        self.config
+                            .profile(id)
+                            .map_err(|_| CoreError::Configuration)?
+                            .ok_or(CoreError::NotFound)?;
+                        // ConfigStore bounds the count and total serialized bytes.
+                        self.config
+                            .subscriptions(id)
+                            .map_err(|_| CoreError::Configuration)
+                    })();
+                    let _ = tx.send(result);
+                }
                 Request::Subscribe(id, sub, permit, tx) => {
                     let result = (|| {
                         let mut subscriptions = self
@@ -1464,13 +1501,23 @@ impl Worker {
                         let _ = tx.send(Ok(()));
                     }
                 }
-                Request::Publish(id, topic, payload, qos, retain, permit, task_permit, tx) => {
+                Request::Publish(
+                    id,
+                    topic,
+                    payload,
+                    qos,
+                    retain,
+                    properties,
+                    permit,
+                    task_permit,
+                    tx,
+                ) => {
                     if let Some(h) = self.handles.get(&id).cloned() {
                         self.runtime.spawn(async move {
                             let _permit = permit;
                             let _task_permit = task_permit;
                             let _ = tx.send(
-                                h.publish(topic, payload, qos, retain)
+                                h.publish_with_properties(topic, payload, qos, retain, properties)
                                     .await
                                     .map_err(|_| CoreError::Connection),
                             );

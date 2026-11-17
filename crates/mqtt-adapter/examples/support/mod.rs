@@ -24,6 +24,7 @@ pub async fn probe(
         manual_ack: true,
         clean_start: true,
         session_expiry_seconds: None,
+        will: None,
     })?;
     let (events, mut rx) = mpsc::channel(16);
     // Poll independently of subscribe/publish/ACK calls. Awaiting an operation
