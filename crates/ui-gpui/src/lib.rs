@@ -25,6 +25,19 @@ use std::{collections::HashMap, rc::Rc, time::Duration};
 
 const MAX_PROPERTIES_INPUT: usize = 16 * 1024;
 const MAX_PROPERTIES_PREVIEW: usize = 64 * 1024;
+const MAX_PUBLISH_HISTORY: usize = 20;
+const MAX_HISTORY_INPUT_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+struct PublishedEntry {
+    connection: ConnectionId,
+    topic: String,
+    bytes: usize,
+    qos: QoS,
+    retain: bool,
+    input: Option<String>,
+    mode: PayloadInputMode,
+}
 
 fn parse_properties(text: &str) -> Result<Option<PublishProperties>, String> {
     if text.trim().is_empty() {
@@ -220,6 +233,7 @@ pub struct Explorer {
     selected_connection: Option<ConnectionId>,
     selected_topic: Option<TopicId>,
     selected_message: Option<MessageId>,
+    published: Vec<PublishedEntry>,
     saved_subscriptions: Vec<domain::Subscription>,
     subscription_revision: u64,
     subscription_search: Entity<InputState>,
@@ -374,6 +388,7 @@ impl Explorer {
             selected_connection: None,
             selected_topic: None,
             selected_message: None,
+            published: Vec::new(),
             saved_subscriptions: Vec::new(),
             subscription_revision: 0,
             subscription_search,
@@ -535,6 +550,31 @@ impl Explorer {
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn publish_action(
+        &mut self,
+        future: impl std::future::Future<Output = Result<(), app_core::CoreError>> + 'static,
+        entry: PublishedEntry,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |view, cx| {
+            let result = future.await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        // Retain only a small bounded composer history. The
+                        // broker may still reject or drop a queued publish.
+                        this.published.insert(0, entry);
+                        this.published.truncate(MAX_PUBLISH_HISTORY);
+                        this.notice = "Publish queued".into();
+                        this.error = None;
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
                 cx.notify();
             });
         })
@@ -1849,12 +1889,22 @@ impl Render for Explorer {
                                         {
                                             let qos = this.qos;
                                             let retain = this.retain;
-                                            this.action(
+                                            let input = this.fields.payload.read(cx).value().to_string();
+                                            let entry = PublishedEntry {
+                                                connection: id,
+                                                topic: topic.as_str().to_owned(),
+                                                bytes: payload.len(),
+                                                qos,
+                                                retain,
+                                                input: (input.len() <= MAX_HISTORY_INPUT_BYTES).then_some(input),
+                                                mode: this.payload_mode,
+                                            };
+                                            this.publish_action(
                                                 async move {
                                                     core.publish_with_properties(id, topic, payload, qos, retain, properties)
                                                         .await
                                                 },
-                                                "Publish queued",
+                                                entry,
                                                 cx,
                                             )
                                         }
@@ -2207,14 +2257,56 @@ impl Render for Explorer {
                         ),
                     )
                     .when(self.publish_history_open, |d| {
-                        d.child(
-                            div()
-                                .px_4()
-                                .pb_3()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("Publish history is not available yet."),
-                        )
+                        let entries: Vec<_> = self
+                            .published
+                            .iter()
+                            .filter(|entry| Some(entry.connection) == selected)
+                            .cloned()
+                            .collect();
+                        d.child(div().px_4().text_xs().text_color(muted).child(
+                            "Queued in this app session; broker acceptance is not confirmed",
+                        ))
+                        .when(entries.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px_4()
+                                    .pb_3()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("No publishes queued in this session"),
+                            )
+                        })
+                        .children(entries.into_iter().enumerate().map(|(index, entry)| {
+                            let label = format!(
+                                "{}  ·  {} B  ·  {:?}{}{}",
+                                entry.topic,
+                                entry.bytes,
+                                entry.qos,
+                                if entry.retain { "  ·  retained" } else { "" },
+                                if entry.input.is_some() {
+                                    "  ·  reuse"
+                                } else {
+                                    "  ·  payload too large to reuse"
+                                }
+                            );
+                            Button::new(SharedString::from(format!("published-{index}")))
+                                .label(label)
+                                .disabled(entry.input.is_none())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(input) = &entry.input {
+                                        this.fields.topic.update(cx, |state, cx| {
+                                            state.set_value(entry.topic.clone(), window, cx)
+                                        });
+                                        this.fields.payload.update(cx, |state, cx| {
+                                            state.set_value(input.clone(), window, cx)
+                                        });
+                                        this.payload_mode = entry.mode;
+                                        this.qos = entry.qos;
+                                        this.retain = entry.retain;
+                                        cx.notify();
+                                    }
+                                }))
+                        }))
                     })
             })
             .into_any_element();

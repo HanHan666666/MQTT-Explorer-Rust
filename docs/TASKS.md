@@ -142,6 +142,7 @@ Completed subtasks:
 - [x] Start and interact with the UI on Windows: select a stored profile, view three archived rows with their topic column after the host power loss, load a QoS 2 JSON payload with live updates paused, clear selection and preview, and expand an accessible named topic button. An earlier binary was also used to format JSON, open and cancel settings, and exit with Alt+F4. These checks preceded the Will, properties and binary-input changes; a complete interaction and visual review remain pending.
 - [x] Build and visually review the dense 60/40 GPUI layout on Windows; verify persisted topic selection, latest archived Value, history selection/pause, and loopback MQTT 5 connect, subscribe, text and binary publish/echo. The binary default preview uses a labeled Hex fallback.
 - [x] Add a searchable compact list of saved subscriptions for the selected profile, including offline filters and QoS; choosing a filter fills the editor. Live GUI review of this addition remains pending.
+- [x] Replace the Publish history placeholder with a bounded in-session list of successfully queued publishes, including metadata and reuse of small composer inputs. Broker confirmation, persistence and GUI review remain open.
 
 Snapshots cap topic results at 500 and require explicit search; the UI displays at most 500 history rows. Some MQTT 5 property fields, proxy credential editing and complete subscription management remain open. See [desktop guide](UI.md).
 
