@@ -13,7 +13,7 @@ use gpui_kit::{
         ActiveTheme, VirtualListScrollHandle, WindowExt as _,
         button::Button,
         checkbox::Checkbox,
-        input::{Input, InputState, Textarea, TextareaState},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_virtual_list,
     },
@@ -222,6 +222,7 @@ pub struct Explorer {
     selected_message: Option<MessageId>,
     saved_subscriptions: Vec<domain::Subscription>,
     subscription_revision: u64,
+    subscription_search: Entity<InputState>,
     editing: bool,
     edit_id: Option<ConnectionId>,
     editor_generation: u64,
@@ -286,6 +287,13 @@ impl Explorer {
             }
         });
         let fields = Fields::new(window, cx);
+        let subscription_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter saved subscriptions"));
+        let search_subscription = cx.subscribe(&subscription_search, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         // One coalesced poll is in flight at a time. The revision rejects
         // results from an older connection, topic, or search selection.
         if let Some(settings_core) = core.clone() {
@@ -368,6 +376,7 @@ impl Explorer {
             selected_message: None,
             saved_subscriptions: Vec::new(),
             subscription_revision: 0,
+            subscription_search,
             editing: false,
             edit_id: None,
             editor_generation: 0,
@@ -400,7 +409,7 @@ impl Explorer {
             list_scroll: VirtualListScrollHandle::new(),
             table,
             fields,
-            _subscriptions: vec![selection],
+            _subscriptions: vec![selection, search_subscription],
             _poll: poll,
         }
     }
@@ -1665,6 +1674,21 @@ impl Render for Explorer {
                     ))),
             )
             .into_any_element();
+        let subscription_needle = self.subscription_search.read(cx).value().to_lowercase();
+        let matching_subscriptions: Vec<_> = self
+            .saved_subscriptions
+            .iter()
+            .filter(|subscription| {
+                subscription
+                    .filter
+                    .as_str()
+                    .to_lowercase()
+                    .contains(&subscription_needle)
+            })
+            .take(21)
+            .cloned()
+            .collect();
+        let subscriptions_truncated = matching_subscriptions.len() > 20;
         let commands = div()
             .flex()
             .flex_col()
@@ -1742,7 +1766,10 @@ impl Render for Explorer {
                     "Saved subscriptions ({})",
                     self.saved_subscriptions.len()
                 )))
-                .children(self.saved_subscriptions.iter().take(20).cloned().map(|subscription| {
+                .child(
+                    Input::new(&self.subscription_search).aria_label("Search saved subscriptions"),
+                )
+                .children(matching_subscriptions.into_iter().take(20).map(|subscription| {
                     let filter = subscription.filter.as_str().to_owned();
                     let label = format!("{}  ·  {:?}", filter, subscription.qos);
                     Button::new(SharedString::from(format!("saved-filter-{filter}")))
@@ -1755,9 +1782,9 @@ impl Render for Explorer {
                             cx.notify();
                         }))
                 }))
-                .when(self.saved_subscriptions.len() > 20, |d| {
+                .when(subscriptions_truncated, |d| {
                     d.child(div().text_xs().text_color(muted).child(
-                        "Showing first 20 saved filters; narrow the list in a future version",
+                        "Showing first 20 matching filters; refine the search",
                     ))
                 })
             })
