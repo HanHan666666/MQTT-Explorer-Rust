@@ -41,6 +41,21 @@ fn record(connection: ConnectionId, id: MessageId, payload: Bytes) -> ArchiveRec
     }
 }
 #[test]
+fn empty_payload_preview_survives_reopen() {
+    let db = Db::new();
+    let item = record(ConnectionId::new(), MessageId::new(), Bytes::new());
+    {
+        let mut repo = Repository::open(&db.0).unwrap();
+        repo.append_batch(std::slice::from_ref(&item)).unwrap();
+    }
+    let repo = Repository::open(&db.0).unwrap();
+    let rows = repo.message_previews(&[item.meta.id]).unwrap();
+    let preview = rows[0].as_ref().unwrap();
+    assert_eq!(preview.payload_len, 0);
+    assert!(preview.prefix.is_empty());
+}
+
+#[test]
 fn message_previews_are_bounded_ordered_and_respect_retention() {
     let db = Db::new();
     let connection = ConnectionId::new();

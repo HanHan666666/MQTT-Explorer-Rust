@@ -463,7 +463,9 @@ impl Repository {
             return Err(Error::InvalidData("preview batch exceeds 500 messages"));
         }
         let mut statement = self.connection.prepare_cached(
-            "SELECT received_at_ns,payload_len,substr(payload,1,129) FROM archived_messages WHERE id=?1",
+            // SQLite returns NULL for substr of a zero-length BLOB on some
+            // versions. An empty MQTT payload must remain a valid preview.
+            "SELECT received_at_ns,payload_len,COALESCE(substr(payload,1,129),X'') FROM archived_messages WHERE id=?1",
         )?;
         let mut result = Vec::with_capacity(ids.len());
         for id in ids {
