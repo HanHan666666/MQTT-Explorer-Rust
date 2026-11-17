@@ -90,6 +90,7 @@ Completed subtasks:
 - [x] Deliver a configured Last Will after transport closure against the controlled local broker using both MQTT 3.1.1 and 5.0.
 - [x] Increase the bounded inbound queue and archive batch within existing byte and repository limits; complete one short local 10,000/s, 128-byte release probe. The 1 KiB run failed, and sustained multi-scenario performance remains open.
 - [x] Expose bounded queue and archive batch metrics. A 1 KiB short run at a 64 KiB hot budget saturated the queue and reset; a separate 1 MiB hot-budget run completed at about 9,954/s actual offered rate with a queue peak of 843/1,024. See [the budget comparison](benchmarks/2026-11-17-core-budget-probe.md); endurance remains open.
+- [x] Avoid scanning archived metadata during each hot-store batch preparation and reuse per-transaction SQLite statements/topic IDs. Two subsequent same-budget 1 KiB, approximately 10,000/s, 10-second local runs completed without reported drops; the queue still peaked at 845 and 712/1,024. The sustained gate remains open.
 
 MQTT 5 Will properties, durable MQTT recovery and comprehensive broker interoperability and overload recovery remain open.
 
