@@ -1317,6 +1317,7 @@ impl Explorer {
             return;
         };
         let generation = self.tree_generation;
+        let selected_path = path.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = match TopicName::new(path) {
                 Ok(topic) => core.topic_id(connection, topic).await,
@@ -1328,6 +1329,14 @@ impl Explorer {
                 }
                 if let Ok(id) = result {
                     this.select_topic(id, window, cx);
+                    // The resolved topic may live outside the current 500-row
+                    // window, so select_topic cannot obtain its display name
+                    // from the loaded rows. Keep both panes synchronized with
+                    // the path the user actually clicked.
+                    this.selected_topic_name = selected_path.clone();
+                    this.fields.topic.update(cx, |state, cx| {
+                        state.set_value(selected_path.clone(), window, cx)
+                    });
                 }
             });
         })
