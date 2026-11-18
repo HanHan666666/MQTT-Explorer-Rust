@@ -1300,6 +1300,39 @@ impl Explorer {
         }
         self.reset_selection(window, cx);
     }
+    /// Select a breadcrumb even when its row is outside the currently loaded
+    /// tree window. The right pane must remain navigable while the left tree is
+    /// virtualized for large brokers.
+    fn select_topic_path(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.topics.iter().find(|row| row.name == path))
+            .map(|row| row.id)
+        {
+            self.select_topic(id, window, cx);
+            return;
+        }
+        let (Some(core), Some(connection)) = (self.core.clone(), self.selected_connection) else {
+            return;
+        };
+        let generation = self.tree_generation;
+        cx.spawn_in(window, async move |view, cx| {
+            let result = match TopicName::new(path) {
+                Ok(topic) => core.topic_id(connection, topic).await,
+                Err(_) => Err(app_core::CoreError::NotFound),
+            };
+            let _ = view.update_in(cx, |this, window, cx| {
+                if this.tree_generation != generation {
+                    return;
+                }
+                if let Ok(id) = result {
+                    this.select_topic(id, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
     fn reset_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chart_fields.clear();
         self.chart_cancel
@@ -2755,9 +2788,9 @@ impl Render for Explorer {
             .when(self.topic_open, |d| {
                 d.child(
                     div()
-                        .min_h(ui_px(64., cx))
+                        .min_h(ui_px(52., cx))
                         .px_6()
-                        .pb_5()
+                        .pb_3()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -2774,6 +2807,7 @@ impl Render for Explorer {
                                     .as_ref()
                                     .and_then(|s| s.topics.iter().find(|topic| topic.name == path))
                                     .map(|topic| topic.id);
+                                let path_for_click = path.clone();
                                 div()
                                     .flex()
                                     .items_center()
@@ -2784,10 +2818,16 @@ impl Render for Explorer {
                                             .ghost()
                                             .accessibility_label(format!("Select topic: {path}"))
                                             .tooltip(path.clone())
-                                            .disabled(ancestor.is_none())
+                                            .disabled(false)
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if let Some(id) = ancestor {
                                                     this.select_topic(id, window, cx);
+                                                } else {
+                                                    this.select_topic_path(
+                                                        path_for_click.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }
                                             }))
                                             .px_1()
@@ -2856,6 +2896,7 @@ impl Render for Explorer {
                                 }))
                             })))
                     })
+                    .child(div().flex_1())
                     .child(
                         Button::new("copy-preview")
                             .ghost()
@@ -2868,7 +2909,6 @@ impl Render for Explorer {
                                 ));
                             })),
                     )
-                    .child(div().flex_1())
                     .child(
                         Button::new("value-panel").toggled(self.value_open)
                             .ghost()
@@ -3063,17 +3103,28 @@ impl Render for Explorer {
                             }),
                     )
                     .when_some(selected_meta.as_ref(), |d, m| {
-                        d.child(div().px_6().text_xs().text_color(muted).child(format!(
-                                "QoS: {}    {}",
-                                qos_number(m.qos),
-                                display_time(
+                        // Keep the message metadata on the same right-aligned
+                        // baseline as MQTT Explorer. This leaves the payload
+                        // editor visually quiet and keeps the timestamp readable
+                        // in the narrow sidebar.
+                        d.child(
+                            div()
+                                .px_6()
+                                .flex()
+                                .justify_end()
+                                .items_center()
+                                .gap_4()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("QoS: {}", qos_number(m.qos)))
+                                .child(display_time(
                                     m.received_at,
                                     self.settings
                                         .as_ref()
                                         .map(|s| s.time_format)
-                                        .unwrap_or_default()
-                                )
-                            )))
+                                        .unwrap_or_default(),
+                                )),
+                        )
                         .when(m.payload_len == 0, |d| {
                             d.child(
                                 div()
@@ -3085,7 +3136,7 @@ impl Render for Explorer {
                         })
                     })
                     .child(
-                        div().px_6().child(
+                        div().px_4().child(
                             Editor::new(&self.fields.preview)
                                 .appearance(false)
                                 .readonly(true)
