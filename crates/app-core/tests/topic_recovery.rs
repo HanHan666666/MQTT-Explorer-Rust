@@ -66,6 +66,7 @@ async fn restored_tree_applies_preferences_and_preserves_manual_collapse() {
         .unwrap();
     let mut settings = core.settings().await.unwrap();
     settings.topic_order = TopicOrder::Topics;
+    settings.auto_expand_limit = 2;
     core.set_settings(settings.clone()).await.unwrap();
     let snapshot = core
         .snapshot(Some(profile.id), None, String::new())
@@ -74,12 +75,12 @@ async fn restored_tree_applies_preferences_and_preserves_manual_collapse() {
     let names: Vec<_> = snapshot.topics.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(
         names,
-        ["a", "a/branch", "a/branch/leaf", "z", "z/one", "z/two"]
+        ["z", "z/one", "z/two", "a", "a/branch", "a/branch/leaf"]
     );
-    let a = &snapshot.topics[0];
-    assert_eq!(a.subtopics, 2);
+    let a = &snapshot.topics[3];
+    assert_eq!(a.subtopics, 1);
     assert!(a.expanded);
-    assert_eq!(snapshot.topics[2].count, 1);
+    assert_eq!(snapshot.topics[5].count, 1);
     core.expand_topic(profile.id, a.id, false).await.unwrap();
     let collapsed = core
         .snapshot(Some(profile.id), None, String::new())
@@ -158,14 +159,112 @@ async fn restored_message_aggregates_include_descendants_and_order_siblings() {
     assert_eq!(root.subtopics, 2);
     assert_eq!(root.subtree_messages, 3);
     assert_eq!(root.last_received_at, Some(base + Duration::from_secs(4)));
-    let one = snapshot
-        .topics
+    let expanded = core
+        .expand_topic_rows(connection.id, root.id, None)
+        .await
+        .unwrap();
+    let one = expanded
+        .rows
         .iter()
         .find(|row| row.name == "z/one")
         .unwrap();
     assert_eq!(one.count, 2);
     assert_eq!(one.subtree_messages, 2);
     assert_eq!(one.last_received_at, Some(base + Duration::from_secs(3)));
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn tree_expansion_returns_only_open_levels_and_counts_topics_with_values() {
+    let path = temp_path();
+    std::fs::create_dir_all(&path).unwrap();
+    let connection = profile();
+    let base = SystemTime::now();
+    {
+        let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
+        let fixtures: &[(&str, &[u8])] = &[
+            ("site", b"online"),
+            ("site/area/sensor", b"on"),
+            ("site/area/sensor", b"off"),
+            ("site/area/empty", b"old"),
+            ("site/area/empty", b""),
+        ];
+        let records: Vec<_> = fixtures
+            .iter()
+            .enumerate()
+            .map(|(index, &(name, payload))| ArchiveRecord {
+                topic: TopicName::new(name).unwrap(),
+                meta: MessageMeta {
+                    id: MessageId::new(),
+                    connection_id: connection.id,
+                    topic_id: TopicId(1),
+                    received_at: base + std::time::Duration::from_millis(index as u64),
+                    qos: QoS::AtMostOnce,
+                    retain: true,
+                    duplicate: false,
+                    payload_len: payload.len() as u64,
+                    properties: None,
+                    payload_state: PayloadState::PendingArchive,
+                },
+                payload: Bytes::from_static(payload),
+            })
+            .collect();
+        archive.append_batch(&records).unwrap();
+    }
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let initial = core
+        .snapshot(Some(connection.id), None, String::new())
+        .await
+        .unwrap();
+    assert_eq!(initial.topics.len(), 1);
+    let site = &initial.topics[0];
+    assert_eq!(
+        (site.name.as_str(), site.depth, site.expanded),
+        ("site", 0, false)
+    );
+    assert_eq!((site.subtopics, site.subtree_messages), (2, 5));
+    let expanded = core
+        .expand_topic_rows(connection.id, site.id, None)
+        .await
+        .unwrap();
+    assert_eq!(expanded.rows.len(), 2);
+    assert!(expanded.rows[0].expanded);
+    let area = &expanded.rows[1];
+    assert_eq!(
+        (area.name.as_str(), area.depth, area.expanded),
+        ("site/area", 1, false)
+    );
+    assert_eq!((area.subtopics, area.subtree_messages), (1, 4));
+    let deep = core
+        .expand_topic_rows(connection.id, area.id, Some(true))
+        .await
+        .unwrap();
+    assert_eq!(deep.rows.len(), 4);
+    let collapsed = core
+        .expand_topic_rows(connection.id, site.id, None)
+        .await
+        .unwrap();
+    assert_eq!(collapsed.rows.len(), 1);
+    assert!(!collapsed.rows[0].expanded);
+    assert_eq!(
+        (
+            collapsed.rows[0].subtopics,
+            collapsed.rows[0].subtree_messages
+        ),
+        (2, 5)
+    );
+    let search = core
+        .snapshot(Some(connection.id), None, "site".into())
+        .await
+        .unwrap();
+    assert_eq!(search.topics.len(), 3);
+    assert!(
+        search
+            .topics
+            .iter()
+            .all(|row| !row.expanded && !row.has_children)
+    );
     core.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(path);
 }
@@ -446,6 +545,102 @@ async fn leading_empty_level_is_browsable_after_restore() {
         .await
         .unwrap();
     assert_eq!(selected.messages[0].id, message_id);
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn topic_windows_reach_the_end_without_materializing_hidden_descendants() {
+    use app_core::TOPIC_WINDOW_SIZE;
+
+    let path = temp_path();
+    std::fs::create_dir_all(&path).unwrap();
+    let profile = profile();
+    let roots = TOPIC_WINDOW_SIZE * 2 + 3;
+    {
+        let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
+        let records: Vec<_> = (0..roots)
+            .map(|i| ArchiveRecord {
+                topic: TopicName::new(format!("viewport-{i:04}/reading")).unwrap(),
+                meta: MessageMeta {
+                    id: MessageId::new(),
+                    connection_id: profile.id,
+                    topic_id: TopicId(1),
+                    received_at: SystemTime::now(),
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    duplicate: false,
+                    payload_len: 1,
+                    properties: None,
+                    payload_state: PayloadState::PendingArchive,
+                },
+                payload: Bytes::from_static(b"7"),
+            })
+            .collect();
+        for batch in records.chunks(500) {
+            archive.append_batch(batch).unwrap();
+        }
+    }
+    let core = CoreHandle::open(path.clone()).unwrap();
+    core.upsert_profile_with_password(profile.clone(), None)
+        .await
+        .unwrap();
+    let initial = core
+        .snapshot(Some(profile.id), None, String::new())
+        .await
+        .unwrap();
+    assert_eq!((initial.topic_start, initial.topic_total), (0, roots));
+    assert_eq!(initial.topics.len(), TOPIC_WINDOW_SIZE);
+    assert!(!initial.topics_truncated);
+
+    let bottom = core
+        .topic_window(profile.id, String::new(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        (bottom.start, bottom.total),
+        (roots - TOPIC_WINDOW_SIZE, roots)
+    );
+    assert!(
+        bottom
+            .rows
+            .iter()
+            .all(|row| row.depth == 0 && !row.expanded)
+    );
+    let branch = bottom.rows.last().unwrap();
+    assert_eq!(branch.name, format!("viewport-{:04}", roots - 1));
+    let expanded = core
+        .expand_topic_rows_at(profile.id, branch.id, Some(true), bottom.start)
+        .await
+        .unwrap();
+    assert_eq!((expanded.start, expanded.total), (bottom.start, roots + 1));
+    let refreshed = core
+        .snapshot_at(Some(profile.id), None, String::new(), usize::MAX)
+        .await
+        .unwrap();
+    let leaf = refreshed.topics.last().unwrap();
+    assert_eq!(leaf.name, format!("{}/reading", branch.name));
+    assert_eq!(leaf.preview.as_deref(), Some("7"));
+    let collapsed = core
+        .expand_topic_rows_at(profile.id, branch.id, Some(false), refreshed.topic_start)
+        .await
+        .unwrap();
+    assert_eq!((collapsed.start, collapsed.total), (bottom.start, roots));
+    assert_eq!(collapsed.rows.last().unwrap().id, branch.id);
+
+    let search = core
+        .topic_window(profile.id, "reading".into(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!((search.start, search.total), (0, TOPIC_WINDOW_SIZE));
+    assert!(search.truncated);
+    assert!(search.rows.iter().all(|row| row.name.ends_with("/reading")));
+    let narrow = core
+        .topic_window(profile.id, branch.name.clone(), 0)
+        .await
+        .unwrap();
+    assert_eq!(narrow.total, 1);
+    assert!(!narrow.truncated);
     core.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(path);
 }

@@ -49,6 +49,7 @@ pub struct TopicAggregate {
     pub topic: TopicName,
     pub count: u64,
     pub latest: Option<(MessageId, SystemTime)>,
+    pub latest_has_payload: bool,
 }
 /// Bounded payload prefix for a retained message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -421,9 +422,9 @@ impl Repository {
         // Keep the continuation predicate sargable: an optional OR predicate
         // makes SQLite rescan prior topics on every page of a large archive.
         let query = if after.is_some() {
-            "SELECT topic,message_count,latest_id,latest_at_ns FROM topics WHERE profile_id=?1 AND topic > ?2 COLLATE BINARY ORDER BY topic COLLATE BINARY LIMIT ?3"
+            "SELECT t.topic,t.message_count,t.latest_id,t.latest_at_ns,COALESCE(m.payload_len > 0,0) FROM topics t LEFT JOIN archived_messages m ON m.id=t.latest_id WHERE t.profile_id=?1 AND t.topic > ?2 COLLATE BINARY ORDER BY t.topic COLLATE BINARY LIMIT ?3"
         } else {
-            "SELECT topic,message_count,latest_id,latest_at_ns FROM topics WHERE profile_id=?1 AND ?2 IS NULL ORDER BY topic COLLATE BINARY LIMIT ?3"
+            "SELECT t.topic,t.message_count,t.latest_id,t.latest_at_ns,COALESCE(m.payload_len > 0,0) FROM topics t LEFT JOIN archived_messages m ON m.id=t.latest_id WHERE t.profile_id=?1 AND ?2 IS NULL ORDER BY t.topic COLLATE BINARY LIMIT ?3"
         };
         let mut statement = self.connection.prepare(query)?;
         let rows = statement.query_map(
@@ -434,12 +435,13 @@ impl Repository {
                     r.get::<_, i64>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             },
         )?;
         let mut result = Vec::new();
         for row in rows {
-            let (topic, count, id, ns) = row?;
+            let (topic, count, id, ns, latest_has_payload) = row?;
             let count = u64::try_from(count).map_err(|_| Error::InvalidData("topic count"))?;
             let latest = match (id, ns) {
                 (Some(id), Some(ns)) if count > 0 => {
@@ -452,6 +454,7 @@ impl Repository {
                 topic: TopicName::new(topic).map_err(|_| Error::InvalidData("topic"))?,
                 count,
                 latest,
+                latest_has_payload,
             });
         }
         Ok(result)

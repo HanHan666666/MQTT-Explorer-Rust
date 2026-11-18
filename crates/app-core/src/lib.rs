@@ -7,7 +7,7 @@ pub use decoder::{Content, Format, Preview};
 pub use session_manager::State as ConnectionState;
 pub use worker::{
     ArchiveMetrics, ConnectionSummary, CoreError, CoreHandle, ExportFormat, ExportStats,
-    HistoryCursor, HistoryPage, QuotaLevel, Snapshot, TopicRow,
+    HistoryCursor, HistoryPage, QuotaLevel, Snapshot, TOPIC_WINDOW_SIZE, TopicRow, TopicRows,
 };
 
 pub use config::{AppSettings, ThemeMode};

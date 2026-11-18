@@ -9,6 +9,7 @@ mod menu_ui;
 mod publish_payload;
 mod settings_ui;
 mod syntax_ui;
+mod topic_viewport;
 
 use app_core::{Content, CoreHandle, Format, Snapshot};
 use domain::{
@@ -18,15 +19,14 @@ use domain::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    base::Disableable as _,
+    base::{Disableable as _, Scrollbar, ScrollbarMode},
     component::{
-        ActiveTheme, Selectable as _, VirtualListScrollHandle, WindowExt as _,
+        ActiveTheme, Selectable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
-        v_virtual_list,
     },
     prelude::FluentBuilder as _,
     *,
@@ -298,6 +298,13 @@ pub struct Explorer {
     workspace_focus: FocusHandle,
     tree_focus: FocusHandle,
     tree_collapsed: bool,
+    tree_generation: u64,
+    tree_request: u64,
+    tree_revision: u64,
+    tree_expanding: bool,
+    tree_window_pending: bool,
+    tree_jump: Option<usize>,
+    selected_topic_row: Option<app_core::TopicRow>,
     status_focus: FocusHandle,
     settings_focus: FocusHandle,
     settings_previous_focus: Option<FocusHandle>,
@@ -364,8 +371,7 @@ pub struct Explorer {
     decode_revision: u64,
     syntax_preview_revision: u64,
     syntax_preview_format: Format,
-    sizes: Rc<Vec<Size<Pixels>>>,
-    list_scroll: VirtualListScrollHandle,
+    list_scroll: UniformListScrollHandle,
     table: Entity<TableState<MessageTable>>,
     fields: Fields,
     _subscriptions: Vec<Subscription>,
@@ -422,20 +428,16 @@ impl Explorer {
                 cx.notify();
             }
         });
-        let topic_search_subscription = cx.subscribe(&fields.search, |this, state, event, cx| {
-            if matches!(event, InputEvent::PressEnter { .. })
-                || (matches!(event, InputEvent::Change)
-                    && state.read(cx).value().is_empty()
-                    && !this.search.is_empty())
-            {
-                this.search = state.read(cx).value().to_string();
-                this.revision = this.revision.wrapping_add(1);
-                this.history_loading = false;
-                this.history_cursor = None;
-                this.history_exhausted = false;
-                cx.notify();
-            }
-        });
+        let topic_search_subscription =
+            cx.subscribe_in(&fields.search, window, |this, state, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    || (matches!(event, InputEvent::Change)
+                        && state.read(cx).value().is_empty()
+                        && !this.search.is_empty())
+                {
+                    this.apply_topic_search(state.read(cx).value().to_string(), window, cx);
+                }
+            });
         // Menus must target the editor that was focused before the popup.
         let mut subscriptions = vec![
             selection,
@@ -558,20 +560,35 @@ impl Explorer {
                             view.selected_topic,
                             view.search.clone(),
                             view.revision,
+                            view.tree_revision,
+                            view.snapshot.as_ref().map_or(0, |s| s.topic_start),
                         )
                     })
                 });
-                let Ok(Some((core, connection, topic, search, revision))) = query else {
+                let Ok(Some((core, connection, topic, search, revision, tree_revision, start))) =
+                    query
+                else {
                     break;
                 };
-                let result = core.snapshot(connection, topic, search).await;
+                let result = core.snapshot_at(connection, topic, search, start).await;
                 if weak
                     .update_in(cx, |view, window, cx| {
                         if revision != view.revision {
                             return;
                         }
                         match result {
-                            Ok(snapshot) => view.apply_snapshot(snapshot, window, cx),
+                            Ok(mut snapshot) => {
+                                // A poll queued before a click must not restore its older rows.
+                                if tree_revision != view.tree_revision
+                                    && let Some(current) = &view.snapshot
+                                {
+                                    snapshot.topics = current.topics.clone();
+                                    snapshot.topic_start = current.topic_start;
+                                    snapshot.topic_total = current.topic_total;
+                                    snapshot.topics_truncated = current.topics_truncated;
+                                }
+                                view.apply_snapshot(snapshot, window, cx);
+                            }
                             Err(error) => {
                                 view.error = Some(error.to_string());
                                 cx.notify();
@@ -611,6 +628,13 @@ impl Explorer {
             workspace_focus,
             tree_focus: cx.focus_handle(),
             tree_collapsed: false,
+            tree_generation: 0,
+            tree_request: 0,
+            tree_revision: 0,
+            tree_expanding: false,
+            tree_window_pending: false,
+            tree_jump: None,
+            selected_topic_row: None,
             status_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
             settings_previous_focus: None,
@@ -677,8 +701,7 @@ impl Explorer {
             decode_revision: 0,
             syntax_preview_revision: u64::MAX,
             syntax_preview_format: Format::Raw,
-            sizes: Rc::new(Vec::new()),
-            list_scroll: VirtualListScrollHandle::new(),
+            list_scroll: UniformListScrollHandle::new(),
             table,
             fields,
             _subscriptions: subscriptions,
@@ -701,10 +724,13 @@ impl Explorer {
                 _ => {}
             }
         }
-        self.sizes = Rc::new(vec![
-            size(ui_px(220., cx), ui_px(20., cx));
-            snapshot.topics.len()
-        ]);
+        if let Some(row) = snapshot
+            .topics
+            .iter()
+            .find(|row| Some(row.id) == self.selected_topic)
+        {
+            self.selected_topic_row = Some(row.clone());
+        }
         let time_format = self
             .settings
             .as_ref()
@@ -719,7 +745,7 @@ impl Explorer {
                 cx.notify();
             });
         }
-        let newest = if self.selected_topic.is_some() && !self.paused {
+        let newest = if self.tree_jump.is_none() && self.selected_topic.is_some() && !self.paused {
             snapshot
                 .messages
                 .first()
@@ -730,6 +756,7 @@ impl Explorer {
         };
         let chart_newest = snapshot.messages.first().map(|message| message.id);
         self.snapshot = Some(snapshot);
+        self.finish_tree_jump(window, cx);
         if let Some(id) = newest {
             self.select_message(id, window, cx);
             self.paused = false;
@@ -1127,6 +1154,7 @@ impl Explorer {
     }
     fn select_connection(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_collapsed = false;
+        self.reset_topic_viewport();
         self.chart_workspace
             .update(cx, |workspace, cx| workspace.set_connection(Some(id), cx));
         self.selected_connection = Some(id);
@@ -1134,13 +1162,11 @@ impl Explorer {
         self.selected_topic_name.clear();
         // The snapshot still contains the previous connection until the next poll.
         if let Some(snapshot) = &mut self.snapshot {
-            snapshot.topics.clear();
-            snapshot.topics_truncated = false;
             snapshot.messages.clear();
             snapshot.messages_truncated = false;
             snapshot.message_topics.clear();
         }
-        self.sizes = Rc::new(Vec::new());
+        self.selected_topic_row = None;
         // The composer belongs to the selected broker. Carrying a topic from
         // another profile across this switch makes accidental publish likely.
         self.fields
@@ -1251,19 +1277,21 @@ impl Explorer {
         .detach();
     }
     fn select_topic(&mut self, id: TopicId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_topic != Some(id) {
-            self.chart_path = None;
-            self.fields
-                .chart_path
-                .update(cx, |state, cx| state.set_value("", window, cx));
+        if self.selected_topic == Some(id) {
+            return;
         }
+        self.chart_path = None;
+        self.fields
+            .chart_path
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.selected_topic = Some(id);
-        if let Some(name) = self
+        self.selected_topic_row = self
             .snapshot
             .as_ref()
             .and_then(|s| s.topics.iter().find(|t| t.id == id))
-            .map(|t| t.name.clone())
-        {
+            .cloned();
+        if let Some(row) = &self.selected_topic_row {
+            let name = row.name.clone();
             // A tree search can hide this row while its detail remains selected.
             self.selected_topic_name = name.clone();
             self.fields
@@ -1452,16 +1480,15 @@ impl Explorer {
                                                 .update(cx, |state, cx| {
                                                     state.set_value("", window, cx)
                                                 });
-                                            if let Some(snapshot) = &mut this.snapshot {
-                                                snapshot.topics.clear();
-                                                snapshot.topics_truncated = false;
-                                                snapshot.messages.clear();
-                                                snapshot.messages_truncated = false;
-                                                snapshot.message_topics.clear();
-                                            }
-                                            this.sizes = Rc::new(Vec::new());
                                         }
+                                        if let Some(snapshot) = &mut this.snapshot {
+                                            snapshot.messages.clear();
+                                            snapshot.messages_truncated = false;
+                                            snapshot.message_topics.clear();
+                                        }
+                                        this.reset_topic_viewport();
                                         this.selected_topic = None;
+                                        this.selected_topic_row = None;
                                         this.selected_topic_name.clear();
                                         this.reset_selection(window, cx);
                                     }
@@ -2136,14 +2163,15 @@ impl Render for Explorer {
         let height_view = cx.weak_entity();
         let encoding_view = cx.weak_entity();
         let selected_topic = self.selected_topic;
-        let mut topics = self
+        let topics = self
             .snapshot
             .as_ref()
             .map(|s| s.topics.clone())
             .unwrap_or_default();
-        if self.tree_collapsed {
-            topics.clear();
-        }
+        let (topic_start, topic_total) = self
+            .snapshot
+            .as_ref()
+            .map_or((0, 0), |s| (s.topic_start, s.topic_total));
         let connection_state = self
             .snapshot
             .as_ref()
@@ -2193,7 +2221,9 @@ impl Render for Explorer {
                 )
             })
             .unwrap_or_else(|| "Waiting for application service".into());
-        let topics_truncated = self.snapshot.as_ref().is_some_and(|s| s.topics_truncated);
+        let browsing_topics = self.search.is_empty();
+        let topics_truncated =
+            !browsing_topics && self.snapshot.as_ref().is_some_and(|s| s.topics_truncated);
         let messages_truncated = self.snapshot.as_ref().is_some_and(|s| s.messages_truncated);
         let tree = div()
             .id("topic-tree")
@@ -2215,7 +2245,8 @@ impl Render for Explorer {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
+            .overflow_hidden()
             .bg(bg)
             .border_r_1()
             .border_color(border)
@@ -2236,6 +2267,7 @@ impl Render for Explorer {
                             .hover(|style|style.bg(surface))
                             .on_click(cx.listener(|this,_,window,cx|{this.tree_focus.focus(window,cx);this.tree_collapsed = !this.tree_collapsed;cx.notify();}))
                             .h(ui_px(20., cx))
+                            .flex_shrink_0()
                             .text_size(ui_px(14., cx))
                             .font_weight(if cfg!(target_os = "windows") {
                                 FontWeight::BOLD
@@ -2247,26 +2279,30 @@ impl Render for Explorer {
                     )
                 },
             )
-            .when(topics_truncated, |d| {
-                d.child(
-                    div()
-                        .px_4()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("Showing first results; refine search"),
-                )
-            })
-            .child(
-                div().flex_1().min_h_0().child(
-                    v_virtual_list(
-                        cx.entity().clone(),
+            .when(!self.tree_collapsed && topic_total > 0, |tree| tree.child(
+                div().relative().flex_1().min_h_0().overflow_hidden().child(
+                    uniform_list(
                         "topics",
-                        self.sizes.clone(),
-                        move |_, range, _, cx| {
+                        topic_total,
+                        {
+                        let view = cx.entity().clone();
+                        move |range, _, cx| {
+                            view.update(cx, |_, cx| {
                             range
-                                .filter_map(|i| topics.get(i))
-                                .map(|topic| {
+                                .map(|i| {
+                                    let Some(topic) = i.checked_sub(topic_start).and_then(|i| topics.get(i)) else {
+                                        // Preserve geometry during a fast thumb jump. The viewport
+                                        // schedules a bounded worker read after this frame.
+                                        return div().h(ui_px(20., cx)).into_any_element();
+                                    };
                                     let id = topic.id;
+                                    let label = if topic.name.is_empty() {
+                                        "(empty level)"
+                                    } else if browsing_topics {
+                                        topic.name.rsplit('/').next().unwrap_or_default()
+                                    } else {
+                                        &topic.name
+                                    };
                                     let has_children=topic.has_children;
                                     let expanded=topic.expanded;
                                     let focus_view=cx.weak_entity();
@@ -2317,7 +2353,7 @@ impl Render for Explorer {
                                             this.select_topic(id, window, cx);
                                             // Desktop MQTT Explorer selects and toggles a branch
                                             // from its entire row, including its inline metadata.
-                                            if has_children {this.set_topic_expanded(id,!expanded,cx);}
+                                            if has_children {this.change_topic_expansion(id,None,cx);}
                                         }))
                                         .on_a11y_action(AccessibleAction::Focus,move|_,window,cx|{
                                             let _=focus_view.update(cx,|this,cx|{this.tree_focus.focus(window,cx);this.select_topic(id,window,cx);});
@@ -2365,16 +2401,7 @@ impl Render for Explorer {
                                                             },
                                                         )
                                                         .truncate()
-                                                        .child(if topic.name.is_empty() {
-                                                            "(empty level)".to_string()
-                                                        } else {
-                                                            topic
-                                                                .name
-                                                                .rsplit('/')
-                                                                .next()
-                                                                .unwrap_or("")
-                                                                .to_string()
-                                                        }),
+                                                        .child(label.to_owned()),
                                                 ),
                                         )
                                         .when(topic.has_children && !expanded, |d| {
@@ -2384,21 +2411,33 @@ impl Render for Explorer {
                                                     .text_xs()
                                                     .text_color(muted)
                                                     .child(format!(
-                                                        "  ({} topics, {} messages)",
-                                                        topic.subtopics, topic.subtree_messages
+                                                        "  ({} {}, {} {})",
+                                                        topic.subtopics,
+                                                        if topic.subtopics == 1 { "topic" } else { "topics" },
+                                                        topic.subtree_messages,
+                                                        if topic.subtree_messages == 1 { "message" } else { "messages" },
                                                     )),
                                             )
                                         })
                                         .when_some(topic.preview.clone(), |d, preview| {
                                             d.child(div().min_w_0().truncate().text_size(ui_px(14.,cx)).child(format!(" = {preview}")))
                                         })
+                                        .into_any_element()
                                 })
                                 .collect()
-                        },
+                            })
+                        }},
                     )
+                    .size_full()
+                    .pr(Scrollbar::width())
+                    .with_decoration(topic_viewport::TopicViewport(cx.weak_entity()))
                     .track_scroll(&self.list_scroll),
-                ),
-            )
+                ).child(Scrollbar::vertical(&self.list_scroll).mode(ScrollbarMode::Always)),
+            ))
+            .when(!self.tree_collapsed && topics_truncated, |d| {
+                d.child(div().flex_shrink_0().px_4().text_xs().text_color(muted)
+                    .child(format!("Showing first {topic_total} search matches. Narrow the search to see other matches.")))
+            })
             .into_any_element();
         let subscription_needle = self.subscription_search.read(cx).value().to_lowercase();
         let matching_subscriptions: Vec<_> = self
@@ -3302,19 +3341,14 @@ impl Render for Explorer {
                         .px_6()
                         .pb_5()
                         .text_sm()
-                        .when_some(
-                            self.snapshot.as_ref().and_then(|s| {
-                                s.topics.iter().find(|t| Some(t.id) == selected_topic)
-                            }),
-                            |d, topic| {
-                                d.child(div().child(format!("Messages: #{}", topic.count)))
-                                    .child(div().child(format!("Subtopics: {}", topic.subtopics)))
-                                    .child(div().child(format!(
-                                        "Messages Subtopics: #{}",
-                                        topic.subtree_messages
-                                    )))
-                            },
-                        )
+                        .when_some(self.selected_topic_row.as_ref(), |d, topic| {
+                            d.child(div().child(format!("Messages: #{}", topic.count)))
+                                .child(div().child(format!("Subtopics: {}", topic.subtopics)))
+                                .child(div().child(format!(
+                                    "Messages Subtopics: #{}",
+                                    topic.subtree_messages
+                                )))
+                        })
                         .child(
                             div().mt_3().text_xs().text_color(muted).children(
                                 stats
@@ -3568,14 +3602,8 @@ impl Render for Explorer {
                                             .ghost()
                                             .text_color(rgb(0xffffff))
                                             .label("↵")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.search =
-                                                    this.fields.search.read(cx).value().to_string();
-                                                this.revision = this.revision.wrapping_add(1);
-                                                this.history_loading = false;
-                                                this.history_cursor = None;
-                                                this.history_exhausted = false;
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.apply_topic_search(this.fields.search.read(cx).value().to_string(), window, cx);
                                             })),
                                     )
                                     .child(
@@ -3674,14 +3702,7 @@ impl Render for Explorer {
                                             .flex()
                                             .flex_col()
                                             .id("workspace-scroll")
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_h_0()
-                                                    .id("topic-area-scroll")
-                                                    .overflow_y_scroll()
-                                                    .child(tree),
-                                            )
+                                            .child(tree)
                                             .when(self.charts_open, |d| {
                                                 d.child(
                                                     div()

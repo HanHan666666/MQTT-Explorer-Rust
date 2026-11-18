@@ -336,10 +336,6 @@ impl Explorer {
             theme.font_size = px(16. * scale);
             theme.mono_font_size = px(13. * scale);
         });
-        self.sizes = Rc::new(vec![
-            size(px(220. * scale), px(20. * scale));
-            self.snapshot.as_ref().map_or(0, |s| s.topics.len())
-        ]);
         self.table.update(cx, |table, cx| {
             table.refresh(cx);
             cx.notify();

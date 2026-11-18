@@ -97,7 +97,11 @@ async fn publish_ingest_archive_and_restart() {
             sleep(Duration::from_millis(20)).await;
         }}).await.expect("ingested message did not appear");
         let hot_snapshot = core.snapshot(Some(id), None, String::new()).await.unwrap();
-        let hot_topic = hot_snapshot.topics.iter().find(|row| row.name == "test/topic").unwrap();
+        let hot_root = hot_snapshot.topics.iter().find(|row| row.name == "test").unwrap();
+        assert!(!hot_root.expanded);
+        assert_eq!((hot_root.subtopics, hot_root.subtree_messages), (1, 1));
+        let hot_rows = core.expand_topic_rows(id, hot_root.id, Some(true)).await.unwrap();
+        let hot_topic = hot_rows.rows.iter().find(|row| row.name == "test/topic").unwrap();
         assert_eq!(hot_topic.preview.as_deref(), Some(r#"{"value":42}"#));
         assert_eq!(hot_snapshot.topics.iter().find(|row| row.name == "test").unwrap().preview, None);
         let held1 = match core.payload(message.id).await.unwrap() { PayloadLookup::Present(b) => b, _ => panic!("missing first payload") };

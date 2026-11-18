@@ -35,7 +35,7 @@ fn direct_latest_excludes_descendants_and_survives_hydration_and_ensure() {
         .unwrap();
     assert_eq!(t.get(parent).unwrap().direct_latest_message, Some(first));
     assert_eq!(t.get(parent).unwrap().latest_message, Some(child_message));
-    t.record_existing(parent, tied, at).unwrap();
+    t.record_existing(parent, tied, at, true).unwrap();
     assert_eq!(t.get(parent).unwrap().direct_latest_message, Some(tied));
     assert_eq!(t.get(parent).unwrap().direct_last_received_at, Some(at));
     t.ensure(&TopicName::new("a/b/c").unwrap()).unwrap();
@@ -46,11 +46,15 @@ fn direct_latest_excludes_descendants_and_survives_hydration_and_ensure() {
     );
     t.reset_message_aggregates();
     assert_eq!(t.get(parent).unwrap().direct_latest_message, None);
-    t.add_message_aggregate(child, 4, Some((child_message, at + Duration::from_secs(1))))
+    t.add_message_aggregate(
+        child,
+        4,
+        Some((child_message, at + Duration::from_secs(1), true)),
+    )
+    .unwrap();
+    t.add_message_aggregate(parent, 2, Some((tied, at, true)))
         .unwrap();
-    t.add_message_aggregate(parent, 2, Some((tied, at)))
-        .unwrap();
-    t.add_message_aggregate(parent, 1, Some((first, at)))
+    t.add_message_aggregate(parent, 1, Some((first, at, true)))
         .unwrap();
     let meta = t.get(parent).unwrap();
     assert_eq!(meta.direct_message_count, 3);
@@ -183,10 +187,14 @@ fn aggregate_hydration_preserves_paths_and_selects_latest_across_topics() {
     let newer = MessageId::new();
     let older = MessageId::new();
     let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
-    t.add_message_aggregate(child, 3, Some((newer, at)))
+    t.add_message_aggregate(child, 3, Some((newer, at, true)))
         .unwrap();
-    t.add_message_aggregate(a, 2, Some((older, at - std::time::Duration::from_secs(1))))
-        .unwrap();
+    t.add_message_aggregate(
+        a,
+        2,
+        Some((older, at - std::time::Duration::from_secs(1), true)),
+    )
+    .unwrap();
     t.add_message_aggregate(z, 4, None).unwrap();
     let meta = t.get(a).unwrap();
     assert_eq!(meta.direct_message_count, 2);
@@ -202,9 +210,9 @@ fn aggregate_hydration_preserves_paths_and_selects_latest_across_topics() {
     assert_eq!(t.get(a).unwrap().subtree_message_count, 0);
     assert_eq!(t.get(a).unwrap().last_received_at, None);
     assert!(view.is_expanded(a));
-    t.add_message_aggregate(child, 1, Some((older, at)))
+    t.add_message_aggregate(child, 1, Some((older, at, true)))
         .unwrap();
-    t.add_message_aggregate(z, u64::MAX, Some((newer, at)))
+    t.add_message_aggregate(z, u64::MAX, Some((newer, at, true)))
         .unwrap();
     t.add_message_aggregate(z, 1, None).unwrap();
     assert_eq!(t.get(z).unwrap().direct_message_count, u64::MAX);
@@ -214,6 +222,51 @@ fn aggregate_hydration_preserves_paths_and_selects_latest_across_topics() {
     assert_eq!(
         t.add_message_aggregate(domain::TopicId(999), 1, None),
         Err(Error::UnknownTopic)
+    );
+}
+
+#[test]
+fn topic_counts_follow_latest_nonempty_values_even_when_updates_arrive_out_of_order() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let mut tree = trie(30, 30, 100);
+    let at = UNIX_EPOCH + Duration::from_secs(100);
+    let branch = tree
+        .record_at(&TopicName::new("site").unwrap(), MessageId::new(), at)
+        .unwrap();
+    let sensor = tree
+        .record_at(
+            &TopicName::new("site/area/sensor").unwrap(),
+            MessageId::new(),
+            at,
+        )
+        .unwrap();
+    let area = tree.ensure(&TopicName::new("site/area").unwrap()).unwrap();
+    assert_eq!(tree.get(branch).unwrap().subtree_topics_with_payload, 2);
+    assert_eq!(tree.get(area).unwrap().subtree_topics_with_payload, 1);
+
+    tree.record_existing(sensor, MessageId::new(), at + Duration::from_secs(2), false)
+        .unwrap();
+    tree.record_existing(sensor, MessageId::new(), at + Duration::from_secs(1), true)
+        .unwrap();
+    let summary = tree.get(branch).unwrap();
+    assert_eq!(
+        (
+            summary.subtree_topics_with_payload,
+            summary.subtree_message_count
+        ),
+        (1, 4)
+    );
+    assert_eq!(tree.get(area).unwrap().subtree_topics_with_payload, 0);
+
+    tree.record_existing(sensor, MessageId::new(), at + Duration::from_secs(3), true)
+        .unwrap();
+    let summary = tree.get(branch).unwrap();
+    assert_eq!(
+        (
+            summary.subtree_topics_with_payload,
+            summary.subtree_message_count
+        ),
+        (2, 5)
     );
 }
 
@@ -297,11 +350,11 @@ fn sibling_orders_preserve_hierarchy_and_empty_levels() {
         names(&view)[..3],
         [("a".into(), 0), ("a/x".into(), 1), ("a/".into(), 1)]
     );
-    assert_eq!(view.subtree_topics(a), 3);
+    assert_eq!(t.get(a).unwrap().subtree_topics_with_payload, 2);
     view.set_order(&t, RowOrder::Topics).unwrap();
     assert_eq!(
         names(&view)[..3],
-        [("a".into(), 0), ("a/".into(), 1), ("a/x".into(), 1)]
+        [("z".into(), 0), ("z/b".into(), 1), ("z/a".into(), 1)]
     );
     view.set_order(&t, RowOrder::Default).unwrap();
     assert_eq!(names(&view)[0].0, "z");

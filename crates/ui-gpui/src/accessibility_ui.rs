@@ -134,6 +134,7 @@ impl Explorer {
             s.topics
                 .iter()
                 .position(|row| Some(row.id) == self.selected_topic)
+                .map(|i| s.topic_start + i)
         }) {
             self.list_scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
@@ -156,11 +157,38 @@ impl Explorer {
             .topics
             .iter()
             .position(|row| Some(row.id) == self.selected_topic);
+        let start = snapshot.topic_start;
+        let end = start + snapshot.topics.len();
+        let jump = match key {
+            "home" => Some(0),
+            "end" if snapshot.topic_total > 0 => Some(snapshot.topic_total - 1),
+            "up" if current == Some(0) && start > 0 => Some(start - 1),
+            "down"
+                if current == snapshot.topics.len().checked_sub(1)
+                    && current.is_some()
+                    && end < snapshot.topic_total =>
+            {
+                Some(end)
+            }
+            "right"
+                if current.is_some_and(|i| i + start + 1 == end && snapshot.topics[i].expanded)
+                    && end < snapshot.topic_total =>
+            {
+                Some(end)
+            }
+            _ => None,
+        };
+        self.tree_jump = jump;
+        if jump.is_some() {
+            self.finish_tree_jump(window, cx);
+            cx.notify();
+            return;
+        }
         match tree_command(&snapshot.topics, current, key) {
             TreeCommand::Select(index) => {
                 let id = snapshot.topics[index].id;
                 self.list_scroll
-                    .scroll_to_item(index, ScrollStrategy::Nearest);
+                    .scroll_to_item(start + index, ScrollStrategy::Nearest);
                 self.select_topic(id, window, cx);
                 cx.notify();
             }
@@ -181,13 +209,44 @@ impl Explorer {
         expanded: bool,
         cx: &mut Context<Self>,
     ) {
-        if let (Some(core), Some(connection)) = (self.core.clone(), self.selected_connection) {
-            self.action(
-                async move { core.expand_topic(connection, id, expanded).await },
-                "Topic updated",
-                cx,
-            );
+        self.change_topic_expansion(id, Some(expanded), cx);
+    }
+
+    pub(super) fn change_topic_expansion(
+        &mut self,
+        id: TopicId,
+        expanded: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(core), Some(connection)) = (self.core.clone(), self.selected_connection) else {
+            return;
+        };
+        if !self.search.is_empty() {
+            return;
         }
+        self.tree_request = self.tree_request.wrapping_add(1);
+        self.tree_expanding = true;
+        self.tree_jump = None;
+        let request = self.tree_request;
+        let generation = self.tree_generation;
+        let start = self.snapshot.as_ref().map_or(0, |s| s.topic_start);
+        cx.spawn(async move |view, cx| {
+            let result = core
+                .expand_topic_rows_at(connection, id, expanded, start)
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.tree_generation != generation || this.tree_request != request {
+                    return;
+                }
+                this.tree_expanding = false;
+                match result {
+                    Ok(result) => this.apply_topic_window(result),
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn cycle_region(

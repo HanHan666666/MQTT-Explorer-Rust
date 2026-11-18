@@ -463,16 +463,10 @@ mod tests {
             archive.append_batch(&records[500..]).unwrap();
         }
         let core = CoreHandle::open(dir.clone()).unwrap();
-        let snapshot = core
-            .snapshot(Some(connection), None, String::new())
+        let topic = core
+            .topic_id(connection, TopicName::new("sensor/value").unwrap())
             .await
             .unwrap();
-        let topic = snapshot
-            .topics
-            .iter()
-            .find(|row| row.name == "sensor/value")
-            .unwrap()
-            .id;
         let chart = load_chart(core.clone(), connection, topic, None)
             .await
             .unwrap();
@@ -537,16 +531,10 @@ mod tests {
                 .unwrap();
         }
         let reopened = CoreHandle::open(dir.clone()).unwrap();
-        let snapshot = reopened
-            .snapshot(Some(connection), None, String::new())
+        let topic = reopened
+            .topic_id(connection, TopicName::new("sensor/value").unwrap())
             .await
             .unwrap();
-        let topic = snapshot
-            .topics
-            .iter()
-            .find(|row| row.name == "sensor/value")
-            .unwrap()
-            .id;
         let chart = load_chart(reopened.clone(), connection, topic, None)
             .await
             .unwrap();

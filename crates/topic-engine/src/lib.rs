@@ -40,6 +40,8 @@ struct Node {
     direct_count: u64,
     direct_latest: Option<MessageId>,
     direct_last_received_at: Option<SystemTime>,
+    direct_has_payload: bool,
+    subtree_topics_with_payload: usize,
     last_received_at: Option<SystemTime>,
 }
 // Match archive ordering: latest receive time, then highest message ID.
@@ -65,6 +67,8 @@ impl Node {
             direct_count: 0,
             direct_latest: None,
             direct_last_received_at: None,
+            direct_has_payload: false,
+            subtree_topics_with_payload: 0,
             last_received_at: None,
         }
     }
@@ -89,6 +93,8 @@ pub struct TopicMeta {
     pub id: TopicId,
     pub terminal: bool,
     pub subtree_message_count: u64,
+    /// Topics with a nonempty latest value, including the node itself.
+    pub subtree_topics_with_payload: usize,
     pub direct_message_count: u64,
     pub direct_latest_message: Option<MessageId>,
     pub direct_last_received_at: Option<SystemTime>,
@@ -131,6 +137,15 @@ impl TopicTrie {
         message: MessageId,
         received_at: SystemTime,
     ) -> Result<TopicId, Error> {
+        let id = self.ensure(topic)?;
+        self.record_existing(id, message, received_at, true)?;
+        Ok(id)
+    }
+    /// Creates a topic path without recording a message, for archive index restoration.
+    pub fn ensure(&mut self, topic: &TopicName) -> Result<TopicId, Error> {
+        if let Some(id) = self.find(topic) {
+            return Ok(id);
+        }
         let parts: Vec<_> = topic.as_str().split('/').collect();
         let mut new_segments = HashSet::new();
         let mut new_bytes = 0usize;
@@ -175,16 +190,6 @@ impl TopicTrie {
             return Err(Error::SegmentBytesLimit);
         }
         let mut current = TopicId(0);
-        self.nodes[0].count = self.nodes[0].count.saturating_add(1);
-        if is_newer(
-            message,
-            received_at,
-            self.nodes[0].latest,
-            self.nodes[0].last_received_at,
-        ) {
-            self.nodes[0].latest = Some(message);
-            self.nodes[0].last_received_at = Some(received_at);
-        }
         for part in parts {
             let segment = if let Some(&id) = self.segment_ids.get(part) {
                 id
@@ -205,27 +210,8 @@ impl TopicTrie {
                 self.nodes[index].children.insert(segment, id);
                 id
             };
-            let node = &mut self.nodes[current.0 as usize];
-            node.count = node.count.saturating_add(1);
-            if is_newer(message, received_at, node.latest, node.last_received_at) {
-                node.latest = Some(message);
-                node.last_received_at = Some(received_at);
-            }
         }
         self.nodes[current.0 as usize].terminal = true;
-        self.nodes[current.0 as usize].direct_count = self.nodes[current.0 as usize]
-            .direct_count
-            .saturating_add(1);
-        let node = &mut self.nodes[current.0 as usize];
-        if is_newer(
-            message,
-            received_at,
-            node.direct_latest,
-            node.direct_last_received_at,
-        ) {
-            node.direct_latest = Some(message);
-            node.direct_last_received_at = Some(received_at);
-        }
         Ok(current)
     }
     /// Records a message at a path already created by ensure.
@@ -234,8 +220,9 @@ impl TopicTrie {
         id: TopicId,
         message: MessageId,
         at: SystemTime,
+        has_payload: bool,
     ) -> Result<(), Error> {
-        self.add_message_aggregate(id, 1, Some((message, at)))
+        self.add_message_aggregate(id, 1, Some((message, at, has_payload)))
     }
     /// Clears message aggregates while retaining topic IDs and paths. Any visible
     /// row index must be refreshed after aggregates are rebuilt.
@@ -245,6 +232,8 @@ impl TopicTrie {
             node.direct_count = 0;
             node.direct_latest = None;
             node.direct_last_received_at = None;
+            node.direct_has_payload = false;
+            node.subtree_topics_with_payload = 0;
             node.latest = None;
             node.last_received_at = None;
         }
@@ -256,14 +245,15 @@ impl TopicTrie {
         &mut self,
         id: TopicId,
         count: u64,
-        latest: Option<(MessageId, SystemTime)>,
+        latest: Option<(MessageId, SystemTime, bool)>,
     ) -> Result<(), Error> {
         if !self.node(id).is_some_and(|node| node.terminal) {
             return Err(Error::UnknownTopic);
         }
         let node = &mut self.nodes[id.0 as usize];
         node.direct_count = node.direct_count.saturating_add(count);
-        if let Some((message, at)) = latest
+        let was_counted = node.direct_has_payload;
+        if let Some((message, at, has_payload)) = latest
             && is_newer(
                 message,
                 at,
@@ -273,12 +263,19 @@ impl TopicTrie {
         {
             node.direct_latest = Some(message);
             node.direct_last_received_at = Some(at);
+            node.direct_has_payload = has_payload;
         }
+        let is_counted = node.direct_has_payload;
         let mut current = Some(id);
         while let Some(node_id) = current {
             let node = &mut self.nodes[node_id.0 as usize];
             node.count = node.count.saturating_add(count);
-            if let Some((message, at)) = latest
+            match (was_counted, is_counted) {
+                (false, true) => node.subtree_topics_with_payload += 1,
+                (true, false) => node.subtree_topics_with_payload -= 1,
+                _ => {}
+            }
+            if let Some((message, at, _)) = latest
                 && is_newer(message, at, node.latest, node.last_received_at)
             {
                 node.latest = Some(message);
@@ -288,57 +285,12 @@ impl TopicTrie {
         }
         Ok(())
     }
-    /// Creates a topic path without recording a message, for archive index restoration.
-    pub fn ensure(&mut self, topic: &TopicName) -> Result<TopicId, Error> {
-        if let Some(id) = self.find(topic) {
-            return Ok(id);
-        }
-        let mut saved = Vec::new();
-        let mut current = Some(TopicId(0));
-        saved.push((
-            TopicId(0),
-            self.nodes[0].count,
-            self.nodes[0].latest,
-            self.nodes[0].last_received_at,
-        ));
-        for part in topic.as_str().split('/') {
-            current = current.and_then(|id| {
-                self.segment_ids
-                    .get(part)
-                    .and_then(|s| self.node(id)?.children.get(s).copied())
-            });
-            if let Some(id) = current {
-                let n = &self.nodes[id.0 as usize];
-                saved.push((id, n.count, n.latest, n.last_received_at));
-            }
-        }
-        let id = self.record_at(topic, MessageId::new(), SystemTime::UNIX_EPOCH)?;
-        let mut current = Some(id);
-        while let Some(node_id) = current {
-            let node = &mut self.nodes[node_id.0 as usize];
-            node.count -= 1;
-            if node.count == 0 {
-                node.latest = None;
-                node.last_received_at = None;
-            }
-            current = node.parent;
-        }
-        for (node_id, count, latest, at) in saved {
-            let node = &mut self.nodes[node_id.0 as usize];
-            node.count = count;
-            node.latest = latest;
-            node.last_received_at = at;
-        }
-        self.nodes[id.0 as usize].direct_count -= 1;
-        self.nodes[id.0 as usize].direct_latest = None;
-        self.nodes[id.0 as usize].direct_last_received_at = None;
-        Ok(id)
-    }
     pub fn get(&self, id: TopicId) -> Option<TopicMeta> {
         self.node(id).map(|n| TopicMeta {
             id,
             terminal: n.terminal,
             subtree_message_count: n.count,
+            subtree_topics_with_payload: n.subtree_topics_with_payload,
             direct_message_count: n.direct_count,
             direct_latest_message: n.direct_latest,
             direct_last_received_at: n.direct_last_received_at,
@@ -441,7 +393,6 @@ pub struct VisibleRowIndex {
     expanded: HashSet<TopicId>,
     auto_considered: HashSet<TopicId>,
     order: RowOrder,
-    subtree_topics: Vec<usize>,
     rows: Vec<VisibleRow>,
 }
 impl VisibleRowIndex {
@@ -451,7 +402,6 @@ impl VisibleRowIndex {
             expanded: HashSet::new(),
             auto_considered: HashSet::new(),
             order: RowOrder::Default,
-            subtree_topics: Vec::new(),
             rows: Vec::new(),
         };
         // A newly created index always belongs to this trie.
@@ -463,15 +413,6 @@ impl VisibleRowIndex {
     }
     pub fn is_expanded(&self, id: TopicId) -> bool {
         self.expanded.contains(&id)
-    }
-    /// Number of descendant nodes, excluding the node itself, as of the last refresh.
-    /// Returns zero for an ID absent from this snapshot.
-    pub fn subtree_topics(&self, id: TopicId) -> usize {
-        usize::try_from(id.0)
-            .ok()
-            .and_then(|i| self.subtree_topics.get(i))
-            .copied()
-            .unwrap_or(0)
     }
     /// Changes sibling order while preserving expansion state and hierarchy.
     pub fn set_order(&mut self, trie: &TopicTrie, order: RowOrder) -> Result<(), Error> {
@@ -485,16 +426,29 @@ impl VisibleRowIndex {
     /// `limit` direct children. Manual expansion and collapse take precedence on
     /// later calls. New branches are considered even beneath a collapsed parent.
     pub fn auto_expand(&mut self, trie: &TopicTrie, limit: usize) -> Result<(), Error> {
+        self.refresh_with_preferences(trie, self.order, limit)
+    }
+    /// Apply both preferences in one pass. The first-level-only mode does not
+    /// inspect hidden branches unless they have been explicitly opened.
+    pub fn refresh_with_preferences(
+        &mut self,
+        trie: &TopicTrie,
+        order: RowOrder,
+        limit: usize,
+    ) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.owner, &trie.owner) {
             return Err(Error::WrongTrie);
         }
-        for (i, node) in trie.nodes.iter().enumerate().skip(1) {
-            let id = TopicId(i as u64);
-            if !node.children.is_empty()
-                && self.auto_considered.insert(id)
-                && node.children.len() <= limit
-            {
-                self.expanded.insert(id);
+        self.order = order;
+        if limit > 0 {
+            for (index, node) in trie.nodes.iter().enumerate().skip(1) {
+                let id = TopicId(index as u64);
+                if !node.children.is_empty()
+                    && self.auto_considered.insert(id)
+                    && node.children.len() <= limit
+                {
+                    self.expanded.insert(id);
+                }
             }
         }
         self.refresh(trie)
@@ -516,7 +470,9 @@ impl VisibleRowIndex {
                     trie.segments[na.segment.unwrap()].cmp(&trie.segments[nb.segment.unwrap()])
                 }
                 RowOrder::Messages => nb.count.cmp(&na.count),
-                RowOrder::Topics => self.subtree_topics(*b).cmp(&self.subtree_topics(*a)),
+                RowOrder::Topics => nb
+                    .subtree_topics_with_payload
+                    .cmp(&na.subtree_topics_with_payload),
             };
             ordering.then_with(|| a.0.cmp(&b.0))
         });
@@ -576,13 +532,6 @@ impl VisibleRowIndex {
     pub fn refresh(&mut self, trie: &TopicTrie) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.owner, &trie.owner) {
             return Err(Error::WrongTrie);
-        }
-        // Parent IDs always precede child IDs. This computes every subtree in one
-        // bounded pass, including invisible nodes, without recursion.
-        self.subtree_topics = vec![0usize; trie.nodes.len()];
-        for i in (1..trie.nodes.len()).rev() {
-            let parent = trie.nodes[i].parent.unwrap().0 as usize;
-            self.subtree_topics[parent] += self.subtree_topics[i] + 1;
         }
         let mut rows = Vec::new();
         let mut stack: Vec<_> = self

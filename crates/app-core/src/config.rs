@@ -122,7 +122,7 @@ pub struct SavedChart {
     pub width: ChartWidth,
 }
 fn default_auto_expand_limit() -> u32 {
-    2
+    0
 }
 fn default_show_activity() -> bool {
     true

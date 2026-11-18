@@ -15,7 +15,7 @@ impl Explorer {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let auto_expand = match settings.auto_expand_limit {
-            0 => "Collapsed".to_string(),
+            0 => "First level only".to_string(),
             1_000_000 => "All".to_string(),
             n => format!("≤ {n} topics"),
         };
@@ -100,7 +100,7 @@ impl Explorer {
                                             .child("▾"))
                                         .accessibility_label(format!("Auto Expand: {auto_expand}"))
                                         .dropdown_menu(move |menu, _, cx| {
-                                            [("Collapsed", 0), ("≤ 2 topics", 2), ("≤ 5 topics", 5),
+                                            [("First level only", 0), ("≤ 2 topics", 2), ("≤ 5 topics", 5),
                                              ("≤ 15 topics", 15), ("≤ 30 topics", 30), ("All", 1_000_000)]
                                                 .into_iter().fold(menu.min_w(ui_px(150., cx)), |menu, (label, value)| {
                                                     let view = auto_view.clone();
