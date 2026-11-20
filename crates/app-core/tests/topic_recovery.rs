@@ -276,13 +276,13 @@ async fn restored_previews_use_latest_direct_payload_and_are_bounded() {
     std::fs::create_dir_all(&path).unwrap();
     let connection = profile();
     let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    {
+    let ids: Vec<_> = {
         let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
         let fixtures: Vec<(&str, u64, Vec<u8>)> = vec![
             ("root/status", 1, b"old".to_vec()),
             ("root/status", 2, b"online\nnow".to_vec()),
             ("root/binary", 3, vec![0, 255, 1]),
-            ("root/long", 4, "界".repeat(100).into_bytes()),
+            ("root/long", 4, "界".repeat(128 * 1024).into_bytes()),
         ];
         let records: Vec<_> = fixtures
             .into_iter()
@@ -304,7 +304,8 @@ async fn restored_previews_use_latest_direct_payload_and_are_bounded() {
             })
             .collect();
         archive.append_batch(&records).unwrap();
-    }
+        records.iter().map(|record| record.meta.id).collect()
+    };
     let core = CoreHandle::open(path.clone()).unwrap();
     let mut settings = core.settings().await.unwrap();
     settings.auto_expand_limit = 10;
@@ -329,6 +330,28 @@ async fn restored_previews_use_latest_direct_payload_and_are_bounded() {
     assert!(long.ends_with('…'));
     assert!(long.len() <= 131);
     assert!(long.chars().count() <= 97);
+
+    // History requests arbitrary visible records rather than the latest value
+    // for each topic. Results preserve order, including missing and repeated IDs.
+    let missing = MessageId::new();
+    let summaries = core
+        .message_previews(vec![ids[0], missing, ids[3], ids[2], ids[0]])
+        .await
+        .unwrap();
+    assert_eq!(
+        summaries,
+        [
+            Some("old".into()),
+            None,
+            Some(long.into()),
+            Some("[binary: 3 B]".into()),
+            Some("old".into()),
+        ]
+    );
+    assert!(matches!(
+        core.message_previews(vec![missing; 33]).await,
+        Err(app_core::CoreError::Configuration)
+    ));
     core.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(path);
 }
@@ -509,6 +532,34 @@ async fn leading_empty_level_is_browsable_after_restore() {
         .unwrap();
     assert_eq!(root.count, 0);
     assert!(root.has_children);
+    assert_eq!(
+        core.topic_node(profile.id, String::new()).await.unwrap(),
+        root.id
+    );
+    let ancestor = core
+        .topic_node(profile.id, "/sensors".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        core.topic_id(profile.id, TopicName::new("/sensors").unwrap())
+            .await,
+        Err(app_core::CoreError::NotFound)
+    ));
+    let filtered = core
+        .snapshot(Some(profile.id), Some(ancestor), "temp".into())
+        .await
+        .unwrap();
+    assert_eq!(filtered.topics.len(), 1);
+    assert_eq!(filtered.topics[0].id, resolved);
+    assert_eq!(
+        filtered.selected_topic_stats,
+        Some(app_core::TopicStats {
+            messages: 0,
+            topics_with_payload: 1,
+            subtree_messages: 1
+        })
+    );
+    assert!(filtered.messages.is_empty());
     assert!(
         core.snapshot(Some(profile.id), Some(root.id), String::new())
             .await
@@ -609,6 +660,15 @@ async fn topic_windows_reach_the_end_without_materializing_hidden_descendants() 
     );
     let branch = bottom.rows.last().unwrap();
     assert_eq!(branch.name, format!("viewport-{:04}", roots - 1));
+    assert!(initial.topics.iter().all(|row| row.id != branch.id));
+    let selected_outside_window = core
+        .snapshot_at(Some(profile.id), Some(branch.id), String::new(), 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        selected_outside_window.selected_topic_stats,
+        Some(branch.into())
+    );
     let expanded = core
         .expand_topic_rows_at(profile.id, branch.id, Some(true), bottom.start)
         .await

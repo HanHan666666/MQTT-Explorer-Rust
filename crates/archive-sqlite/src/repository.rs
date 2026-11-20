@@ -3,7 +3,7 @@ use bytes::Bytes;
 use domain::{
     ConnectionId, MessageId, MessageMeta, PayloadState, PublishProperties, QoS, TopicId, TopicName,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, MAIN_DB, OptionalExtension, params};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -15,6 +15,7 @@ use uuid::Uuid;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
 const SINGLE_BYTES: usize = 16 * 1024 * 1024;
 const BATCH_ROWS: usize = 500;
+const PREVIEW_BYTES: usize = 129;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -465,30 +466,40 @@ impl Repository {
         if ids.len() > 500 {
             return Err(Error::InvalidData("preview batch exceeds 500 messages"));
         }
+        // The CASE expression only touches the payload column for short values.
+        // Using substr on a large BLOB would still materialize it inside SQLite;
+        // use incremental BLOB I/O to read just the prefix of a large value.
         let mut statement = self.connection.prepare_cached(
-            // SQLite returns NULL for substr of a zero-length BLOB on some
-            // versions. An empty MQTT payload must remain a valid preview.
-            "SELECT received_at_ns,payload_len,COALESCE(substr(payload,1,129),X'') FROM archived_messages WHERE id=?1",
+            "SELECT rowid,received_at_ns,payload_len,CASE WHEN payload_len BETWEEN 1 AND ?2 THEN payload END
+             FROM archived_messages WHERE id=?1",
         )?;
         let mut result = Vec::with_capacity(ids.len());
         for id in ids {
-            let row: Option<(i64, i64, Vec<u8>)> = statement
-                .query_row([id.0.to_string()], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })
-                .optional()?;
-            result.push(
-                row.map(|(ns, len, prefix)| {
-                    Ok::<TopicPreview, Error>(TopicPreview {
-                        id: *id,
-                        received_at: time(ns)?,
-                        payload_len: u64::try_from(len)
-                            .map_err(|_| Error::InvalidData("payload length"))?,
-                        prefix,
-                    })
-                })
-                .transpose()?,
-            );
+            // Keep the row cursor open until the prefix is read so the rowid
+            // and BLOB come from the same SQLite read snapshot.
+            let mut rows = statement.query(params![id.0.to_string(), PREVIEW_BYTES as i64])?;
+            let Some(row) = rows.next()? else {
+                result.push(None);
+                continue;
+            };
+            let len: i64 = row.get(2)?;
+            let payload_len =
+                u64::try_from(len).map_err(|_| Error::InvalidData("payload length"))?;
+            let prefix = if payload_len > PREVIEW_BYTES as u64 {
+                let mut prefix = vec![0; PREVIEW_BYTES];
+                self.connection
+                    .blob_open(MAIN_DB, c"archived_messages", c"payload", row.get(0)?, true)?
+                    .read_at_exact(&mut prefix, 0)?;
+                prefix
+            } else {
+                row.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default()
+            };
+            result.push(Some(TopicPreview {
+                id: *id,
+                received_at: time(row.get(1)?)?,
+                payload_len,
+                prefix,
+            }));
         }
         Ok(result)
     }

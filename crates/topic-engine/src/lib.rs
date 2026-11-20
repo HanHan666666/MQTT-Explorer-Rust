@@ -316,11 +316,17 @@ impl TopicTrie {
         Some(parts.join("/"))
     }
     pub fn find(&self, topic: &TopicName) -> Option<TopicId> {
+        let id = self.find_node(topic.as_str())?;
+        self.node(id)?.terminal.then_some(id)
+    }
+    /// Resolves a display path, including structural ancestors and a leading
+    /// empty level. The invisible synthetic root has no path and is excluded.
+    pub fn find_node(&self, path: &str) -> Option<TopicId> {
         let mut id = TopicId(0);
-        for part in topic.as_str().split('/') {
+        for part in path.split('/') {
             id = *self.node(id)?.children.get(self.segment_ids.get(part)?)?;
         }
-        self.node(id)?.terminal.then_some(id)
+        Some(id)
     }
     /// Searches terminal topics. Result size is bounded by max_nodes; run off UI thread.
     pub fn has_children(&self, id: TopicId) -> bool {

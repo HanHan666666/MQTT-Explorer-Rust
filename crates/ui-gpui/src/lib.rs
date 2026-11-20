@@ -5,11 +5,14 @@ mod chart_fields;
 mod chart_ui;
 mod chart_workspace;
 mod connection_ui;
+mod history_ui;
 mod menu_ui;
 mod publish_payload;
 mod settings_ui;
+mod sidebar_ui;
 mod syntax_ui;
 mod topic_viewport;
+mod value_diff;
 
 use app_core::{Content, CoreHandle, Format, Snapshot};
 use domain::{
@@ -21,12 +24,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::{
     base::{Disableable as _, Scrollbar, ScrollbarMode},
     component::{
-        ActiveTheme, Selectable as _, WindowExt as _,
+        ActiveTheme, WindowExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
-        table::{Column, DataTable, TableDelegate, TableEvent, TableState},
     },
     prelude::FluentBuilder as _,
     *,
@@ -129,70 +131,6 @@ fn properties_preview(properties: &PublishProperties) -> String {
     }
 }
 
-// All rendering and input state stays on GPUI; application I/O is delegated
-// to the core worker through bounded async requests.
-struct MessageTable {
-    rows: Vec<MessageMeta>,
-    topics: HashMap<TopicId, String>,
-    time_format: app_core::config::TimeFormat,
-}
-impl MessageTable {
-    fn text(&self, row: usize, col: usize) -> String {
-        let Some(m) = self.rows.get(row) else {
-            return String::new();
-        };
-        match col {
-            0 => display_time(m.received_at, self.time_format),
-            1 => self
-                .topics
-                .get(&m.topic_id)
-                .cloned()
-                .unwrap_or_else(|| "Unknown topic".into()),
-            2 => qos_number(m.qos).to_string(),
-            3 => {
-                if m.retain {
-                    "Yes".into()
-                } else {
-                    "No".into()
-                }
-            }
-            4 => m.payload_len.to_string(),
-            _ => format!("{:?}", m.payload_state),
-        }
-    }
-}
-impl TableDelegate for MessageTable {
-    fn columns_count(&self, _: &App) -> usize {
-        6
-    }
-    fn rows_count(&self, _: &App) -> usize {
-        self.rows.len()
-    }
-    fn column(&self, col: usize, cx: &App) -> Column {
-        let scale = f32::from(cx.theme().font_size) / 16.;
-        match col {
-            0 => Column::new("time", "Received").width(190. * scale),
-            1 => Column::new("topic", "Topic").width(260. * scale),
-            2 => Column::new("qos", "QoS").width(120. * scale),
-            3 => Column::new("retain", "Retain").width(80. * scale),
-            4 => Column::new("length", "Bytes").width(90. * scale),
-            _ => Column::new("storage", "Payload").width(130. * scale),
-        }
-    }
-    fn render_td(
-        &mut self,
-        row: usize,
-        col: usize,
-        _: &mut Window,
-        _: &mut Context<TableState<Self>>,
-    ) -> impl IntoElement {
-        self.text(row, col)
-    }
-    fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
-        Some(self.text(row, col).into())
-    }
-}
-
 struct Fields {
     name: Entity<InputState>,
     host: Entity<InputState>,
@@ -242,8 +180,9 @@ impl Fields {
             publish_properties: cx.new(|cx| TextareaState::new(window, cx).placeholder(
                 r#"Optional MQTT 5 JSON, e.g. {"content_type":"application/json","message_expiry_interval":60,"user_properties":[["source","explorer"]]}"#,
             )),
-            // Empty payloads are valid MQTT messages, including retained clears.
-            preview: cx.new(|cx| EditorState::new(window, cx).language("text").auto_close(false).folding(false).line_number(false)),
+            // Let long single-line values scroll horizontally rather than
+            // wrapping them into the next control's space in the compact pane.
+            preview: cx.new(|cx| EditorState::new(window, cx).language("text").auto_close(false).folding(false).line_number(false).soft_wrap(false)),
             properties_preview: cx.new(|cx| TextareaState::new(window, cx).placeholder("Select a message")),
             will_topic: cx.new(|cx| InputState::new(window, cx).placeholder("Will topic (optional)")),
             will_payload: cx.new(|cx| InputState::new(window, cx).placeholder("Will payload text")),
@@ -304,7 +243,8 @@ pub struct Explorer {
     tree_expanding: bool,
     tree_window_pending: bool,
     tree_jump: Option<usize>,
-    selected_topic_row: Option<app_core::TopicRow>,
+    selected_topic_stats: Option<app_core::TopicStats>,
+    topic_selection_revision: u64,
     status_focus: FocusHandle,
     settings_focus: FocusHandle,
     settings_previous_focus: Option<FocusHandle>,
@@ -359,20 +299,24 @@ pub struct Explorer {
     subscriptions_open: bool,
     publish_properties_open: bool,
     stats_open: bool,
+    diagnostics_open: bool,
+    publish_options_open: bool,
     history_open: bool,
     publish_history_open: bool,
     settings: Option<app_core::config::AppSettings>,
     paused: bool,
     history_loading: bool,
     history_cursor: Option<app_core::HistoryCursor>,
-    history_exhausted: bool,
     search: String,
     revision: u64,
     decode_revision: u64,
     syntax_preview_revision: u64,
     syntax_preview_format: Format,
+    preview_lines: usize,
+    detail_scroll: ScrollHandle,
+    value_comparison: value_diff::ValueComparison,
     list_scroll: UniformListScrollHandle,
-    table: Entity<TableState<MessageTable>>,
+    history: history_ui::HistoryView,
     fields: Fields,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
@@ -387,25 +331,7 @@ impl Explorer {
             Ok(core) => (Some(core), None),
             Err(error) => (None, Some(error.to_string())),
         };
-        let table = cx.new(|cx| {
-            TableState::new(
-                MessageTable {
-                    rows: Vec::new(),
-                    topics: HashMap::new(),
-                    time_format: app_core::config::TimeFormat::default(),
-                },
-                window,
-                cx,
-            )
-            .row_selectable(true)
-        });
-        let selection = cx.subscribe_in(&table, window, |view, table, event, window, cx| {
-            if let TableEvent::SelectRow(row) = event
-                && let Some(id) = table.read(cx).delegate().rows.get(*row).map(|m| m.id)
-            {
-                view.select_message(id, window, cx);
-            }
-        });
+        let history = history_ui::HistoryView::new(cx);
         let fields = Fields::new(window, cx);
         accessibility_ui::init(cx);
         let workspace_focus = cx.focus_handle();
@@ -440,7 +366,6 @@ impl Explorer {
             });
         // Menus must target the editor that was focused before the popup.
         let mut subscriptions = vec![
-            selection,
             search_subscription,
             topic_search_subscription,
             workspace_subscription,
@@ -634,7 +559,8 @@ impl Explorer {
             tree_expanding: false,
             tree_window_pending: false,
             tree_jump: None,
-            selected_topic_row: None,
+            selected_topic_stats: None,
+            topic_selection_revision: 0,
             status_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
             settings_previous_focus: None,
@@ -682,13 +608,14 @@ impl Explorer {
             subscriptions_open: false,
             publish_properties_open: false,
             stats_open: true,
+            diagnostics_open: false,
+            publish_options_open: false,
             history_open: false,
             publish_history_open: false,
             settings: None,
             paused: false,
             history_loading: false,
             history_cursor: None,
-            history_exhausted: false,
             qos: QoS::AtMostOnce,
             subscription_qos: QoS::AtMostOnce,
             retain: false,
@@ -701,8 +628,11 @@ impl Explorer {
             decode_revision: 0,
             syntax_preview_revision: u64::MAX,
             syntax_preview_format: Format::Raw,
+            preview_lines: 1,
+            detail_scroll: ScrollHandle::new(),
+            value_comparison: value_diff::ValueComparison::new(cx),
             list_scroll: UniformListScrollHandle::new(),
-            table,
+            history,
             fields,
             _subscriptions: subscriptions,
             _poll: poll,
@@ -724,26 +654,10 @@ impl Explorer {
                 _ => {}
             }
         }
-        if let Some(row) = snapshot
-            .topics
-            .iter()
-            .find(|row| Some(row.id) == self.selected_topic)
-        {
-            self.selected_topic_row = Some(row.clone());
-        }
-        let time_format = self
-            .settings
-            .as_ref()
-            .map(|s| s.time_format)
-            .unwrap_or_default();
-        if !self.paused {
-            self.table.update(cx, |table, cx| {
-                table.delegate_mut().time_format = time_format;
-                table.delegate_mut().rows = snapshot.messages.clone();
-                table.delegate_mut().topics = snapshot.message_topics.clone();
-                table.refresh(cx);
-                cx.notify();
-            });
+        self.selected_topic_stats = snapshot.selected_topic_stats;
+        if !self.paused && self.selected_topic.is_some() {
+            self.history
+                .replace(&snapshot.messages, snapshot.messages_truncated);
         }
         let newest = if self.tree_jump.is_none() && self.selected_topic.is_some() && !self.paused {
             snapshot
@@ -861,16 +775,14 @@ impl Explorer {
         // not displace the selected row or move the user's scroll position.
         self.paused = true;
         self.selected_message = Some(id);
-        let properties = self
-            .table
-            .read(cx)
-            .delegate()
-            .rows
+        let rows = &self.history.rows;
+        let properties = rows
             .iter()
             .find(|m| m.id == id)
             .and_then(|m| m.properties.as_ref())
             .map(properties_preview)
             .unwrap_or_else(|| "No MQTT 5 properties".into());
+        let diff_target = self.value_comparison.start(rows, self.selected_topic, id);
         self.fields
             .properties_preview
             .update(cx, |state, cx| state.set_value(properties, window, cx));
@@ -879,6 +791,7 @@ impl Explorer {
         self.fields
             .preview
             .update(cx, |state, cx| state.set_value("Loading…", window, cx));
+        self.preview_lines = 1;
         self.chart_fields.clear();
         let Some(core) = self.core.clone() else {
             return;
@@ -903,6 +816,7 @@ impl Explorer {
                 if this.decode_revision != revision || this.selected_message != Some(id) {
                     return;
                 }
+                let mut diff_text = None;
                 let text = match result {
                     Ok(preview) => {
                         let can_chart = !preview.truncated
@@ -918,6 +832,9 @@ impl Explorer {
                         };
                         if can_chart {
                             this.chart_fields = chart_fields::numeric_fields(&content);
+                        }
+                        if diff_target.is_some() && !binary_fallback && !preview.truncated {
+                            diff_text = Some(content.clone());
                         }
                         let content = if binary_fallback {
                             format!("[Binary payload shown as Hex]\n{content}")
@@ -935,10 +852,18 @@ impl Explorer {
                     }
                     Err(error) => format!("Unable to load payload: {error}"),
                 };
+                this.preview_lines = text.lines().take(8).count().max(1);
                 this.syntax_preview_revision = u64::MAX;
                 this.fields
                     .preview
                     .update(cx, |state, cx| state.set_value(text, window, cx));
+                if let Some(target) = diff_target.filter(|_| this.value_comparison.enabled) {
+                    if let Some(text) = diff_text {
+                        this.load_value_diff(target, text, format, cx);
+                    } else {
+                        this.value_comparison.status = value_diff::Comparison::Unavailable;
+                    }
+                }
                 cx.notify();
             });
         })
@@ -1166,7 +1091,8 @@ impl Explorer {
             snapshot.messages_truncated = false;
             snapshot.message_topics.clear();
         }
-        self.selected_topic_row = None;
+        self.selected_topic_stats = None;
+        self.detail_scroll.set_offset(point(px(0.), px(0.)));
         // The composer belongs to the selected broker. Carrying a topic from
         // another profile across this switch makes accidental publish likely.
         self.fields
@@ -1277,66 +1203,76 @@ impl Explorer {
         .detach();
     }
     fn select_topic(&mut self, id: TopicId, window: &mut Window, cx: &mut Context<Self>) {
+        self.topic_selection_revision = self.topic_selection_revision.wrapping_add(1);
+        let row = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.topics.iter().find(|row| row.id == id));
+        if let Some(row) = row {
+            self.select_topic_details(id, row.name.clone(), Some(row.into()), window, cx);
+        }
+    }
+
+    fn select_topic_details(
+        &mut self,
+        id: TopicId,
+        path: String,
+        stats: Option<app_core::TopicStats>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.selected_topic == Some(id) {
             return;
         }
+        self.selected_topic = Some(id);
+        self.selected_topic_name = path.clone();
+        self.selected_topic_stats = stats;
+        self.fields
+            .topic
+            .update(cx, |state, cx| state.set_value(path, window, cx));
         self.chart_path = None;
         self.fields
             .chart_path
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.selected_topic = Some(id);
-        self.selected_topic_row = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.topics.iter().find(|t| t.id == id))
-            .cloned();
-        if let Some(row) = &self.selected_topic_row {
-            let name = row.name.clone();
-            // A tree search can hide this row while its detail remains selected.
-            self.selected_topic_name = name.clone();
-            self.fields
-                .topic
-                .update(cx, |state, cx| state.set_value(name, window, cx));
-        }
         self.reset_selection(window, cx);
     }
     /// Select a breadcrumb even when its row is outside the currently loaded
     /// tree window. The right pane must remain navigable while the left tree is
     /// virtualized for large brokers.
     fn select_topic_path(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.topics.iter().find(|row| row.name == path))
-            .map(|row| row.id)
-        {
+        let loaded = self.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .topics
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.name == path)
+                .map(|(index, row)| (snapshot.topic_start + index, row.id))
+        });
+        if let Some((index, id)) = loaded {
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
             self.select_topic(id, window, cx);
+            cx.notify();
             return;
         }
         let (Some(core), Some(connection)) = (self.core.clone(), self.selected_connection) else {
             return;
         };
         let generation = self.tree_generation;
-        let selected_path = path.clone();
+        self.topic_selection_revision = self.topic_selection_revision.wrapping_add(1);
+        let revision = self.topic_selection_revision;
         cx.spawn_in(window, async move |view, cx| {
-            let result = match TopicName::new(path) {
-                Ok(topic) => core.topic_id(connection, topic).await,
-                Err(_) => Err(app_core::CoreError::NotFound),
-            };
+            let result = core.topic_node(connection, path.clone()).await;
             let _ = view.update_in(cx, |this, window, cx| {
-                if this.tree_generation != generation {
+                if this.tree_generation != generation || this.topic_selection_revision != revision {
                     return;
                 }
-                if let Ok(id) = result {
-                    this.select_topic(id, window, cx);
-                    // The resolved topic may live outside the current 500-row
-                    // window, so select_topic cannot obtain its display name
-                    // from the loaded rows. Keep both panes synchronized with
-                    // the path the user actually clicked.
-                    this.selected_topic_name = selected_path.clone();
-                    this.fields.topic.update(cx, |state, cx| {
-                        state.set_value(selected_path.clone(), window, cx)
-                    });
+                match result {
+                    Ok(id) => this.select_topic_details(id, path, None, window, cx),
+                    Err(error) => {
+                        this.error = Some(format!("Unable to select topic: {error}"));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1360,20 +1296,16 @@ impl Explorer {
         self.paused = false;
         self.history_loading = false;
         self.history_cursor = None;
-        self.history_exhausted = false;
         self.revision = self.revision.wrapping_add(1);
         self.decode_revision = self.decode_revision.wrapping_add(1);
+        self.value_comparison.reset();
         self.fields
             .preview
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.fields
             .properties_preview
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.table.update(cx, |table, cx| {
-            table.delegate_mut().rows.clear();
-            table.delegate_mut().topics.clear();
-            cx.notify();
-        });
+        self.history.clear();
         cx.notify();
     }
     fn export(
@@ -1530,7 +1462,7 @@ impl Explorer {
                                         }
                                         this.reset_topic_viewport();
                                         this.selected_topic = None;
-                                        this.selected_topic_row = None;
+                                        this.selected_topic_stats = None;
                                         this.selected_topic_name.clear();
                                         this.reset_selection(window, cx);
                                     }
@@ -1584,24 +1516,17 @@ impl Explorer {
         ) else {
             return;
         };
-        if self.history_loading || self.history_exhausted {
-            return;
-        }
-        if self.table.read(cx).delegate().rows.len() >= 500 {
-            self.notice = "Display limit reached; resume live view to reset".into();
-            cx.notify();
+        if self.history_loading
+            || !self.history.more
+            || self.history.rows.len() >= history_ui::MAX_HISTORY_ROWS
+        {
             return;
         }
         let cursor = self.history_cursor.clone().or_else(|| {
-            self.table
-                .read(cx)
-                .delegate()
-                .rows
-                .last()
-                .map(|m| app_core::HistoryCursor {
-                    received_at: m.received_at,
-                    id: m.id,
-                })
+            self.history.rows.last().map(|m| app_core::HistoryCursor {
+                received_at: m.received_at,
+                id: m.id,
+            })
         });
         let Some(cursor) = cursor else {
             return;
@@ -1609,7 +1534,7 @@ impl Explorer {
         self.paused = true;
         self.history_loading = true;
         let revision = self.revision;
-        let remaining = 500 - self.table.read(cx).delegate().rows.len();
+        let remaining = history_ui::MAX_HISTORY_ROWS - self.history.rows.len();
         cx.spawn(async move |view, cx| {
             let result = core
                 .history(connection, topic, Some(cursor), remaining.min(200))
@@ -1623,18 +1548,9 @@ impl Explorer {
                     Ok(page) => {
                         // An absent next cursor marks the final page; it must
                         // not restart from the last displayed row.
-                        this.history_exhausted = page.next.is_none();
+                        let more = page.next.is_some();
                         this.history_cursor = page.next;
-                        this.table.update(cx, |table, cx| {
-                            for message in page.messages {
-                                if !table.delegate().rows.iter().any(|old| old.id == message.id) {
-                                    table.delegate_mut().rows.push(message);
-                                }
-                            }
-                            cx.notify();
-                        });
-                        this.notice =
-                            "History paused; select Resume live to follow new messages".into();
+                        this.history.append(page.messages, more);
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 };
@@ -1917,7 +1833,6 @@ impl Explorer {
         self.revision = self.revision.wrapping_add(1);
         self.history_loading = false;
         self.history_cursor = None;
-        self.history_exhausted = false;
         let editor_generation = self.editor_generation;
         let connect_after_save = std::mem::take(&mut self.connect_after_save);
         // Allocate a draft ID once, including when a later credential or
@@ -2184,6 +2099,7 @@ impl Explorer {
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_syntax(cx);
+        sidebar_ui::sync_editor_palette(cx);
         // Theme changes reload typography; retain this window's chosen zoom.
         let expected = 16. * f32::from(self.zoom_steps) / 10.;
         if (f32::from(cx.theme().font_size) - expected).abs() > 0.01 {
@@ -2199,11 +2115,6 @@ impl Render for Explorer {
         let quick_preview = self.settings.as_ref().is_some_and(|s| s.quick_preview);
         let show_activity = self.settings.as_ref().is_none_or(|s| s.show_activity);
         let selected = self.selected_connection;
-        let qos_view = cx.weak_entity();
-        let curve_view = cx.weak_entity();
-        let color_view = cx.weak_entity();
-        let height_view = cx.weak_entity();
-        let encoding_view = cx.weak_entity();
         let selected_topic = self.selected_topic;
         let topics = self
             .snapshot
@@ -2266,7 +2177,6 @@ impl Render for Explorer {
         let browsing_topics = self.search.is_empty();
         let topics_truncated =
             !browsing_topics && self.snapshot.as_ref().is_some_and(|s| s.topics_truncated);
-        let messages_truncated = self.snapshot.as_ref().is_some_and(|s| s.messages_truncated);
         let tree = div()
             .id("topic-tree")
             .role(Role::Tree)
@@ -2481,964 +2391,27 @@ impl Render for Explorer {
                     .child(format!("Showing first {topic_total} search matches. Narrow the search to see other matches.")))
             })
             .into_any_element();
-        let subscription_needle = self.subscription_search.read(cx).value().to_lowercase();
-        let matching_subscriptions: Vec<_> = self
-            .saved_subscriptions
-            .iter()
-            .filter(|subscription| {
-                subscription
-                    .filter
-                    .as_str()
-                    .to_lowercase()
-                    .contains(&subscription_needle)
-            })
-            .take(21)
-            .cloned()
-            .collect();
-        let subscriptions_truncated = matching_subscriptions.len() > 20;
-        let subscription_controls = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div().flex().gap_2().child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&self.fields.filter).aria_label("Subscription filter")),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("subscription-qos")
-                            .label(format!("Subscribe QoS: {:?}", self.subscription_qos))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.subscription_qos = match this.subscription_qos {
-                                    QoS::AtMostOnce => QoS::AtLeastOnce,
-                                    QoS::AtLeastOnce => QoS::ExactlyOnce,
-                                    QoS::ExactlyOnce => QoS::AtMostOnce,
-                                };
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("subscribe")
-                            .label("Subscribe")
-                            .disabled(selected.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let filter = this.fields.filter.read(cx).value().to_string();
-                                match TopicFilter::new(filter) {
-                                    Ok(filter) => {
-                                        if let (Some(core), Some(id)) =
-                                            (this.core.clone(), this.selected_connection)
-                                        {
-                                            let qos = this.subscription_qos;
-                                            this.subscription_action(
-                                                        id,
-                                                        async move {
-                                                            core.subscribe(id, filter, qos).await
-                                                        },
-                                                        "Subscription requested",
-                                                        cx,
-                                                    )
-                                        }
-                                    }
-                                    Err(error) => {
-                                        this.error = Some(error.to_string());
-                                        cx.notify();
-                                    }
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("unsubscribe")
-                            .label("Unsubscribe")
-                            .disabled(selected.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let filter = this.fields.filter.read(cx).value().to_string();
-                                match TopicFilter::new(filter) {
-                                    Ok(filter) => {
-                                        if let (Some(core), Some(id)) =
-                                            (this.core.clone(), this.selected_connection)
-                                        {
-                                            this.subscription_action(
-                                                id,
-                                                async move { core.unsubscribe(id, filter).await },
-                                                "Unsubscribe requested",
-                                                cx,
-                                            )
-                                        }
-                                    }
-                                    Err(error) => {
-                                        this.error = Some(error.to_string());
-                                        cx.notify();
-                                    }
-                                }
-                            })),
-                    ),
-            )
-            .when(selected.is_some(), |d| {
-                d.child(
-                    Input::new(&self.subscription_search).aria_label("Search saved subscriptions"),
-                )
-                .children(
-                    matching_subscriptions
-                        .into_iter()
-                        .take(20)
-                        .map(|subscription| {
-                            let filter = subscription.filter.as_str().to_owned();
-                            let label = format!("{}  ·  {:?}", filter, subscription.qos);
-                            Button::new(SharedString::from(format!("saved-filter-{filter}")))
-                                .label(label)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.fields.filter.update(cx, |state, cx| {
-                                        state.set_value(filter.clone(), window, cx)
-                                    });
-                                    this.subscription_qos = subscription.qos;
-                                    cx.notify();
-                                }))
-                        }),
-                )
-                .when(subscriptions_truncated, |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Showing first 20 matching filters; refine the search"),
-                    )
-                })
-            })
-            .into_any_element();
-        let commands = div()
-            .id("publish-composer")
-            .role(Role::Group)
-            .aria_label("Publish message")
-            .aria_description("Control+Enter publishes the current draft. Control+Shift+P focuses the payload editor.")
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform) {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    this.publish_composer(cx);
+        let detail = self.detail_sidebar(
+            (window.viewport_size().width * (1. - self.split_fraction)).max(ui_px(250., cx)),
+            connection_state == "Connected",
+            stats,
+            cx,
+        );
+        // This is view state, not a one-off notice. Leaving History or resuming
+        // live must also clear the pause announcement for assistive technology.
+        let status = self
+            .error
+            .as_deref()
+            .unwrap_or_else(|| {
+                if self.paused {
+                    "Live view paused; use Resume live updates to follow new messages"
+                } else if self.notice.is_empty() {
+                    "Ready"
+                } else {
+                    &self.notice
                 }
-            }))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_4()
-            .pb_2()
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(div().flex().flex_col().child(div().text_xs().text_color(muted).child("Topic")).child(div().border_b_1().border_color(border).child(Input::new(&self.fields.topic).appearance(false).cleanable(true).aria_label("Publish topic")))),
-                    ),
-            )
-            .child(div().flex().items_center().gap_2()
-                .children([
-                    ("payload-utf8", "raw", PayloadInputMode::Utf8),
-                    ("payload-xml", "xml", PayloadInputMode::Xml),
-                    ("payload-json", "json", PayloadInputMode::Json),
-                ].into_iter().map(|(id,label,mode)| Button::new(id).ghost().accessibility_label(format!("Publish format: {label}")).toggled(self.payload_mode==mode)
-                    .tooltip(format!("Publish as {} text",label.to_uppercase()))
-                    .w(ui_px(52., cx)).h(ui_px(52., cx))
-                    .child(div().flex().flex_col().items_center().gap_2().child(label)
-                        .child(div().size(ui_px(18., cx)).rounded_full().border_2().border_color(if self.payload_mode == mode {rgb(0x335c67)} else {rgb(0x888888)})
-                            .flex().items_center().justify_center()
-                            .when(self.payload_mode == mode, |d| d.child(div().size(ui_px(8., cx)).rounded_full().bg(rgb(0x335c67))))))
-                    .on_click(cx.listener(move|this,_,_,cx| { this.payload_mode=mode;cx.notify(); }))))
-                .child(div().flex_1())
-                .when(self.payload_mode == PayloadInputMode::Json, |d| d.child(
-                    Button::new("format-publish-json").ghost().icon(IconName::TextAlignStart)
-                        .accessibility_label("Format JSON").tooltip("Format JSON").on_click(cx.listener(|this, _, window, cx| {
-                            let value = this.fields.payload.read(cx).value();
-                            if value.len() > 1024 * 1024 {
-                                this.error = Some("JSON formatting is limited to 1 MiB; publishing keeps the 16 MiB limit".into());
-                            } else {
-                                match serde_json::from_str::<serde_json::Value>(&value).and_then(|v| serde_json::to_string_pretty(&v)) {
-                                    Ok(value) => this.fields.payload.update(cx, |state,cx|state.set_value(value,window,cx)),
-                                    Err(error) => this.error = Some(format!("Format error: {error}")),
-                                }
-                            }
-                            cx.notify();
-                        }))
-                ))
-                .child(Button::new("import-payload-file").ghost().icon(IconName::Paperclip)
-                    .accessibility_label("Open payload file").tooltip("Open a payload file (up to 16 MiB)")
-                    .disabled(self.import_pending)
-                    .on_click(cx.listener(|this,_,window,cx|this.import_publish_file(window,cx))))
-                .child(div().flex_1())
-                .child(Button::new("publish")
-                            .bg(rgb(0x335c67)).text_color(rgb(0xffffff)).icon(IconName::Send).label("PUBLISH")
-                            .disabled(selected.is_none() || self.import_pending)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.publish_composer(cx);
-                            }))))
-            .child(div().flex().bg(surface).border_t_1().border_color(border)
-                .child(Editor::new(&self.fields.payload).appearance(false).h(ui_px(200., cx)).aria_label("Publish payload")))
-            .child(div().flex().items_center().justify_end().gap_3()
-                .child(Button::new("binary-encoding").ghost().label(match self.payload_mode { PayloadInputMode::Hex => "Hex ▾", PayloadInputMode::Base64 => "Base64 ▾", _ => "UTF-8 ▾" })
-                    .accessibility_label("Publish byte encoding")
-                    .dropdown_menu(move |menu, _, _| {
-                        [("UTF-8", PayloadInputMode::Utf8), ("Hex", PayloadInputMode::Hex), ("Base64", PayloadInputMode::Base64)]
-                            .into_iter().fold(menu, |menu, (label, mode)| { let view=encoding_view.clone(); menu.item(PopupMenuItem::new(label).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.payload_mode=mode;cx.notify();});})) })
-                    }))
-                .child(Button::new("qos").ghost().label(format!("QoS  {}  ▾",qos_number(self.qos)))
-                    .dropdown_menu(move |menu, _, _| {
-                        [("0", QoS::AtMostOnce), ("1", QoS::AtLeastOnce), ("2", QoS::ExactlyOnce)]
-                            .into_iter().fold(menu, |menu,(label,qos)| {let view=qos_view.clone();menu.item(PopupMenuItem::new(label).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.qos=qos;cx.notify();});}))})
-                    }))
-                .child(Checkbox::new("retain").label("retain").checked(self.retain).on_change(cx.listener(|this,value,_,cx|{this.retain = *value;cx.notify();}))))
-            .child(
-                Button::new("publish-properties-toggle").toggled(self.publish_properties_open)
-                    .label(if self.publish_properties_open {
-                        "▾ MQTT 5 properties"
-                    } else {
-                        "▸ MQTT 5 properties"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.publish_properties_open = !this.publish_properties_open;
-                        cx.notify();
-                    })),
-            )
-            .when(self.publish_properties_open, |d| {
-                d.child(div().text_xs().text_color(muted).child("Optional JSON, up to 16 KiB"))
-                    .child(Textarea::new(&self.fields.publish_properties).h(ui_px(60., cx)).aria_label("MQTT 5 publish properties JSON"))
             })
-            .child(
-                Button::new("subscriptions-toggle").toggled(self.subscriptions_open)
-                    .label(format!("{} Saved subscriptions ({})", if self.subscriptions_open { "▾" } else { "▸" }, self.saved_subscriptions.len()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.subscriptions_open = !this.subscriptions_open;
-                        cx.notify();
-                    })),
-            )
-            .when(self.subscriptions_open, |d| d.child(subscription_controls))
-            .into_any_element();
-        let formats = [
-            ("Raw", Format::Raw),
-            ("Text", Format::Utf8),
-            ("JSON", Format::Json),
-            ("Hex", Format::Hex),
-            ("Base64", Format::Base64),
-        ];
-        let topic_name = self.selected_topic_name.clone();
-        let selected_meta = self
-            .table
-            .read(cx)
-            .delegate()
-            .rows
-            .iter()
-            .find(|m| Some(m.id) == self.selected_message)
-            .cloned();
-        let topic_panel = div()
-            .id("topic-details")
-            .role(Role::Group)
-            .aria_label("Selected topic")
-            .w_full()
-            .flex()
-            .flex_col()
-            .bg(bg)
-            .mb_3()
-            .border_b_1()
-            .border_color(border)
-            .child(
-                div()
-                    .h(ui_px(56., cx))
-                    .px_6()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_size(ui_px(15., cx)).child("Topic"))
-                    .child(
-                        Button::new("copy-topic")
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .accessibility_label("Copy topic")
-                            .disabled(topic_name.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    this.selected_topic_name.clone(),
-                                ));
-                            })),
-                    )
-                    .child(
-                        Button::new("clear-retained-topic")
-                            .ghost()
-                            .icon(IconName::Trash)
-                            .accessibility_label("Clear retained topic")
-                            .tooltip("Clear this topic's retained payload on the broker")
-                            .disabled(topic_name.is_empty() || connection_state != "Connected")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_clear_retained(window, cx)
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("topic-panel")
-                            .toggled(self.topic_open)
-                            .ghost()
-                            .icon(if self.topic_open {
-                                IconName::ChevronUp
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .accessibility_label("Toggle Topic panel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.topic_open = !this.topic_open;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(self.topic_open, |d| {
-                d.child(
-                    div()
-                        .min_h(ui_px(52., cx))
-                        .px_6()
-                        .pb_3()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .when(!topic_name.is_empty(), |d| {
-                            d.children(topic_name.split('/').enumerate().map(|(i, part)| {
-                                let path = topic_name
-                                    .split('/')
-                                    .take(i + 1)
-                                    .collect::<Vec<_>>()
-                                    .join("/");
-                                let ancestor = self
-                                    .snapshot
-                                    .as_ref()
-                                    .and_then(|s| s.topics.iter().find(|topic| topic.name == path))
-                                    .map(|topic| topic.id);
-                                let path_for_click = path.clone();
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .when(i > 0, |d| d.child("/"))
-                                    .child(
-                                        Button::new(("topic-crumb", i))
-                                            .ghost()
-                                            .accessibility_label(format!("Select topic: {path}"))
-                                            .tooltip(path.clone())
-                                            .disabled(false)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if let Some(id) = ancestor {
-                                                    this.select_topic(id, window, cx);
-                                                } else {
-                                                    this.select_topic_path(
-                                                        path_for_click.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            }))
-                                            .px_1()
-                                            .py_1()
-                                            .bg(rgb(0x335c67))
-                                            .text_color(rgb(0xffffff))
-                                            .rounded_sm()
-                                            .text_size(ui_px(14., cx))
-                                            .label(if part.is_empty() {
-                                                "(empty level)".to_string()
-                                            } else {
-                                                part.to_string()
-                                            }),
-                                    )
-                            }))
-                        }),
-                )
-            })
-            .into_any_element();
-        let value_panel = div()
-            .id("value-details")
-            .role(Role::Group)
-            .aria_label("Message value and history")
-            .flex()
-            .flex_col()
-            .w_full()
-            .mb_3()
-            .bg(bg)
-            .border_b_1()
-            .border_color(border)
-            .child(
-                div()
-                    .h(ui_px(56., cx))
-                    .px_6()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_size(ui_px(15., cx)).child("Value"))
-                    .child(Button::new("toggle-chart").ghost().toggled(self.chart_open).icon(IconName::ChartLine).tooltip("Show or hide numeric chart")
-                        .accessibility_label(if self.chart_open {"Hide chart"} else {"Show chart"})
-                        .disabled(selected_topic.is_none()).on_click(cx.listener(|this,_,_,cx|{
-                            this.chart_cancel.store(true,std::sync::atomic::Ordering::Relaxed);
-                            this.chart_revision=this.chart_revision.wrapping_add(1);this.chart_loading=false;
-                            this.chart_open = !this.chart_open;if this.chart_open {this.refresh_chart(cx);}cx.notify();
-                        })))
-                    .when(!self.chart_fields.is_empty(),|d| {
-                        let fields=self.chart_fields.clone();
-                        let view=cx.weak_entity();
-                        d.child(Button::new("chart-numeric-field").ghost().label("Plot ▾")
-                            .accessibility_label("Add numeric value to charts")
-                            .dropdown_menu(move |menu,_,_|fields.iter().fold(menu,|menu,(path,value)| {
-                                let path=path.clone();let view=view.clone();
-                                let label=if path.is_empty(){format!("Value: {value}")}else{format!("{path}: {value}")};
-                                menu.item(PopupMenuItem::new(label).on_click(move |_,window,cx|{
-                                    let _=view.update(cx,|this,cx|{
-                                        this.chart_path=(!path.is_empty()).then_some(path.clone());
-                                        this.fields.chart_path.update(cx,|state,cx|state.set_value(path.clone(),window,cx));
-                                        this.chart_cancel.store(true,std::sync::atomic::Ordering::Relaxed);
-                                        this.chart_revision=this.chart_revision.wrapping_add(1);
-                                        this.chart_loading=false;
-                                        this.chart=None;
-                                        this.chart_newest=None;
-                                        if this.chart_open && !this.chart_paused {this.refresh_chart(cx);}
-                                        this.pin_chart(cx);
-                                    });
-                                }))
-                            })))
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("copy-preview")
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .accessibility_label("Copy value")
-                            .disabled(self.selected_message.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    this.fields.preview.read(cx).value().to_string(),
-                                ));
-                            })),
-                    )
-                    .child(
-                        Button::new("value-panel").toggled(self.value_open)
-                            .ghost()
-                            .icon(if self.value_open {
-                                IconName::ChevronUp
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .accessibility_label("Toggle Value panel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.value_open = !this.value_open;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(self.value_open, |d| {
-                d.when(self.chart_open, |d| {
-                    let display = self
-                        .chart
-                        .clone()
-                        .unwrap_or_default()
-                        .filtered(self.chart_range, std::time::SystemTime::now());
-                    d.child(
-                        div()
-                            .px_6()
-                            .pb_2()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Input::new(&self.fields.chart_path)
-                                            .aria_label("Chart JSON path")
-                                            .appearance(false),
-                                    )
-                                    .child(
-                                        Button::new("chart-path-apply")
-                                            .ghost()
-                                            .label("Apply")
-                                            .disabled(self.chart_loading)
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    let path=this.fields.chart_path.read(cx).value().trim().to_owned();
-                                                    this.chart_path=(!path.is_empty()).then_some(path);
-                                                    this.chart_paused=false;
-                                                    this.refresh_chart(cx)
-                                                }),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("chart-pause")
-                                            .toggled(self.chart_paused)
-                                            .ghost()
-                                            .icon(if self.chart_paused {
-                                                IconName::Play
-                                            } else {
-                                                IconName::Pause
-                                            })
-                                            .accessibility_label(if self.chart_paused{"Resume chart"}else{"Pause chart"})
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.chart_paused = !this.chart_paused;
-                                                if this.chart_paused {
-                                                    this.chart_cancel.store(true,std::sync::atomic::Ordering::Relaxed);
-                                                    this.chart_revision =
-                                                        this.chart_revision.wrapping_add(1);
-                                                    this.chart_loading = false;
-                                                }
-                                                if !this.chart_paused {
-                                                    this.refresh_chart(cx);
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("chart-clear")
-                                            .ghost()
-                                            .icon(IconName::Trash)
-                                            .accessibility_label("Clear chart")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.chart_cleared_at =
-                                                    Some(std::time::SystemTime::now());
-                                                this.chart = Some(Default::default());
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(Button::new("pin-chart").ghost().icon(IconName::Plus).accessibility_label("Add to charts panel").on_click(cx.listener(|this,_,_,cx|this.pin_chart(cx))))
-                                    .child(Button::new("chart-settings-toggle").toggled(self.chart_settings_open).ghost().icon(IconName::Settings).accessibility_label("Chart settings").on_click(cx.listener(|this,_,_,cx|{this.chart_settings_open = !this.chart_settings_open;cx.notify();}))),
-                            )
-                            .when(self.chart_settings_open, |d| d.child(div().flex().flex_col().gap_1()
-                                .child(div().flex().flex_wrap().gap_1()
-                                    .child(Button::new("chart-interpolation").ghost().label(format!("{:?} ▾",self.chart_options.interpolation)).dropdown_menu(move |menu,_,_| {
-                                        use chart_ui::Interpolation::*;
-                                        [("curve",Curve),("linear",Linear),("step before",StepBefore),("step after",StepAfter),("cubic basis spline",Basis)].into_iter().fold(menu,|menu,(name,value)|{let view=curve_view.clone();menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.chart_options.interpolation=value;cx.notify();});}))})
-                                    }))
-                                    .child(Button::new("chart-color").ghost().label("Color ▾").dropdown_menu(move|menu,_,_|{
-                                        [("Teal",0x335c67),("Blue",0x1976d2),("Orange",0xed6c02),("Green",0x2e7d32),("Purple",0x9c27b0)].into_iter().fold(menu,|menu,(name,color)|{let view=color_view.clone();menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.chart_options.color=Some(rgb(color).into());cx.notify();});}))})
-                                    }))
-                                    .child(Button::new("chart-height").ghost().label("Height ▾").dropdown_menu(move|menu,_,_|{
-                                        [("Small",110.),("Medium",180.),("Large",280.)].into_iter().fold(menu,|menu,(name,height)|{let view=height_view.clone();menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.chart_options.height=px(height);cx.notify();});}))})
-                                    })))
-                                .child(div().flex().items_center().gap_1()
-                                    .child(div().text_xs().child("Y min"))
-                                    .child(Input::new(&self.fields.chart_y_min).aria_label("Chart Y minimum"))
-                                    .child(div().text_xs().child("Y max"))
-                                    .child(Input::new(&self.fields.chart_y_max).aria_label("Chart Y maximum"))
-                                    .child(Button::new("chart-y-apply").ghost().label("Apply").on_click(cx.listener(|this,_,_,cx|{
-                                        let parse=|text:SharedString|->Result<Option<f64>,()> {if text.trim().is_empty(){Ok(None)}else{text.parse::<f64>().ok().filter(|n|n.is_finite()).map(Some).ok_or(())}};
-                                        match (parse(this.fields.chart_y_min.read(cx).value()),parse(this.fields.chart_y_max.read(cx).value())) {
-                                            (Ok(min),Ok(max)) if min.zip(max).is_none_or(|(a,b)|a<b)=>{this.chart_options.y_min=min;this.chart_options.y_max=max;this.error=None;}
-                                            _=>this.error=Some("Chart bounds must be finite numbers with minimum below maximum".into()),
-                                        }cx.notify();
-                                    }))))))
-                            .child(
-                                div().flex().gap_1().children(
-                                    [
-                                        ("All", None),
-                                        ("1m", Some(Duration::from_secs(60))),
-                                        ("5m", Some(Duration::from_secs(300))),
-                                        ("1h", Some(Duration::from_secs(3600))),
-                                    ]
-                                    .into_iter()
-                                    .map(
-                                        |(label, duration)| {
-                                            Button::new(label).ghost().label(label).on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.chart_range = duration;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                        },
-                                    ),
-                                ),
-                            )
-                            .when(self.chart_loading, |d| {
-                                d.child(div().text_xs().child("Loading chart…"))
-                            })
-                            .child(chart_ui::render_chart(
-                                &display,
-                                self.chart_hover,
-                                self.chart_bounds.clone(),
-                                chart_ui::ChartOptions{height:ui_px(f32::from(self.chart_options.height),cx),..self.chart_options},
-                                cx,
-                            ))
-                            .when(display.skipped > 0, |d| {
-                                d.child(div().text_xs().text_color(muted).child(format!(
-                                    "{} messages omitted (non-numeric, expired or above 4 KiB)",
-                                    display.skipped
-                                )))
-                            }),
-                    )
-                })
-                .when(selected_meta.is_some() || self.history_open, |d| {
-                    d.child(
-                        div()
-                            .px_6()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .children(formats.into_iter().map(|(label, format)| {
-                                Button::new(label)
-                                    .ghost()
-                                    .selected(self.format==format)
-                                    .toggled(self.format==format)
-                                    .accessibility_label(format!("Value format: {label}"))
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.format = format;
-                                        if let Some(id) = this.selected_message {
-                                            let paused = this.paused;
-                                            this.select_message(id, window, cx);
-                                            this.paused = paused;
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    }))
-                            }))
-                            .child(div().flex_1())
-                            .when(selected_meta.as_ref().is_some_and(|m| m.retain), |d| {
-                                d.child(
-                                    div()
-                                        .px_1()
-                                        .bg(rgb(0xffc107))
-                                        .text_color(rgb(0x222222))
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .child("RETAINED"),
-                                )
-                            }),
-                    )
-                    .when_some(selected_meta.as_ref(), |d, m| {
-                        // Keep the message metadata on the same right-aligned
-                        // baseline as MQTT Explorer. This leaves the payload
-                        // editor visually quiet and keeps the timestamp readable
-                        // in the narrow sidebar.
-                        d.child(
-                            div()
-                                .px_6()
-                                .flex()
-                                .justify_end()
-                                .items_center()
-                                .gap_4()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("QoS: {}", qos_number(m.qos)))
-                                .child(display_time(
-                                    m.received_at,
-                                    self.settings
-                                        .as_ref()
-                                        .map(|s| s.time_format)
-                                        .unwrap_or_default(),
-                                )),
-                        )
-                        .when(m.payload_len == 0, |d| {
-                            d.child(
-                                div()
-                                    .px_6()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Empty payload (0 bytes)"),
-                            )
-                        })
-                    })
-                    .child(
-                        div().px_4().child(
-                            Editor::new(&self.fields.preview)
-                                .appearance(false)
-                                .readonly(true)
-                                // Grow short structured values so line two is
-                                // not clipped by the History bar; long values
-                                // keep an independently scrollable viewport.
-                                .h(ui_px(
-                                    (self
-                                        .fields
-                                        .preview
-                                        .read(cx)
-                                        .value()
-                                        .lines()
-                                        .count()
-                                        .clamp(1, 8) as f32
-                                        * 20.)
-                                        + 12.,
-                                    cx,
-                                ))
-                                .aria_label("Message payload preview"),
-                        ),
-                    )
-                    .child(
-                        Button::new("value-history").toggled(self.history_open)
-                            .ghost()
-                            .w_full()
-                            .bg(surface)
-                            .child(div().w_full().flex().items_center().child(
-                                if self.history_open {
-                                    "▾ History"
-                                } else {
-                                    "▸ History"
-                                },
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.history_open = !this.history_open;
-                                cx.notify();
-                            })),
-                    )
-                })
-                .when(self.history_open, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(
-                                Button::new("older")
-                                    .label("Load older")
-                                    .disabled(selected_topic.is_none() || self.history_exhausted)
-                                    .on_click(cx.listener(|this, _, _, cx| this.load_older(cx))),
-                            )
-                            .child(
-                                Button::new("export-csv")
-                                    .label("Export CSV")
-                                    .disabled(selected.is_none())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.export(app_core::ExportFormat::Csv, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("export-jsonl")
-                                    .label("Export JSONL")
-                                    .disabled(selected.is_none())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.export(app_core::ExportFormat::Jsonl, window, cx)
-                                    })),
-                            ),
-                    )
-                    .when(messages_truncated, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("Showing recent messages"),
-                        )
-                    })
-                    .when(self.history_exhausted, |d| {
-                        d.child(div().text_xs().text_color(muted).child("End of history"))
-                    })
-                    .child(
-                        div()
-                            .h(ui_px(180., cx))
-                            .border_1()
-                            .border_color(border)
-                            .child(
-                                DataTable::new(&self.table)
-                                    .accessibility_label("Messages")
-                                    .bordered(false),
-                            ),
-                    )
-                    .child(div().text_xs().text_color(muted).child("MQTT 5 properties"))
-                    .child(
-                        Textarea::new(&self.fields.properties_preview)
-                            .readonly(true)
-                            .h(ui_px(70., cx))
-                            .aria_label("Message MQTT 5 properties"),
-                    )
-                })
-            })
-            .into_any_element();
-        let publish_panel = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .mb_3()
-            .bg(bg)
-            .border_b_1()
-            .border_color(border)
-            .child(
-                div()
-                    .h(ui_px(56., cx))
-                    .px_6()
-                    .flex()
-                    .items_center()
-                    .child(div().text_size(ui_px(15., cx)).child("Publish"))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("publish-panel")
-                            .toggled(self.publish_open)
-                            .ghost()
-                            .icon(if self.publish_open {
-                                IconName::ChevronUp
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .accessibility_label("Toggle Publish panel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.publish_open = !this.publish_open;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(self.publish_open, |d| {
-                d.child(commands)
-                    .child(
-                        div().px_4().pb_2().child(
-                            Button::new("publish-history")
-                                .toggled(self.publish_history_open)
-                                .ghost()
-                                .w_full()
-                                .bg(surface)
-                                .child(div().w_full().flex().items_center().child(
-                                    if self.publish_history_open {
-                                        "▾ History"
-                                    } else {
-                                        "▸ History"
-                                    },
-                                ))
-                                .accessibility_label("Publish history")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.publish_history_open = !this.publish_history_open;
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .when(self.publish_history_open, |d| {
-                        let entries: Vec<_> = self
-                            .published
-                            .iter()
-                            .filter(|entry| Some(entry.connection) == selected)
-                            .cloned()
-                            .collect();
-                        d.child(div().px_4().text_xs().text_color(muted).child(
-                            "Queued in this app session; broker acceptance is not confirmed",
-                        ))
-                        .when(entries.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .px_4()
-                                    .pb_3()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("No publishes queued in this session"),
-                            )
-                        })
-                        .children(entries.into_iter().enumerate().map(|(index, entry)| {
-                            let label = format!(
-                                "{}  ·  {} B  ·  {:?}{}{}",
-                                entry.topic,
-                                entry.bytes,
-                                entry.qos,
-                                if entry.retain { "  ·  retained" } else { "" },
-                                if entry.input.is_some() {
-                                    "  ·  reuse"
-                                } else {
-                                    "  ·  payload too large to reuse"
-                                }
-                            );
-                            Button::new(SharedString::from(format!("published-{index}")))
-                                .label(label)
-                                .disabled(entry.input.is_none())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(input) = &entry.input {
-                                        this.fields.topic.update(cx, |state, cx| {
-                                            state.set_value(entry.topic.clone(), window, cx)
-                                        });
-                                        this.fields.payload.update(cx, |state, cx| {
-                                            state.set_value(input.clone(), window, cx)
-                                        });
-                                        this.fields.publish_properties.update(cx, |state, cx| {
-                                            state.set_value(entry.properties.clone(), window, cx)
-                                        });
-                                        if !entry.properties.trim().is_empty() {
-                                            this.publish_properties_open = true;
-                                        }
-                                        this.payload_mode = entry.mode;
-                                        this.qos = entry.qos;
-                                        this.retain = entry.retain;
-                                        cx.notify();
-                                    }
-                                }))
-                        }))
-                    })
-            })
-            .into_any_element();
-        let stats_panel = div()
-            .id("statistics-panel")
-            .role(Role::Group)
-            .aria_label(format!("Statistics. {stats}"))
-            .flex()
-            .flex_col()
-            .w_full()
-            .bg(bg)
-            .border_b_1()
-            .border_color(border)
-            .child(
-                div()
-                    .h(ui_px(56., cx))
-                    .px_6()
-                    .flex()
-                    .items_center()
-                    .child(div().text_size(ui_px(15., cx)).child("Stats"))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("stats-panel")
-                            .toggled(self.stats_open)
-                            .ghost()
-                            .icon(if self.stats_open {
-                                IconName::ChevronUp
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .accessibility_label("Toggle Stats panel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.stats_open = !this.stats_open;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(self.stats_open, |d| {
-                d.child(
-                    div()
-                        .px_6()
-                        .pb_5()
-                        .text_sm()
-                        .when_some(self.selected_topic_row.as_ref(), |d, topic| {
-                            d.child(div().child(format!("Messages: #{}", topic.count)))
-                                .child(div().child(format!("Subtopics: {}", topic.subtopics)))
-                                .child(div().child(format!(
-                                    "Messages Subtopics: #{}",
-                                    topic.subtree_messages
-                                )))
-                        })
-                        .child(
-                            div().mt_3().text_xs().text_color(muted).children(
-                                stats
-                                    .split("  ·  ")
-                                    .map(|line| div().child(line.to_owned())),
-                            ),
-                        ),
-                )
-                .when(
-                    self.snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.degraded),
-                    |d| {
-                        d.child(
-                            Button::new("retry-archive")
-                                .label("Retry archive")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(core) = this.core.clone() {
-                                        this.action(
-                                            async move { core.flush().await },
-                                            "Archive retry completed",
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        )
-                    },
-                )
-            })
-            .into_any_element();
+            .to_owned();
         div()
             .id("explorer-workspace")
             .role(Role::Group)
@@ -3462,6 +2435,7 @@ impl Render for Explorer {
                 cx.listener(|this, _: &accessibility_ui::FocusPublish, window, cx| {
                         if !this.editing && !window.has_active_dialog(cx) {
                             this.publish_open = true;
+                            this.detail_scroll.scroll_to_top_of_item(sidebar_ui::PUBLISH_CARD_INDEX);
                             cx.on_next_frame(window,|this,window,cx|{this.fields.payload.update(cx,|state,cx|state.focus(window,cx));});
                         cx.notify();
                     }
@@ -3681,16 +2655,22 @@ impl Render for Explorer {
                                             } else {
                                                 "Pause live updates"
                                             })
+                                            .tooltip(if self.paused {
+                                                "Resume live updates"
+                                            } else {
+                                                "Pause live updates"
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.paused = !this.paused;
                                                 this.history_loading = false;
                                                 this.revision = this.revision.wrapping_add(1);
                                                 this.history_cursor = None;
-                                                this.history_exhausted = false;
                                                 if !this.paused {
+                                                    this.history.scroll_to_latest();
                                                     this.selected_message = None;
                                                     this.decode_revision =
                                                         this.decode_revision.wrapping_add(1);
+                                                    this.value_comparison.reset();
                                                     this.fields.preview.update(cx, |state, cx| {
                                                         state.set_value("", window, cx)
                                                     });
@@ -3831,24 +2811,7 @@ impl Render for Explorer {
                                                 }),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .w((window.viewport_size().width
-                                                * (1. - self.split_fraction))
-                                                .max(ui_px(250., cx)))
-                                            .bg(surface)
-                                            .flex_shrink_0()
-                                            .min_w_0()
-                                            .h_full()
-                                            .flex()
-                                            .flex_col()
-                                            .id("detail-scroll")
-                                            .overflow_y_scroll()
-                                            .child(topic_panel)
-                                            .child(value_panel)
-                                            .child(publish_panel)
-                                            .child(stats_panel),
-                                    ),
+                                    .child(detail),
                             )
                             .child(
                                 div()
@@ -3866,13 +2829,7 @@ impl Render for Explorer {
                                             .set_live(gpui_kit::accesskit::Live::Polite);
                                         builder.parent_node().set_live_atomic();
                                     })
-                                    .aria_label(self.error.clone().unwrap_or_else(|| {
-                                        if self.notice.is_empty() {
-                                            "Ready".into()
-                                        } else {
-                                            self.notice.clone()
-                                        }
-                                    }))
+                                    .aria_label(status.clone())
                                     .h(ui_px(24., cx))
                                     .px_4()
                                     .flex()
@@ -3881,13 +2838,7 @@ impl Render for Explorer {
                                     .border_color(border)
                                     .text_xs()
                                     .text_color(muted)
-                                    .child(self.error.clone().unwrap_or_else(|| {
-                                        if self.notice.is_empty() {
-                                            "Ready".into()
-                                        } else {
-                                            self.notice.clone()
-                                        }
-                                    })),
+                                    .child(status),
                             ),
                     ),
             )

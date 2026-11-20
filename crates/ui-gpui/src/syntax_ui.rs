@@ -30,6 +30,25 @@ pub(super) fn install_highlighter(state: &mut EditorState, cx: &mut Context<Edit
 
 type Spans = Vec<(Range<usize>, &'static str)>;
 
+pub(super) fn preview_highlights(
+    language: &str,
+    text: &str,
+    resolver: &dyn HighlightStyleResolver,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if text.len() > MAX_HIGHLIGHT_BYTES {
+        return Vec::new();
+    }
+    let spans = match language {
+        "json" => json_spans(text),
+        "xml" => xml_spans(text),
+        _ => return Vec::new(),
+    };
+    spans
+        .into_iter()
+        .filter_map(|(span, name)| Some((span, resolver.style(name)?)))
+        .collect()
+}
+
 struct PayloadHighlighter {
     language: SharedString,
     spans: Spans,

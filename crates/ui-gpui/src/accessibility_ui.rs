@@ -260,13 +260,15 @@ impl Explorer {
             return;
         }
         let mut regions = vec![self.fields.search.focus_handle(cx), self.tree_focus.clone()];
-        if self.selected_message.is_some() {
-            self.value_open = true;
-            regions.push(self.fields.preview.focus_handle(cx));
+        let value = self.value_focus(cx);
+        if let Some(focus) = value.clone() {
+            regions.push(focus);
         }
+        let publish_topic = self.fields.topic.focus_handle(cx);
+        let publish_payload = self.fields.payload.focus_handle(cx);
         regions.extend([
-            self.fields.topic.focus_handle(cx),
-            self.fields.payload.focus_handle(cx),
+            publish_topic.clone(),
+            publish_payload.clone(),
             self.status_focus.clone(),
         ]);
         let current = regions
@@ -279,8 +281,16 @@ impl Explorer {
         } else {
             current.map_or(0, |i| (i + 1) % regions.len())
         };
-        self.publish_open = true;
         let target = regions[next].clone();
+        if value.as_ref() == Some(&target) {
+            self.value_open = true;
+            self.detail_scroll
+                .scroll_to_top_of_item(super::sidebar_ui::VALUE_CARD_INDEX);
+        } else if target == publish_topic || target == publish_payload {
+            self.publish_open = true;
+            self.detail_scroll
+                .scroll_to_top_of_item(super::sidebar_ui::PUBLISH_CARD_INDEX);
+        }
         // Collapsed editors must be rendered before their focus handles can
         // participate in the window's focus tree.
         cx.on_next_frame(window, move |_, window, cx| target.focus(window, cx));

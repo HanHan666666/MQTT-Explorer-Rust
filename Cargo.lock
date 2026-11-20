@@ -7288,6 +7288,7 @@ dependencies = [
  "gpui-kit",
  "serde_json",
  "session-manager",
+ "similar",
  "tokio",
  "uuid",
 ]

@@ -99,7 +99,6 @@ impl Explorer {
         self.revision = self.revision.wrapping_add(1);
         self.history_loading = false;
         self.history_cursor = None;
-        self.history_exhausted = false;
         // Search and clear the filter without waiting for the live-data timer.
         self.load_topic_window(0, window, cx);
         cx.notify();
@@ -112,7 +111,7 @@ impl Explorer {
                 .iter()
                 .find(|row| Some(row.id) == self.selected_topic)
             {
-                self.selected_topic_row = Some(row.clone());
+                self.selected_topic_stats = Some(row.into());
             }
             snapshot.topics = rows.rows;
             snapshot.topic_start = rows.start;

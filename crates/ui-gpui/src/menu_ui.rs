@@ -336,10 +336,6 @@ impl Explorer {
             theme.font_size = px(16. * scale);
             theme.mono_font_size = px(13. * scale);
         });
-        self.table.update(cx, |table, cx| {
-            table.refresh(cx);
-            cx.notify();
-        });
         window.refresh();
         cx.notify();
     }

@@ -78,6 +78,21 @@ pub struct TopicRow {
     pub has_children: bool,
     pub expanded: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopicStats {
+    pub messages: u64,
+    pub topics_with_payload: usize,
+    pub subtree_messages: u64,
+}
+impl From<&TopicRow> for TopicStats {
+    fn from(row: &TopicRow) -> Self {
+        Self {
+            messages: row.count,
+            topics_with_payload: row.subtopics,
+            subtree_messages: row.subtree_messages,
+        }
+    }
+}
 fn topic_payload_preview(prefix: &[u8], payload_len: u64) -> String {
     const MAX_BYTES: usize = 128;
     const MAX_CHARS: usize = 96;
@@ -146,6 +161,8 @@ pub struct Snapshot {
     pub topic_start: usize,
     pub topic_total: usize,
     pub topics_truncated: bool,
+    /// The selected node may be outside the current topic window or search.
+    pub selected_topic_stats: Option<TopicStats>,
     pub messages: Vec<MessageMeta>,
     pub messages_truncated: bool,
     /// Resolved topic names for the bounded message page, including collapsed branches.
@@ -211,6 +228,7 @@ enum Request {
     Expand(ConnectionId, TopicId, bool, Reply<()>),
     ExpandAndRead(ConnectionId, TopicId, Option<bool>, usize, Reply<TopicRows>),
     TopicId(ConnectionId, TopicName, Reply<TopicId>),
+    TopicNode(ConnectionId, String, Reply<TopicId>),
     History(
         ConnectionId,
         TopicId,
@@ -219,6 +237,7 @@ enum Request {
         Reply<HistoryPage>,
     ),
     Payload(MessageId, Reply<PayloadLookup>),
+    MessagePreviews(Vec<MessageId>, Reply<Vec<Option<String>>>),
     ExportPage(
         ConnectionId,
         Option<TopicId>,
@@ -575,6 +594,16 @@ impl CoreHandle {
         self.send(Request::TopicId(id, topic, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
+    /// Resolve a breadcrumb path without requiring a message at that level.
+    pub async fn topic_node(&self, id: ConnectionId, path: String) -> Result<TopicId, CoreError> {
+        let _admission = self.admission()?;
+        if path.len() > 65_535 {
+            return Err(CoreError::Configuration);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::TopicNode(id, path, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
     pub async fn history(
         &self,
         id: ConnectionId,
@@ -627,6 +656,20 @@ impl CoreHandle {
             }
             other => Ok(other),
         }
+    }
+    /// Fetch small, single-line previews for the visible rows in History.
+    /// This is independent of periodic snapshots and never loads a full cold payload.
+    pub async fn message_previews(
+        &self,
+        ids: Vec<MessageId>,
+    ) -> Result<Vec<Option<String>>, CoreError> {
+        let _admission = self.admission()?;
+        if ids.len() > 32 {
+            return Err(CoreError::Configuration);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::MessagePreviews(ids, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn decode(
         &self,
@@ -1221,6 +1264,15 @@ impl Worker {
             total: topic_total,
             truncated: topics_truncated,
         } = self.topic_rows(id, search, start)?;
+        let selected_topic_stats = id
+            .and_then(|id| self.tries.get(&id))
+            .zip(topic)
+            .and_then(|(trie, topic)| trie.get(topic))
+            .map(|meta| TopicStats {
+                messages: meta.direct_message_count,
+                topics_with_payload: meta.subtree_topics_with_payload,
+                subtree_messages: meta.subtree_message_count,
+            });
         let (messages, messages_truncated) = self.snapshot_messages(id, topic)?;
         let message_topics = messages
             .iter()
@@ -1243,6 +1295,7 @@ impl Worker {
             topic_start,
             topic_total,
             topics_truncated,
+            selected_topic_stats,
             messages,
             messages_truncated,
             message_topics,
@@ -1370,6 +1423,31 @@ impl Worker {
             view.collapse(topic)
         }
         .map_err(|_| CoreError::NotFound)
+    }
+    fn message_previews(&self, ids: &[MessageId]) -> Result<Vec<Option<String>>, CoreError> {
+        let mut result = vec![None; ids.len()];
+        let mut cold = Vec::new();
+        for (index, &id) in ids.iter().enumerate() {
+            if let Some(payload) = self.hot.hot_payload(id) {
+                result[index] = Some(topic_payload_preview(
+                    &payload[..payload.len().min(129)],
+                    payload.len() as u64,
+                ));
+            } else {
+                cold.push((index, id));
+            }
+        }
+        if !cold.is_empty() {
+            let missing: Vec<_> = cold.iter().map(|&(_, id)| id).collect();
+            let previews = self
+                .archive
+                .message_previews(&missing)
+                .map_err(|_| CoreError::Storage)?;
+            for ((index, _), preview) in cold.into_iter().zip(previews) {
+                result[index] = preview.map(|p| topic_payload_preview(&p.prefix, p.payload_len));
+            }
+        }
+        Ok(result)
     }
     fn snapshot_messages(
         &self,
@@ -1990,6 +2068,15 @@ impl Worker {
                     })();
                     let _ = tx.send(result);
                 }
+                Request::TopicNode(id, path, tx) => {
+                    let result = self.prepare_topic_view(id).and_then(|_| {
+                        self.tries
+                            .get(&id)
+                            .and_then(|trie| trie.find_node(&path))
+                            .ok_or(CoreError::NotFound)
+                    });
+                    let _ = tx.send(result);
+                }
                 Request::History(id, topic, cursor, limit, tx) => {
                     let result = self.history(id, topic, cursor.as_ref(), limit);
                     let _ = tx.send(result);
@@ -2014,6 +2101,9 @@ impl Worker {
                         self.archive.payload(id).map_err(|_| CoreError::Storage)
                     };
                     let _ = tx.send(result);
+                }
+                Request::MessagePreviews(ids, tx) => {
+                    let _ = tx.send(self.message_previews(&ids));
                 }
                 Request::Ingest(id, generation, envelope, tx) => {
                     let result = if self.generations.get(&id) == Some(&generation) {

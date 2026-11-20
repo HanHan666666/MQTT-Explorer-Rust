@@ -8,6 +8,7 @@ pub use session_manager::State as ConnectionState;
 pub use worker::{
     ArchiveMetrics, ConnectionSummary, CoreError, CoreHandle, ExportFormat, ExportStats,
     HistoryCursor, HistoryPage, QuotaLevel, Snapshot, TOPIC_WINDOW_SIZE, TopicRow, TopicRows,
+    TopicStats,
 };
 
 pub use config::{AppSettings, ThemeMode};
