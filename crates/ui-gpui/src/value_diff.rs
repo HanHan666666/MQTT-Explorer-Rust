@@ -1,6 +1,6 @@
 //! A bounded message comparison for the Value panel.
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use app_core::{Content, Format};
 use domain::{MessageId, MessageMeta, TopicId};
@@ -13,11 +13,17 @@ use gpui_kit::{
 };
 use similar::{Algorithm, ChangeTag, TextDiff};
 
-use super::{Explorer, syntax_ui};
+use super::{
+    Explorer,
+    chart_data::MAX_NUMERIC_PAYLOAD_BYTES,
+    chart_fields::{self, ChartField, ChartablePayload},
+    syntax_ui,
+};
 
 const MAX_INPUT_BYTES: u64 = 32 * 1024;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_LINES: usize = 512;
+pub(super) const VALUE_DIFF_PATH: &str = "payload";
 
 /// Diff always runs from an older value to the latest value. Selecting an old
 /// History row replaces the default reference (the immediately previous value).
@@ -85,6 +91,9 @@ pub(super) struct ValueComparison {
     pub(super) status: Comparison,
     pub(super) selected_is_latest: bool,
     pub(super) model: Entity<DiffState>,
+    /// One-based source positions on the modified side (the latest message).
+    pub(super) chart_fields: Rc<[ChartField]>,
+    pub(super) json_lines: Option<usize>,
     highlight_theme: Option<SharedString>,
     task: Option<Task<()>>,
 }
@@ -95,7 +104,13 @@ impl ValueComparison {
             enabled: true,
             status: Comparison::None,
             selected_is_latest: true,
-            model: cx.new(|cx| DiffState::new([], cx).with_context_lines(None)),
+            model: cx.new(|cx| {
+                DiffState::new([], cx)
+                    .with_context_lines(None)
+                    .with_inline_unit(None)
+            }),
+            chart_fields: Rc::default(),
+            json_lines: None,
             highlight_theme: None,
             task: None,
         }
@@ -104,6 +119,34 @@ impl ValueComparison {
     pub(super) fn reset(&mut self) {
         self.task = None;
         self.status = Comparison::None;
+        self.chart_fields = Rc::default();
+        self.json_lines = None;
+    }
+
+    pub(super) fn set_json(
+        &mut self,
+        pretty: &str,
+        fields: Vec<ChartField>,
+        cx: &mut Context<Explorer>,
+    ) {
+        if fields.is_empty() || !comparison_size_ok(pretty) {
+            return;
+        }
+        self.json_lines = Some(pretty.lines().count());
+        self.chart_fields = fields.into();
+        self.model.update(cx, |model, cx| {
+            model.set_files(
+                [DiffFile::unchanged(VALUE_DIFF_PATH, pretty).with_language("json")],
+                cx,
+            );
+        });
+    }
+
+    pub(super) fn visible_lines(&self) -> Option<usize> {
+        match self.status {
+            Comparison::Changes { lines, .. } => Some(lines),
+            _ => self.json_lines,
+        }
     }
 
     pub(super) fn start(
@@ -157,7 +200,7 @@ impl Explorer {
             return;
         }
         self.value_comparison.enabled = enabled;
-        if enabled && let Some(id) = self.selected_message {
+        if let Some(id) = self.selected_message {
             let paused = self.paused;
             self.select_message(id, window, cx);
             self.paused = paused;
@@ -172,6 +215,7 @@ impl Explorer {
         target: DiffTarget,
         text: String,
         format: Format,
+        chartable: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(core) = self.core.clone() else {
@@ -180,43 +224,56 @@ impl Explorer {
         let revision = self.decode_revision;
         self.value_comparison.task = Some(cx.spawn(async move |view, cx| {
             let reference = core.decode(target.reference, format).await;
-            let (status, files) = match reference {
+            let (status, files, fields) = match reference {
                 Ok(app_core::Preview {
                     content: Content::Text(reference),
                     truncated: false,
+                    total_input_bytes,
                     ..
                 }) => {
                     cx.background_executor()
                         .spawn(async move {
-                            let (older, newer) = if target.selected_is_latest {
-                                (reference, text)
+                            let (older, newer, chartable) = if target.selected_is_latest {
+                                (reference, text, chartable)
                             } else {
-                                (text, reference)
+                                (
+                                    text,
+                                    reference,
+                                    total_input_bytes <= MAX_NUMERIC_PAYLOAD_BYTES,
+                                )
                             };
-                            compare_values(&older, &newer, format)
+                            compare_values(&older, &newer, format, chartable)
                         })
                         .await
                 }
-                _ => (Comparison::Unavailable, Vec::new()),
+                _ => (Comparison::Unavailable, Vec::new(), Vec::new()),
             };
             let _ = view.update(cx, |this, cx| {
                 if this.decode_revision != revision || !this.value_comparison.enabled {
                     return;
                 }
                 this.value_comparison.status = status;
-                this.value_comparison
-                    .model
-                    .update(cx, |model, cx| model.set_files(files, cx));
+                if matches!(this.value_comparison.status, Comparison::Changes { .. }) {
+                    this.value_comparison.chart_fields = fields.into();
+                    this.value_comparison
+                        .model
+                        .update(cx, |model, cx| model.set_files(files, cx));
+                }
                 cx.notify();
             });
         }));
     }
 }
 
-fn compare_values(older: &str, newer: &str, format: Format) -> (Comparison, Vec<DiffFile>) {
+fn compare_values(
+    older: &str,
+    newer: &str,
+    format: Format,
+    chartable: bool,
+) -> (Comparison, Vec<DiffFile>, Vec<ChartField>) {
     let language = syntax_ui::language_for_preview(format, newer);
     // Compare structured JSON by line, even when both messages arrived as one
-    // line. The normal Value view still displays the original text unchanged.
+    // line. The Value copy action still uses the decoded preview, not these rows.
     if matches!(format, Format::Utf8 | Format::Json) && language == "json" {
         let pretty = |text: &str| {
             let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
@@ -224,19 +281,37 @@ fn compare_values(older: &str, newer: &str, format: Format) -> (Comparison, Vec<
                 .then(|| serde_json::to_string_pretty(&value).ok())
                 .flatten()
         };
+        if chartable
+            && let ChartablePayload::Json {
+                pretty: newer,
+                fields,
+            } = chart_fields::inspect(newer)
+        {
+            let formatted_older = pretty(older);
+            let (status, files) = compare(
+                formatted_older.as_deref().unwrap_or(older),
+                &newer,
+                language,
+            );
+            return (status, files, fields);
+        }
         if let (Some(older), Some(newer)) = (pretty(older), pretty(newer)) {
-            return compare(&older, &newer, language);
+            let (status, files) = compare(&older, &newer, language);
+            return (status, files, Vec::new());
         }
     }
-    compare(older, newer, language)
+    let (status, files) = compare(older, newer, language);
+    (status, files, Vec::new())
+}
+
+fn comparison_size_ok(text: &str) -> bool {
+    text.len() <= MAX_OUTPUT_BYTES && text.lines().take(MAX_LINES + 1).count() <= MAX_LINES
 }
 
 /// This is called on the background executor. Keep both work and rendered
 /// output bounded even for alternating lines or very long binary previews.
 fn compare(older: &str, newer: &str, language: &'static str) -> (Comparison, Vec<DiffFile>) {
-    if [older, newer].into_iter().any(|text| {
-        text.len() > MAX_OUTPUT_BYTES || text.lines().take(MAX_LINES + 1).count() > MAX_LINES
-    }) {
+    if !comparison_size_ok(older) || !comparison_size_ok(newer) {
         return (Comparison::TooLarge, Vec::new());
     }
     if older == newer {
@@ -259,6 +334,9 @@ fn compare(older: &str, newer: &str, language: &'static str) -> (Comparison, Vec
         .unified_diff()
         .context_radius(MAX_LINES)
         .header("a/payload", "b/payload")
+        // MQTT values often have no final newline. The git-only hint would
+        // take up an extra display row; the decoded preview remains exact.
+        .missing_newline_hint(false)
         .to_string();
     match DiffFile::parse(&patch) {
         Ok(files) if !files.is_empty() => (
@@ -278,7 +356,7 @@ fn compare(older: &str, newer: &str, language: &'static str) -> (Comparison, Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{Comparison, compare, reference_message};
+    use super::{Comparison, Format, VALUE_DIFF_PATH, compare, compare_values, reference_message};
     use domain::{ConnectionId, MessageId, MessageMeta, PayloadState, QoS, TopicId};
 
     #[test]
@@ -331,5 +409,33 @@ mod tests {
             compare(&"x\n".repeat(513), "short", "text").0,
             Comparison::TooLarge
         ));
+    }
+
+    #[test]
+    fn chart_fields_use_the_modified_source_positions_not_the_diff_row_index() {
+        let older = r#"{"count":10,"removed":7,"status":"idle"}"#;
+        let newer = r#"{"count":11,"nested":[true],"status":"idle"}"#;
+        let (comparison, files, fields) = compare_values(older, newer, Format::Utf8, true);
+        assert!(matches!(
+            comparison,
+            Comparison::Changes {
+                added: 4,
+                removed: 2,
+                ..
+            }
+        ));
+        assert_eq!(files[0].path().as_ref(), VALUE_DIFF_PATH);
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| (field.line, field.path.as_str()))
+                .collect::<Vec<_>>(),
+            [(2, "count"), (4, "nested[0]")]
+        );
+        assert!(
+            compare_values(older, newer, Format::Utf8, false)
+                .2
+                .is_empty()
+        );
     }
 }

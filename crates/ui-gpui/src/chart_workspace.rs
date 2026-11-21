@@ -2,21 +2,20 @@
 
 use crate::{
     chart_data::{self, ChartData},
-    chart_ui::{self, ChartInteraction, ChartOptions, Interpolation},
+    chart_ui::{self, ChartIcon, ChartInteraction, ChartOptions, chart_button},
     ui_px,
 };
 use app_core::{
     CoreHandle,
-    config::{ChartInterpolation, ChartWidth, SavedChart},
+    config::{ChartInterpolation, ChartWidth, MAX_CHART_TIME_RANGE_SECONDS, SavedChart},
 };
-use domain::{ConnectionId, TopicName};
+use domain::{ConnectionId, MessageId, TopicName};
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme, Icon, WindowExt as _,
         input::{Input, InputState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
     *,
@@ -33,6 +32,12 @@ use std::{
 
 const MAX_ACTIVE_CHARTS: usize = 12;
 const MAX_SAVED_CHARTS: usize = 64;
+
+pub(super) enum AddChart {
+    Added,
+    AlreadyAdded,
+    LimitReached,
+}
 
 pub(super) enum ChartWorkspaceEvent {
     Changed(Vec<SavedChart>),
@@ -64,7 +69,7 @@ impl ChartWorkspace {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 if weak
                     .update(cx, |this, cx| {
-                        if this.visible {
+                        if this.visible && !this.needs_rebuild {
                             for card in &this.cards {
                                 card.update(cx, |card, cx| card.refresh(cx));
                             }
@@ -93,14 +98,16 @@ impl ChartWorkspace {
             return;
         }
         self.visible = visible;
-        for card in &self.cards {
-            card.update(cx, |card, cx| {
-                if visible {
-                    card.refresh(cx);
-                } else {
-                    card.cancel();
-                }
-            });
+        if !visible || !self.needs_rebuild {
+            for card in &self.cards {
+                card.update(cx, |card, cx| {
+                    if visible {
+                        card.refresh(cx);
+                    } else {
+                        card.cancel();
+                    }
+                });
+            }
         }
         cx.notify();
     }
@@ -128,29 +135,26 @@ impl ChartWorkspace {
         }
     }
 
-    pub(super) fn add_chart(&mut self, chart: SavedChart, cx: &mut Context<Self>) -> bool {
-        if let Some(existing) = self.charts.iter_mut().find(|existing| {
+    pub(super) fn add_chart(&mut self, chart: SavedChart, cx: &mut Context<Self>) -> AddChart {
+        if self.charts.iter().any(|existing| {
             existing.connection_id == chart.connection_id
                 && existing.topic == chart.topic
                 && existing.path == chart.path
         }) {
-            *existing = chart;
-            self.needs_rebuild = true;
-            cx.notify();
-            cx.emit(ChartWorkspaceEvent::Changed(self.charts.clone()));
-            return true;
+            // Repeated clicks must not erase a card's color, ranges or pause state.
+            return AddChart::AlreadyAdded;
         }
         if self.charts.len() >= MAX_SAVED_CHARTS {
-            return false;
+            return AddChart::LimitReached;
         }
         self.charts.push(chart);
         self.needs_rebuild = true;
         cx.notify();
         cx.emit(ChartWorkspaceEvent::Changed(self.charts.clone()));
-        true
+        AddChart::Added
     }
 
-    fn rebuild(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
         self.needs_rebuild = false;
         let mut previous = std::mem::take(&mut self.cards);
         self.subscriptions.clear();
@@ -169,7 +173,7 @@ impl ChartWorkspace {
             {
                 previous.remove(position)
             } else {
-                cx.new(|cx| ChartCard::new(config, core, window, cx))
+                cx.new(|_| ChartCard::new(config, core))
             };
             self.subscriptions
                 .push(cx.subscribe(&card, move |this, _, event, cx| {
@@ -193,11 +197,13 @@ impl ChartWorkspace {
                                 .find(|&i| Some(this.charts[i].connection_id) == this.connection)
                             {
                                 this.charts.swap(previous, index);
+                            } else {
+                                return;
                             }
                         }
                     }
                     cx.emit(ChartWorkspaceEvent::Changed(this.charts.clone()));
-                    // Rebuild on the next parent update, where a Window is available.
+                    // Recalculate card order and keep existing runtime state.
                     if matches!(event, CardEvent::Remove | CardEvent::MoveUp) {
                         this.needs_rebuild = true;
                     }
@@ -211,14 +217,13 @@ impl ChartWorkspace {
         for card in previous {
             card.update(cx, |card, _| card.cancel());
         }
-        cx.notify();
     }
 }
 
 impl Render for ChartWorkspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.needs_rebuild {
-            self.rebuild(window, cx);
+            self.rebuild(cx);
         }
         let count = self
             .charts
@@ -230,6 +235,7 @@ impl Render for ChartWorkspace {
             .role(Role::Group)
             .aria_label("Saved charts for the selected connection")
             .w_full()
+            .p(ui_px(4., cx))
             .flex()
             .flex_wrap()
             .children(self.cards.iter().map(|card| {
@@ -249,7 +255,8 @@ impl Render for ChartWorkspace {
                         config.connection_id.0, config.topic, config.path
                     )))
                     .w(relative(fraction))
-                    .p_1()
+                    .min_w(ui_px(128., cx))
+                    .p(ui_px(4., cx))
                     .child(card.clone())
             }))
             .when(count > MAX_ACTIVE_CHARTS, |d| {
@@ -266,7 +273,7 @@ impl Render for ChartWorkspace {
                         .w_full()
                         .p_2()
                         .text_sm()
-                        .child("Pin a topic chart to show it here"),
+                        .child("No charts selected. Add a numeric value from the Value panel."),
                 )
             })
     }
@@ -279,13 +286,10 @@ struct ChartCard {
     loading: bool,
     revision: u64,
     cancellation: Arc<AtomicBool>,
-    paused: bool,
+    paused_at: Option<SystemTime>,
     cleared_at: Option<SystemTime>,
-    hover: Option<f32>,
+    hover: Option<MessageId>,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    settings_open: bool,
-    y_min: Entity<InputState>,
-    y_max: Entity<InputState>,
     error: Option<String>,
 }
 
@@ -296,23 +300,16 @@ impl Drop for ChartCard {
 }
 
 impl ChartInteraction for ChartCard {
-    fn set_chart_hover(&mut self, hover: Option<f32>) {
+    fn set_chart_hover(&mut self, hover: Option<MessageId>) {
         self.hover = hover;
     }
-    fn chart_hover(&self) -> Option<f32> {
+    fn chart_hover(&self) -> Option<MessageId> {
         self.hover
     }
 }
 
 impl ChartCard {
-    fn new(
-        config: SavedChart,
-        core: Option<CoreHandle>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let min = config.y_min.map(|v| v.to_string()).unwrap_or_default();
-        let max = config.y_max.map(|v| v.to_string()).unwrap_or_default();
+    fn new(config: SavedChart, core: Option<CoreHandle>) -> Self {
         Self {
             config,
             core,
@@ -320,13 +317,10 @@ impl ChartCard {
             loading: false,
             revision: 0,
             cancellation: Arc::new(AtomicBool::new(false)),
-            paused: false,
+            paused_at: None,
             cleared_at: None,
             hover: None,
             bounds: Rc::new(Cell::new(None)),
-            settings_open: false,
-            y_min: cx.new(|cx| InputState::new(window, cx).default_value(min)),
-            y_max: cx.new(|cx| InputState::new(window, cx).default_value(max)),
             error: None,
         }
     }
@@ -343,7 +337,7 @@ impl ChartCard {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.loading || self.paused {
+        if self.loading || self.paused_at.is_some() {
             return;
         }
         let Some(core) = self.core.clone() else {
@@ -400,72 +394,460 @@ impl ChartCard {
 
 impl Render for ChartCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let curve_view = cx.weak_entity();
-        let color_view = cx.weak_entity();
-        let width_view = cx.weak_entity();
-        let interpolation = match self.config.interpolation {
-            ChartInterpolation::Curve => Interpolation::Curve,
-            ChartInterpolation::Linear => Interpolation::Linear,
-            ChartInterpolation::Basis => Interpolation::Basis,
-            ChartInterpolation::StepBefore => Interpolation::StepBefore,
-            ChartInterpolation::StepAfter => Interpolation::StepAfter,
-        };
-        let options = ChartOptions {
-            interpolation,
-            color: self.config.color.map(|color| rgb(color).into()),
-            y_min: self.config.y_min,
-            y_max: self.config.y_max,
-            height: ui_px(110., cx),
-        };
-        let data = self.data.clone().unwrap_or_default();
-        let title = if let Some(path) = &self.config.path {
-            format!("{} · {path}", self.config.topic)
+        // Freeze the time window as well as the samples when this card is paused.
+        let options =
+            ChartOptions::for_card(&self.config, self.paused_at.unwrap_or_else(SystemTime::now));
+        let data = self
+            .data
+            .as_ref()
+            .map(|data| data.series_since(options.time_start))
+            .unwrap_or_default();
+        let topic = self.config.topic.clone();
+        let field = self.config.path.clone();
+        let label = field.as_ref().map_or_else(
+            || format!("Chart: {topic}"),
+            |path| format!("Chart: {path} on {topic}"),
+        );
+        let paused = self.paused_at.is_some();
+        let (pause, glyph) = if paused {
+            ("Resume chart", ChartIcon::Resume)
         } else {
-            self.config.topic.clone()
+            ("Pause chart", ChartIcon::Pause)
         };
-        let border = cx.theme().border;
-        div().id("saved-chart").role(Role::Group).aria_label(format!("Chart: {title}")).w_full().min_w_0().border_1().border_color(border).rounded_md().p_2().flex().flex_col().gap_1()
-            .child(div().w_full().min_w_0().truncate().text_sm().child(title))
-            .child(div().w_full().flex().flex_wrap().items_center().gap_1()
-                .child(Button::new("pause-chart").ghost().toggled(self.paused).icon(if self.paused { IconName::Play } else { IconName::Pause }).accessibility_label(if self.paused { "Resume chart" } else { "Pause chart" }).on_click(cx.listener(|this, _, _, cx| {
-                    this.paused = !this.paused;
-                    if this.paused { this.cancel(); }
-                    else { this.refresh(cx); }
-                    cx.notify();
-                })))
-                .child(Button::new("reset-chart").ghost().label("Reset").on_click(cx.listener(|this, _, _, cx| {
+        let tool = |id, label, glyph| chart_button(id, label, glyph, 32., 22., cx);
+        let settings = tool("chart-options", "Chart settings", ChartIcon::Settings);
+        let pause = tool("pause-chart", pause, glyph);
+        let remove = tool("remove-chart", "Remove chart", ChartIcon::Close);
+        let view = cx.weak_entity();
+        let config = self.config.clone();
+        let ink = cx.theme().foreground;
+        chart_ui::chart_paper(cx)
+            .id("saved-chart")
+            .role(Role::Group)
+            .aria_label(label)
+            .w_full()
+            .min_w_0()
+            .p(ui_px(8., cx))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(ui_px(12., cx))
+                            .line_height(ui_px(20., cx))
+                            .text_color(ink)
+                            .child(
+                                div()
+                                    .truncate()
+                                    .child(field.clone().unwrap_or_else(|| topic.clone())),
+                            )
+                            .child(div().truncate().child(if field.is_some() {
+                                topic
+                            } else {
+                                "\u{a0}".to_owned()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .child(
+                                pause
+                                    .toggled(paused)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.paused_at.take().is_some() {
+                                            this.refresh(cx);
+                                        } else {
+                                            this.paused_at = Some(SystemTime::now());
+                                            this.cancel();
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(settings.dropdown_menu_with_anchor(
+                                Anchor::TopRight,
+                                move |menu, window, cx| {
+                                    settings_menu(menu, &config, view.clone(), window, cx)
+                                },
+                            ))
+                            .child(
+                                remove.on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(CardEvent::Remove)),
+                                ),
+                            ),
+                    ),
+            )
+            .when_some(self.error.clone(), |d, error| {
+                d.child(div().text_xs().child(error))
+            })
+            .child(chart_ui::render_chart(
+                data,
+                self.hover,
+                self.bounds.clone(),
+                options,
+                self.loading,
+                cx,
+            ))
+    }
+}
+
+fn config_choice<T: Copy + PartialEq + 'static>(
+    name: &'static str,
+    current: T,
+    value: T,
+    card: WeakEntity<ChartCard>,
+    set: fn(&mut SavedChart, T),
+) -> PopupMenuItem {
+    PopupMenuItem::new(name)
+        .checked(current == value)
+        .on_click(move |_, _, cx| {
+            let _ = card.update(cx, |card, cx| {
+                set(&mut card.config, value);
+                card.changed(cx);
+            });
+        })
+}
+
+fn settings_menu(
+    menu: PopupMenu,
+    config: &SavedChart,
+    card: WeakEntity<ChartCard>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let y_card = card.clone();
+    let time_card = card.clone();
+    let curve_card = card.clone();
+    let size_card = card.clone();
+    let color_card = card.clone();
+    let clear_card = card.clone();
+    let (time, curve, width, color) = (
+        config.time_range_seconds,
+        config.interpolation,
+        config.width,
+        config.color,
+    );
+    let axis_icon = || Some(Icon::new(IconName::ChartNoAxesColumn));
+    menu.item(
+        PopupMenuItem::new(AxisSetting::Y.title())
+            .icon(IconName::ChartNoAxesColumn)
+            .on_click(move |_, window, cx| edit_axis(AxisSetting::Y, y_card.clone(), window, cx)),
+    )
+    .submenu_with_icon(
+        axis_icon(),
+        AxisSetting::Time.title(),
+        window,
+        cx,
+        move |menu, _, _| {
+            let menu = [
+                ("All", None),
+                ("10s", Some(10)),
+                ("30s", Some(30)),
+                ("1m", Some(60)),
+                ("5m", Some(300)),
+                ("15m", Some(900)),
+                ("1h", Some(3600)),
+                ("6h", Some(21600)),
+                ("1d", Some(86400)),
+            ]
+            .into_iter()
+            .fold(menu, |menu, (name, seconds)| {
+                menu.item(config_choice(
+                    name,
+                    time,
+                    seconds,
+                    time_card.clone(),
+                    |chart, seconds| chart.time_range_seconds = seconds,
+                ))
+            });
+            let card = time_card.clone();
+            menu.separator()
+                .item(
+                    PopupMenuItem::new("Custom interval…").on_click(move |_, window, cx| {
+                        edit_axis(AxisSetting::Time, card.clone(), window, cx);
+                    }),
+                )
+        },
+    )
+    .submenu_with_icon(
+        Some(Icon::new(IconName::ChartSpline)),
+        "Curve interpolation",
+        window,
+        cx,
+        move |menu, _, _| {
+            use ChartInterpolation::*;
+            [
+                ("Curve", Curve),
+                ("Linear", Linear),
+                ("Cubic basis spline", Basis),
+                ("Step before", StepBefore),
+                ("Step after", StepAfter),
+            ]
+            .into_iter()
+            .fold(menu, |menu, (name, interpolation)| {
+                menu.item(config_choice(
+                    name,
+                    curve,
+                    interpolation,
+                    curve_card.clone(),
+                    |chart, value| chart.interpolation = value,
+                ))
+            })
+        },
+    )
+    .submenu_with_icon(
+        Some(Icon::new(IconName::ListFilter)),
+        "Size",
+        window,
+        cx,
+        move |menu, _, _| {
+            use ChartWidth::*;
+            [
+                ("Auto", Auto),
+                ("100% width", Big),
+                ("50% width", Medium),
+                ("33% width", Small),
+            ]
+            .into_iter()
+            .fold(menu, |menu, (name, size)| {
+                menu.item(config_choice(
+                    name,
+                    width,
+                    size,
+                    size_card.clone(),
+                    |chart, value| chart.width = value,
+                ))
+            })
+        },
+    )
+    .submenu_with_icon(
+        Some(Icon::new(IconName::Palette)),
+        "Color",
+        window,
+        cx,
+        move |menu, _, _| {
+            [
+                ("Default", None),
+                ("Teal", Some(0x335c67)),
+                ("Blue", Some(0x1976d2)),
+                ("Orange", Some(0xffa500)),
+                ("Green", Some(0x2e7d32)),
+                ("Purple", Some(0x9c27b0)),
+                ("Red", Some(0xd32f2f)),
+            ]
+            .into_iter()
+            .fold(menu, |menu, (name, swatch)| {
+                let item =
+                    config_choice(name, color, swatch, color_card.clone(), |chart, value| {
+                        chart.color = value
+                    });
+                menu.item(item.when_some(swatch, |item, hex| {
+                    item.icon(Icon::new(IconName::Circle).text_color(rgb(hex)))
+                }))
+            })
+        },
+    )
+    .item(
+        PopupMenuItem::new("Clear data")
+            .icon(IconName::RefreshCw)
+            .on_click(move |_, _, cx| {
+                let _ = clear_card.update(cx, |this, cx| {
                     this.cleared_at = Some(SystemTime::now());
-                    if let Some(data) = &mut this.data { data.points.clear(); }
+                    if let Some(data) = &mut this.data {
+                        data.points.clear();
+                    }
+                    this.hover = None;
                     cx.notify();
-                })))
-                .child(Button::new("move-chart").ghost().label("↑").accessibility_label("Move chart up").on_click(cx.listener(|_, _, _, cx| cx.emit(CardEvent::MoveUp))))
-                .child(Button::new("chart-options").ghost().icon(IconName::Settings).accessibility_label("Chart options").on_click(cx.listener(|this, _, _, cx| { this.settings_open = !this.settings_open; cx.notify(); })))
-                .child(Button::new("remove-chart").ghost().icon(IconName::Trash).accessibility_label("Remove chart").on_click(cx.listener(|_, _, _, cx| cx.emit(CardEvent::Remove)))))
-            .when(self.settings_open, |d| d.child(div().flex().flex_col().gap_1()
-                .child(div().flex().flex_wrap().gap_1()
-                    .child(Button::new("interpolation").ghost().label(format!("{:?} ▾", self.config.interpolation)).dropdown_menu(move |menu, _, _| {
-                        [("Curve", ChartInterpolation::Curve), ("Linear", ChartInterpolation::Linear), ("Basis", ChartInterpolation::Basis), ("Step before", ChartInterpolation::StepBefore), ("Step after", ChartInterpolation::StepAfter)].into_iter().fold(menu, |menu, (name, value)| { let view = curve_view.clone(); menu.item(PopupMenuItem::new(name).on_click(move |_, _, cx| { let _ = view.update(cx, |this, cx| { this.config.interpolation = value; this.changed(cx); }); })) })
-                    }))
-                    .child(Button::new("color").ghost().label("Color ▾").dropdown_menu(move |menu, _, _| {
-                        [("Default", None), ("Teal", Some(0x335c67)), ("Blue", Some(0x1976d2)), ("Orange", Some(0xed6c02)), ("Green", Some(0x2e7d32)), ("Purple", Some(0x9c27b0))].into_iter().fold(menu, |menu, (name, value)| { let view = color_view.clone(); menu.item(PopupMenuItem::new(name).on_click(move |_, _, cx| { let _ = view.update(cx, |this, cx| { this.config.color = value; this.changed(cx); }); })) })
-                    }))
-                    .child(Button::new("width").ghost().label(format!("{:?} ▾", self.config.width)).dropdown_menu(move |menu, _, _| {
-                        [("Auto", ChartWidth::Auto), ("Big", ChartWidth::Big), ("Medium", ChartWidth::Medium), ("Small", ChartWidth::Small)].into_iter().fold(menu, |menu, (name, value)| { let view = width_view.clone(); menu.item(PopupMenuItem::new(name).on_click(move |_, _, cx| { let _ = view.update(cx, |this, cx| { this.config.width = value; this.changed(cx); }); })) })
-                    })))
-                .child(div().flex().flex_wrap().items_center().gap_1()
-                    .child(div().text_xs().child("Y min"))
-                    .child(div().w(ui_px(86., cx)).min_w_0().child(Input::new(&self.y_min).aria_label("Chart Y minimum")))
-                    .child(div().text_xs().child("Y max"))
-                    .child(div().w(ui_px(86., cx)).min_w_0().child(Input::new(&self.y_max).aria_label("Chart Y maximum")))
-                    .child(Button::new("apply-bounds").ghost().label("Apply").on_click(cx.listener(|this, _, _, cx| {
-                        let parse = |text: SharedString| -> Result<Option<f64>, ()> { if text.trim().is_empty() { Ok(None) } else { text.parse::<f64>().ok().filter(|v| v.is_finite()).map(Some).ok_or(()) } };
-                        match (parse(this.y_min.read(cx).value()), parse(this.y_max.read(cx).value())) {
-                            (Ok(min), Ok(max)) if min.zip(max).is_none_or(|(min, max)| min < max) => { this.config.y_min = min; this.config.y_max = max; this.error = None; this.changed(cx); }
-                            _ => { this.error = Some("Bounds must be finite with minimum below maximum".into()); cx.notify(); }
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Move up")
+            .icon(IconName::ArrowUp)
+            .on_click(move |_, _, cx| {
+                let _ = card.update(cx, |_, cx| cx.emit(CardEvent::MoveUp));
+            }),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum AxisSetting {
+    Y,
+    Time,
+}
+
+impl AxisSetting {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Y => "Y-Axis range (Values)",
+            Self::Time => "X-Axis range (Time)",
+        }
+    }
+}
+
+fn optional_bound(text: &str) -> Result<Option<f64>, &'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .map(Some)
+        .ok_or("Enter a finite number, or leave a bound blank for automatic sizing.")
+}
+
+fn optional_interval(text: &str) -> Result<Option<u64>, &'static str> {
+    let text = text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("all") {
+        return Ok(None);
+    }
+    let suffix = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(suffix);
+    let scale = match unit.trim() {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => 0,
+    };
+    number.parse::<u64>().ok().and_then(|n| n.checked_mul(scale))
+        .filter(|seconds| (1..=MAX_CHART_TIME_RANGE_SECONDS).contains(seconds)).map(Some)
+        .ok_or("Enter a positive interval in s, m, h or d (for example, 45m), or leave it blank for all time.")
+}
+
+fn edit_axis(kind: AxisSetting, card: WeakEntity<ChartCard>, window: &mut Window, cx: &mut App) {
+    // Wait until the popup has dismissed and restored focus to its trigger.
+    window.defer(cx, move |window, cx| {
+        let Some(config) = card.upgrade().map(|view| view.read(cx).config.clone()) else {
+            return;
+        };
+        let (first, second, initial, auto) = match kind {
+            AxisSetting::Y => (
+                "Minimum",
+                Some("Maximum"),
+                config.y_min.map(|v| v.to_string()),
+                "Auto",
+            ),
+            AxisSetting::Time => (
+                "Custom interval",
+                None,
+                config.time_range_seconds.map(|s| format!("{s}s")),
+                "All",
+            ),
+        };
+        let lower = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(auto)
+                .default_value(initial.unwrap_or_default())
+        });
+        let upper = second.map(|_| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Auto")
+                    .default_value(config.y_max.map(|v| v.to_string()).unwrap_or_default())
+            })
+        });
+        let error = Rc::new(Cell::<Option<&'static str>>::new(None));
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let row = |label, input| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().child(label))
+                    .child(Input::new(input).aria_label(label))
+            };
+            let text = if second.is_some() {
+                "Leave either bound blank to use the data range."
+            } else {
+                "Enter an interval such as 45m. Limited to 500 recent messages."
+            };
+            let form = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(text)
+                .child(row(first, &lower))
+                .when_some(second.zip(upper.as_ref()), |d, (label, input)| {
+                    d.child(row(label, input))
+                })
+                .when_some(error.get(), |d, error| {
+                    d.child(
+                        div()
+                            .id("chart-axis-error")
+                            .role(Role::Alert)
+                            .text_color(cx.theme().danger)
+                            .child(error),
+                    )
+                });
+            let (lower, upper, card, error) =
+                (lower.clone(), upper.clone(), card.clone(), error.clone());
+            dialog
+                .confirm()
+                .centered()
+                .width(ui_px(352., cx))
+                .title(kind.title())
+                .description(form)
+                .ok_text("Apply")
+                .on_ok(move |_, window, cx| {
+                    let low = lower.read(cx).value();
+                    let result = if let Some(upper) = &upper {
+                        optional_bound(&low).and_then(|min| {
+                            let max = optional_bound(&upper.read(cx).value())?;
+                            if min.zip(max).is_some_and(|(a, b)| a >= b) {
+                                return Err("Minimum must be below maximum.");
+                            }
+                            let _ = card.update(cx, |view, cx| {
+                                view.config.y_min = min;
+                                view.config.y_max = max;
+                                view.changed(cx);
+                            });
+                            Ok(())
+                        })
+                    } else {
+                        optional_interval(&low).map(|seconds| {
+                            let _ = card.update(cx, |view, cx| {
+                                view.config.time_range_seconds = seconds;
+                                view.changed(cx);
+                            });
+                        })
+                    };
+                    match result {
+                        Ok(()) => true,
+                        Err(message) => {
+                            error.set(Some(message));
+                            window.refresh();
+                            false
                         }
-                    }))))))
-            .when_some(self.error.clone(), |d, error| d.child(div().text_xs().child(error)))
-            .when(self.loading && self.data.is_none(), |d| d.child(div().text_xs().child("Loading chart…")))
-            .child(chart_ui::render_chart(&data, self.hover, self.bounds.clone(), options, cx))
+                    }
+                })
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{optional_bound, optional_interval};
+
+    #[test]
+    fn chart_interval_accepts_presets_and_rejects_invalid_or_unbounded_values() {
+        assert_eq!(optional_interval("All"), Ok(None));
+        assert_eq!(optional_interval(" 45m "), Ok(Some(2700)));
+        assert_eq!(optional_interval("2 h"), Ok(Some(7200)));
+        assert!(optional_interval("0m").is_err());
+        assert!(optional_interval("15ms").is_err());
+        assert!(optional_interval("18446744073709551615d").is_err());
+        assert!(optional_interval("4000d").is_err());
+        assert_eq!(optional_bound(" -2.5 "), Ok(Some(-2.5)));
+        assert!(optional_bound("NaN").is_err());
     }
 }

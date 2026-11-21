@@ -167,7 +167,7 @@ Completed subtasks:
 - [x] Add a searchable compact list of saved subscriptions for the selected profile, including offline filters and QoS; choosing a filter fills the editor. Live GUI review of this addition remains pending.
 - [x] Replace the Publish history placeholder with a bounded in-session list of successfully queued publishes, including metadata and reuse of small composer inputs. Broker confirmation, persistence and GUI review remain open.
 
-Topic browsing uses bounded viewport reads with no 500-row display cap. Explicit searches still show at most 500 matches, and the UI displays at most 500 history rows. Some MQTT 5 property fields, proxy credential editing and complete subscription management remain open. See [desktop guide](UI.md).
+Topic browsing uses bounded viewport reads with no 500-row display cap. Search results still show at most 500 matches, and the UI displays at most 500 history rows. Some MQTT 5 property fields, proxy credential editing and complete subscription management remain open. See [desktop guide](UI.md).
 
 Gate: input, scrolling, switching and history remain usable during high-frequency reception.
 

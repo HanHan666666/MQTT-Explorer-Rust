@@ -4,6 +4,8 @@ ConfigStore is a synchronous, versioned SQLite configuration database separate f
 
 AppSettings defaults to a 256 MiB hot budget, 2 GiB archive budget and 16 MiB maximum payload, with independent metadata and read-cache limits. Validation rejects zero and inconsistent limits. These are configuration values; enforcement, physical disk monitoring and quota behavior belong to the storage/worker components.
 
+Saved chart definitions include an optional trailing time range in seconds. Older definitions omit the field and still show all available samples; no database migration is required. The setting accepts durations from one second to 3,650 days. Pause and chart-local clearing are not persisted.
+
 CredentialVault exposes synchronous set/get/delete operations. OsCredentialVault uses the platform keyring under the mqtt-explorer-next service namespace; missing entries read as None and deletion is idempotent. Backend errors are deliberately redacted. The caller owns the lifecycle of reference IDs and must coordinate profile edits/deletion with vault changes; database and OS credential storage cannot be committed as one transaction. The module does not log credentials, but secret Strings remain in process memory until dropped and are not zeroized.
 
 Tests use only an in-memory fake vault and a temporary SQLite database. They never write to the user's OS keychain. Native keychain availability, permissions and behavior still require explicit platform validation. The Linux backend requires an accessible Secret Service and D-Bus; build prerequisites depend on the selected keyring features. Message history remains local plaintext.

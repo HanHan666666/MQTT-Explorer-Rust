@@ -1,5 +1,6 @@
 //! Native GPUI presentation over the application facade.
 mod accessibility_ui;
+mod button_ui;
 mod chart_data;
 mod chart_fields;
 mod chart_ui;
@@ -11,7 +12,9 @@ mod publish_payload;
 mod settings_ui;
 mod sidebar_ui;
 mod syntax_ui;
+mod toolbar_ui;
 mod topic_viewport;
+mod value_chart;
 mod value_diff;
 
 use app_core::{Content, CoreHandle, Format, Snapshot};
@@ -36,7 +39,6 @@ use gpui_kit::{
 use publish_payload::{PayloadInputMode, parse_payload};
 use std::{
     collections::{HashMap, HashSet},
-    rc::Rc,
     time::Duration,
 };
 
@@ -155,9 +157,6 @@ struct Fields {
     expiry: Entity<InputState>,
     hot_limit: Entity<InputState>,
     archive_limit: Entity<InputState>,
-    chart_path: Entity<InputState>,
-    chart_y_min: Entity<InputState>,
-    chart_y_max: Entity<InputState>,
 }
 impl Fields {
     fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
@@ -173,7 +172,7 @@ impl Fields {
                     .placeholder("Password (optional)")
                     .masked(true)
             }),
-            search: cx.new(|cx| InputState::new(window, cx).placeholder("Search topics")),
+            search: cx.new(|cx| InputState::new(window, cx)),
             filter: cx.new(|cx| InputState::new(window, cx).default_value("#")),
             topic: cx.new(|cx| InputState::new(window, cx).placeholder("Publish topic")),
             payload: cx.new(|cx| EditorState::new(window, cx).language("json").auto_close(false).folding(false).placeholder("Payload text")),
@@ -203,9 +202,6 @@ impl Fields {
             }),
             hot_limit: cx.new(|cx| InputState::new(window, cx)),
             archive_limit: cx.new(|cx| InputState::new(window, cx)),
-            chart_path: cx.new(|cx| InputState::new(window, cx).placeholder("JSON path (optional)")),
-            chart_y_min: cx.new(|cx| InputState::new(window,cx).placeholder("auto")),
-            chart_y_max: cx.new(|cx| InputState::new(window,cx).placeholder("auto")),
         }
     }
 }
@@ -225,12 +221,14 @@ pub struct Explorer {
     subscription_revision: u64,
     subscription_search: Entity<InputState>,
     editing: bool,
+    open_connections_on_start: bool,
     edit_id: Option<ConnectionId>,
     editor_generation: u64,
     editor_page: u8,
     connect_after_save: bool,
     editor_saving: bool,
     connecting_profile: Option<ConnectionId>,
+    disconnecting_profile: Option<ConnectionId>,
     editor_subscriptions: Vec<domain::Subscription>,
     editor_subscriptions_loaded: bool,
     modal_focus: FocusHandle,
@@ -255,24 +253,11 @@ pub struct Explorer {
     import_pending: bool,
     zoom_steps: u8,
     app_menu: Entity<menu_ui::ExplorerMenuBar>,
-    chart: Option<chart_data::ChartData>,
-    chart_open: bool,
-    chart_loading: bool,
-    chart_paused: bool,
-    chart_revision: u64,
-    chart_hover: Option<f32>,
-    chart_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
-    chart_range: Option<Duration>,
-    chart_cleared_at: Option<std::time::SystemTime>,
-    chart_last_loaded: std::time::Instant,
-    chart_newest: Option<MessageId>,
-    chart_path: Option<String>,
-    chart_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    chart_options: chart_ui::ChartOptions,
-    chart_settings_open: bool,
+    scalar_chart: value_chart::ScalarChart,
+    chart_preview: Option<value_chart::FieldPreview>,
     chart_workspace: Entity<chart_workspace::ChartWorkspace>,
     charts_open: bool,
-    chart_fields: Vec<(String, f64)>,
+    charts_scroll: ScrollHandle,
     chart_fraction: f32,
     chart_dragging: bool,
     protocol: ProtocolVersion,
@@ -308,6 +293,7 @@ pub struct Explorer {
     history_loading: bool,
     history_cursor: Option<app_core::HistoryCursor>,
     search: String,
+    search_debounce: Option<Task<()>>,
     revision: u64,
     decode_revision: u64,
     syntax_preview_revision: u64,
@@ -341,6 +327,13 @@ impl Explorer {
         let chart_workspace = cx.new(|cx| chart_workspace::ChartWorkspace::new(core.clone(), cx));
         let workspace_subscription = cx.subscribe(&chart_workspace, |this, _, event, cx| {
             let chart_workspace::ChartWorkspaceEvent::Changed(charts) = event;
+            if this.charts_open
+                && !charts
+                    .iter()
+                    .any(|chart| Some(chart.connection_id) == this.selected_connection)
+            {
+                this.toggle_charts(cx);
+            }
             if let Some(settings) = &mut this.settings {
                 settings.saved_charts = charts.clone();
                 this.persist_preferences(cx);
@@ -356,16 +349,20 @@ impl Explorer {
                 cx.notify();
             }
         });
-        let topic_search_subscription =
-            cx.subscribe_in(&fields.search, window, |this, state, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. })
-                    || (matches!(event, InputEvent::Change)
-                        && state.read(cx).value().is_empty()
-                        && !this.search.is_empty())
-                {
+        let topic_search_subscription = cx.subscribe_in(
+            &fields.search,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::Change => {
+                    this.schedule_topic_search(state.read(cx).value().to_string(), window, cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
                     this.apply_topic_search(state.read(cx).value().to_string(), window, cx);
                 }
-            });
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+            },
+        );
         // Menus must target the editor that was focused before the popup.
         let mut subscriptions = vec![
             search_subscription,
@@ -438,13 +435,7 @@ impl Explorer {
                                 .unwrap_or_default();
                             this.chart_workspace
                                 .update(cx, |workspace, cx| workspace.set_charts(charts, cx));
-                            this.charts_open = this
-                                .settings
-                                .as_ref()
-                                .is_some_and(|s| !s.saved_charts.is_empty());
-                            this.chart_workspace.update(cx, |workspace, cx| {
-                                workspace.set_visible(this.charts_open, cx)
-                            });
+                            this.restore_chart_panel(cx);
                             match theme {
                                 app_core::config::ThemeMode::Light => {
                                     gpui_kit::component::theme::Theme::change(
@@ -476,9 +467,6 @@ impl Explorer {
         }
         let poll = cx.spawn_in(window, async move |weak, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
                 let query = weak.update(cx, |view, _| {
                     view.core.clone().map(|core| {
                         (
@@ -526,9 +514,15 @@ impl Explorer {
                 {
                     break;
                 }
+                // Load the first set of profiles immediately so the startup
+                // dialog does not wait for the regular refresh cadence.
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
             }
         });
         Self {
+            open_connections_on_start: core.is_some(),
             core,
             error,
             notice: String::new(),
@@ -549,6 +543,7 @@ impl Explorer {
             connect_after_save: false,
             editor_saving: false,
             connecting_profile: None,
+            disconnecting_profile: None,
             editor_subscriptions: Vec::new(),
             editor_subscriptions_loaded: false,
             modal_focus: cx.focus_handle(),
@@ -573,24 +568,11 @@ impl Explorer {
             import_pending: false,
             zoom_steps: 10,
             app_menu,
-            chart: None,
-            chart_open: false,
-            chart_loading: false,
-            chart_paused: false,
-            chart_revision: 0,
-            chart_hover: None,
-            chart_bounds: Rc::new(std::cell::Cell::new(None)),
-            chart_range: None,
-            chart_cleared_at: None,
-            chart_last_loaded: std::time::Instant::now(),
-            chart_newest: None,
-            chart_path: None,
-            chart_cancel: Default::default(),
-            chart_options: Default::default(),
-            chart_settings_open: false,
+            scalar_chart: Default::default(),
+            chart_preview: None,
             chart_workspace,
             charts_open: false,
-            chart_fields: Vec::new(),
+            charts_scroll: ScrollHandle::new(),
             chart_fraction: 0.42,
             chart_dragging: false,
             protocol: ProtocolVersion::V5,
@@ -626,6 +608,7 @@ impl Explorer {
             will_retain: false,
             format: Format::Utf8,
             search: String::new(),
+            search_debounce: None,
             revision: 0,
             decode_revision: 0,
             syntax_preview_revision: u64::MAX,
@@ -650,6 +633,7 @@ impl Explorer {
                 session_manager::State::Connected => {
                     self.connecting_profile = None;
                     self.close_editor(window, cx);
+                    self.error = None;
                     self.notice = "Connected".into();
                 }
                 session_manager::State::Backoff => {
@@ -672,83 +656,19 @@ impl Explorer {
         } else {
             None
         };
-        let chart_newest = snapshot.messages.first().map(|message| message.id);
         self.snapshot = Some(snapshot);
         self.finish_tree_jump(window, cx);
         if let Some(id) = newest {
             self.select_message(id, window, cx);
             self.paused = false;
         }
-        if self.chart_open
-            && !self.chart_paused
-            && !self.chart_loading
-            && chart_newest != self.chart_newest
-            && self.chart_last_loaded.elapsed() >= Duration::from_secs(2)
-        {
-            self.refresh_chart(cx);
+        self.sync_scalar_chart(cx);
+        // Opening on every disconnected snapshot would prevent offline
+        // browsing after Escape. The toolbar handles explicit disconnects.
+        if self.open_connections_on_start {
+            self.open_connection_editor(window, cx);
         }
         cx.notify();
-    }
-    fn refresh_chart(&mut self, cx: &mut Context<Self>) {
-        let (Some(core), Some(connection), Some(topic)) = (
-            self.core.clone(),
-            self.selected_connection,
-            self.selected_topic,
-        ) else {
-            return;
-        };
-        if self.chart_loading {
-            return;
-        }
-        self.chart_loading = true;
-        self.chart_revision = self.chart_revision.wrapping_add(1);
-        let revision = self.chart_revision;
-        let path = self.chart_path.clone();
-        let newest = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.messages.first().map(|message| message.id));
-        let previous = self.chart.clone();
-        self.chart_cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.chart_cancel = Default::default();
-        let cancellation = self.chart_cancel.clone();
-        self.chart_last_loaded = std::time::Instant::now();
-        cx.spawn(async move |view, cx| {
-            let result = chart_data::load_chart_cached(
-                core,
-                connection,
-                topic,
-                path,
-                previous,
-                cancellation,
-            )
-            .await;
-            let _ = view.update(cx, |this, cx| {
-                if this.chart_revision != revision
-                    || this.selected_connection != Some(connection)
-                    || this.selected_topic != Some(topic)
-                {
-                    return;
-                }
-                this.chart_loading = false;
-                match result {
-                    Ok(mut chart) => {
-                        if let Some(after) = this.chart_cleared_at {
-                            chart.points.retain(|point| point.received_at > after);
-                        }
-                        this.chart = Some(chart);
-                        this.chart_newest = newest;
-                    }
-                    Err(error) => {
-                        this.chart_newest = None;
-                        this.error = Some(format!("Chart history failed: {error}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
     fn sync_syntax(&mut self, cx: &mut Context<Self>) {
         let language = syntax_ui::language_for_publish(
@@ -796,7 +716,7 @@ impl Explorer {
             .preview
             .update(cx, |state, cx| state.set_value("Loading…", window, cx));
         self.preview_lines = 1;
-        self.chart_fields.clear();
+        self.chart_preview = None;
         let Some(core) = self.core.clone() else {
             return;
         };
@@ -816,16 +736,38 @@ impl Explorer {
             } else {
                 (result, false)
             };
+            let chartable = !binary_fallback
+                && matches!(format, Format::Utf8 | Format::Json)
+                && result.as_ref().is_ok_and(|preview| {
+                    !preview.truncated
+                        && preview.total_input_bytes <= chart_data::MAX_NUMERIC_PAYLOAD_BYTES
+                });
+            let fields = if chartable
+                && let Ok(app_core::Preview {
+                    content: Content::Text(text),
+                    ..
+                }) = &result
+            {
+                let text = text.clone();
+                cx.background_executor()
+                    .spawn(async move { chart_fields::inspect(&text) })
+                    .await
+            } else {
+                chart_fields::ChartablePayload::Other
+            };
             let _ = view.update_in(cx, |this, window, cx| {
                 if this.decode_revision != revision || this.selected_message != Some(id) {
                     return;
                 }
+                this.scalar_chart.eligible =
+                    matches!(fields, chart_fields::ChartablePayload::Scalar);
+                this.sync_scalar_chart(cx);
+                if let chart_fields::ChartablePayload::Json { pretty, fields } = fields {
+                    this.value_comparison.set_json(&pretty, fields, cx);
+                }
                 let mut diff_text = None;
                 let text = match result {
                     Ok(preview) => {
-                        let can_chart = !preview.truncated
-                            && preview.total_input_bytes <= 4096
-                            && matches!(format, Format::Utf8 | Format::Json);
                         let content = match preview.content {
                             Content::Text(text) => text,
                             Content::Bytes(bytes) => bytes
@@ -834,9 +776,6 @@ impl Explorer {
                                 .collect::<Vec<_>>()
                                 .join(" "),
                         };
-                        if can_chart {
-                            this.chart_fields = chart_fields::numeric_fields(&content);
-                        }
                         if diff_target.is_some() && !binary_fallback && !preview.truncated {
                             diff_text = Some(content.clone());
                         }
@@ -863,7 +802,7 @@ impl Explorer {
                     .update(cx, |state, cx| state.set_value(text, window, cx));
                 if let Some(target) = diff_target.filter(|_| this.value_comparison.enabled) {
                     if let Some(text) = diff_text {
-                        this.load_value_diff(target, text, format, cx);
+                        this.load_value_diff(target, text, format, chartable, cx);
                     } else {
                         this.value_comparison.status = value_diff::Comparison::Unavailable;
                     }
@@ -1086,7 +1025,11 @@ impl Explorer {
         self.reset_topic_viewport();
         self.chart_workspace
             .update(cx, |workspace, cx| workspace.set_connection(Some(id), cx));
+        let switched_profile = self.selected_connection != Some(id);
         self.selected_connection = Some(id);
+        if switched_profile {
+            self.restore_chart_panel(cx);
+        }
         self.selected_topic = None;
         self.selected_topic_name.clear();
         // The snapshot still contains the previous connection until the next poll.
@@ -1137,46 +1080,6 @@ impl Explorer {
             });
         })
         .detach();
-    }
-    fn pin_chart(&mut self, cx: &mut Context<Self>) {
-        use app_core::config::{ChartInterpolation, ChartWidth, SavedChart};
-        let (Some(connection), Some(_)) = (self.selected_connection, self.selected_topic) else {
-            return;
-        };
-        let interpolation = match self.chart_options.interpolation {
-            chart_ui::Interpolation::Curve => ChartInterpolation::Curve,
-            chart_ui::Interpolation::Linear => ChartInterpolation::Linear,
-            chart_ui::Interpolation::Basis => ChartInterpolation::Basis,
-            chart_ui::Interpolation::StepBefore => ChartInterpolation::StepBefore,
-            chart_ui::Interpolation::StepAfter => ChartInterpolation::StepAfter,
-        };
-        let chart = SavedChart {
-            connection_id: connection,
-            topic: self.selected_topic_name.clone(),
-            path: self.chart_path.clone(),
-            interpolation,
-            color: self.chart_options.color.map(|c| {
-                let c: Rgba = c.into();
-                ((c.r * 255.).round() as u32) << 16
-                    | ((c.g * 255.).round() as u32) << 8
-                    | (c.b * 255.).round() as u32
-            }),
-            y_min: self.chart_options.y_min,
-            y_max: self.chart_options.y_max,
-            width: ChartWidth::Auto,
-        };
-        let added = self
-            .chart_workspace
-            .update(cx, |workspace, cx| workspace.add_chart(chart, cx));
-        if !added {
-            self.error = Some("The saved chart limit of 64 has been reached".into());
-            cx.notify();
-            return;
-        }
-        self.charts_open = true;
-        self.chart_workspace
-            .update(cx, |workspace, cx| workspace.set_visible(true, cx));
-        cx.notify();
     }
     fn subscription_action(
         &mut self,
@@ -1234,10 +1137,6 @@ impl Explorer {
         self.fields
             .topic
             .update(cx, |state, cx| state.set_value(path, window, cx));
-        self.chart_path = None;
-        self.fields
-            .chart_path
-            .update(cx, |state, cx| state.set_value("", window, cx));
         self.reset_selection(window, cx);
     }
     /// Select a breadcrumb even when its row is outside the currently loaded
@@ -1283,19 +1182,8 @@ impl Explorer {
         .detach();
     }
     fn reset_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chart_fields.clear();
-        self.chart_cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.chart_revision = self.chart_revision.wrapping_add(1);
-        self.chart_loading = false;
-        self.chart = None;
-        self.chart_newest = None;
-        self.chart_cleared_at = None;
-        self.chart_hover = None;
-        self.chart_paused = false;
-        if self.chart_open {
-            self.refresh_chart(cx);
-        }
+        self.scalar_chart = Default::default();
+        self.chart_preview = None;
         self.selected_message = None;
         self.paused = false;
         self.history_loading = false;
@@ -1381,7 +1269,7 @@ impl Explorer {
                     format!("Clear history for {name}?")
                 })
                 .description(if delete_profile {
-                    "The connection profile will be removed."
+                    "This permanently removes the connection profile, its local message history, saved subscriptions and saved charts."
                 } else {
                     "Stored messages for this connection will be removed."
                 })
@@ -1447,6 +1335,7 @@ impl Explorer {
                                             this.chart_workspace.update(cx, |workspace, cx| {
                                                 workspace.set_connection(None, cx)
                                             });
+                                            this.restore_chart_panel(cx);
                                             this.saved_subscriptions.clear();
                                             this.subscription_revision =
                                                 this.subscription_revision.wrapping_add(1);
@@ -1895,7 +1784,34 @@ impl Explorer {
         })
         .detach();
     }
-    fn edit(&mut self, existing: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_connection_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.is_none()
+            || self.editing
+            || self.editor_saving
+            || self.disconnecting_profile.is_some()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        self.open_connections_on_start = false;
+        let id = self.snapshot.as_ref().and_then(|snapshot| {
+            self.selected_connection
+                .filter(|selected| {
+                    snapshot
+                        .profiles
+                        .iter()
+                        .any(|profile| profile.id == *selected)
+                })
+                .or_else(|| snapshot.profiles.first().map(|profile| profile.id))
+        });
+        if let Some(id) = id.filter(|id| self.selected_connection != Some(*id)) {
+            // Selecting a stored profile makes its local history available
+            // when the dialog is dismissed. It does not start a session.
+            self.select_connection(id, window, cx);
+        }
+        self.edit(id, window, cx);
+    }
+    fn edit(&mut self, id: Option<ConnectionId>, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor_saving || self.connecting_profile.is_some() {
             return;
         }
@@ -1908,18 +1824,14 @@ impl Explorer {
         self.connect_after_save = false;
         self.settings_open = false;
         self.editor_generation = self.editor_generation.wrapping_add(1);
-        let profile = if existing {
-            self.selected_connection.and_then(|id| {
-                self.snapshot
-                    .as_ref()?
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == id)
-                    .cloned()
-            })
-        } else {
-            None
-        };
+        let profile = id.and_then(|id| {
+            self.snapshot
+                .as_ref()?
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .cloned()
+        });
         self.edit_id = profile.as_ref().map(|p| p.id);
         self.editor_subscriptions.clear();
         self.editor_subscriptions_loaded = self.edit_id.is_none();
@@ -2054,8 +1966,9 @@ impl Explorer {
         self.error = None;
         // Populate the draft first, then move focus after the dialog has joined
         // the rendered focus tree. Focusing before mounting can be discarded.
-        cx.on_next_frame(window, |this, window, cx| {
-            if this.editing {
+        let generation = self.editor_generation;
+        cx.on_next_frame(window, move |this, window, cx| {
+            if this.editing && this.editor_generation == generation {
                 this.fields
                     .name
                     .update(cx, |state, cx| state.focus(window, cx));
@@ -2063,10 +1976,7 @@ impl Explorer {
         });
         cx.notify();
     }
-    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor_saving {
-            return;
-        }
+    fn cancel_connection_attempt(&mut self, cx: &mut Context<Self>) {
         if let (Some(id), Some(core)) = (self.connecting_profile.take(), self.core.clone()) {
             // A pending cancel owns the editor gate until DISCONNECT completes,
             // so reopening cannot let an old cancel stop a newer connection.
@@ -2086,7 +1996,14 @@ impl Explorer {
                 });
             })
             .detach();
+            cx.notify();
         }
+    }
+    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_saving {
+            return;
+        }
+        self.cancel_connection_attempt(cx);
         self.editing = false;
         self.editor_page = 0;
         self.connect_after_save = false;
@@ -2129,12 +2046,7 @@ impl Render for Explorer {
             .snapshot
             .as_ref()
             .map_or((0, 0), |s| (s.topic_start, s.topic_total));
-        let connection_state = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| selected.and_then(|id| s.connections.iter().find(|c| c.id == id)))
-            .map(|s| format!("{:?}", s.state))
-            .unwrap_or_else(|| "Disconnected".into());
+        let connection_state = self.selected_session_state();
         let stats = self
             .snapshot
             .as_ref()
@@ -2402,7 +2314,7 @@ impl Render for Explorer {
             .into_any_element();
         let detail = self.detail_sidebar(
             (window.viewport_size().width * (1. - self.split_fraction)).max(ui_px(250., cx)),
-            connection_state == "Connected",
+            connection_state == Some(session_manager::State::Connected),
             stats,
             cx,
         );
@@ -2421,6 +2333,7 @@ impl Render for Explorer {
                 }
             })
             .to_owned();
+        let toolbar = self.toolbar(connection_state, window, cx);
         div()
             .id("explorer-workspace")
             .role(Role::Group)
@@ -2469,9 +2382,7 @@ impl Render for Explorer {
             )
             .on_action(
                 cx.listener(|this, _: &accessibility_ui::OpenConnections, window, cx| {
-                        if !this.editing && !window.has_active_dialog(cx) {
-                        this.edit(this.selected_connection.is_some(), window, cx);
-                    }
+                    this.open_connection_editor(window, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &menu_ui::DefaultSize, window, cx| {
@@ -2601,143 +2512,7 @@ impl Render for Explorer {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(
-                                div()
-                                    .id("toolbar-scroll")
-                                    .overflow_x_scroll()
-                                    .flex_shrink_0()
-                                    .h(ui_px(64., cx))
-                                    .px_4()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .bg(rgb(0x335c67))
-                                    .text_color(rgb(0xffffff))
-                                    .child(
-                                        Button::new("menu")
-                                            .ghost()
-                                            .icon(IconName::Menu)
-                                            .accessibility_label("Settings")
-                                            .toggled(self.settings_open)
-                                            .text_color(rgb(0xffffff))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_settings(window, cx)
-                                            })),
-                                    )
-                                    .child(div().text_lg().child("MQTT Explorer"))
-                                    .child(
-                                        div()
-                                            .w(relative(0.30))
-                                            .ml_5()
-                                            .rounded_sm()
-                                            .bg(rgba(0xffffff26))
-                                            .child(
-                                                Input::new(&self.fields.search)
-                                                    .appearance(false)
-                                                    .cleanable(true)
-                                                    .prefix(IconName::Search)
-                                                    .aria_label("Topic search"),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("search")
-                                            .accessibility_label("Apply topic search")
-                                            .ghost()
-                                            .text_color(rgb(0xffffff))
-                                            .label("↵")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.apply_topic_search(this.fields.search.read(cx).value().to_string(), window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("live-toggle")
-                                            .toggled(self.paused)
-                                            .ghost()
-                                            .text_color(rgb(0xffffff))
-                                            .icon(if self.paused {
-                                                IconName::CirclePlay
-                                            } else {
-                                                IconName::CirclePause
-                                            })
-                                            .accessibility_label(if self.paused {
-                                                "Resume live updates"
-                                            } else {
-                                                "Pause live updates"
-                                            })
-                                            .tooltip(if self.paused {
-                                                "Resume live updates"
-                                            } else {
-                                                "Pause live updates"
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.paused = !this.paused;
-                                                this.history_loading = false;
-                                                this.revision = this.revision.wrapping_add(1);
-                                                this.history_cursor = None;
-                                                if !this.paused {
-                                                    this.history.scroll_to_latest();
-                                                    this.selected_message = None;
-                                                    this.decode_revision =
-                                                        this.decode_revision.wrapping_add(1);
-                                                    this.value_comparison.reset();
-                                                    this.fields.preview.update(cx, |state, cx| {
-                                                        state.set_value("", window, cx)
-                                                    });
-                                                    this.fields
-                                                        .properties_preview
-                                                        .update(cx, |state, cx| {
-                                                            state.set_value("", window, cx)
-                                                        });
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(
-                                        Button::new("charts-panel-toggle")
-                                            .toggled(self.charts_open)
-                                            .ghost()
-                                            .icon(IconName::ChartLine)
-                                            .text_color(rgb(0xffffff))
-                                            .accessibility_label("Toggle charts panel")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.charts_open = !this.charts_open;
-                                                this.chart_workspace.update(cx, |workspace, cx| {
-                                                    workspace.set_visible(this.charts_open, cx)
-                                                });
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(div().text_sm().child(connection_state.clone()))
-                                    .child(
-                                        Button::new("toolbar-disconnect")
-                                            .ghost()
-                                            .text_color(rgb(0xffffff))
-                                            .label("DISCONNECT")
-                                            .disabled(!matches!(connection_state.as_str(),"Connected"|"Connecting"|"Backoff"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let (Some(core), Some(id)) =
-                                                    (this.core.clone(), this.selected_connection)
-                                                {
-                                                    this.action(
-                                                        async move { core.disconnect(id).await },
-                                                        "Disconnected",
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("connections")
-                                            .ghost()
-                                            .text_color(rgb(0xffffff))
-                                            .label("Connections")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let existing = this.selected_connection.is_some();
-                                                this.edit(existing, window, cx);
-                                            })),
-                                    ),
-                            )
+                            .child(toolbar)
                             .child(
                                 div()
                                     .flex()
@@ -2782,13 +2557,18 @@ impl Render for Explorer {
                                                 )
                                                 .child(
                                                     div()
-                                                        .id("charts-panel-scroll")
-                                                        .overflow_y_scroll()
                                                         .h(relative(self.chart_fraction))
-                                                        .min_h(ui_px(160., cx))
-                                                        .border_t_1()
-                                                        .border_color(border)
-                                                        .child(self.chart_workspace.clone()),
+                                                        .min_h(ui_px(128., cx))
+                                                        .relative()
+                                                        .child(div()
+                                                            .id("charts-panel-scroll")
+                                                            .size_full()
+                                                            .overflow_y_scroll()
+                                                            .track_scroll(&self.charts_scroll)
+                                                            .bg(cx.theme().muted)
+                                                            .child(self.chart_workspace.clone()))
+                                                        .child(Scrollbar::vertical(&self.charts_scroll)
+                                                            .mode(ScrollbarMode::Always)),
                                                 )
                                             }),
                                     )

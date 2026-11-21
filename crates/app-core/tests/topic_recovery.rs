@@ -376,6 +376,7 @@ async fn visual_settings_keep_existing_session() {
         color: None,
         y_min: None,
         y_max: None,
+        time_range_seconds: None,
         width: Default::default(),
     });
     core.set_settings(settings.clone()).await.unwrap();
@@ -423,6 +424,7 @@ async fn deleting_profile_updates_worker_settings_and_stays_deleted_after_resave
         color: None,
         y_min: None,
         y_max: None,
+        time_range_seconds: None,
         width: Default::default(),
     };
     let mut settings = core.settings().await.unwrap();
@@ -460,6 +462,7 @@ async fn stale_settings_save_referencing_deleted_profile_is_rejected_atomically(
         color: None,
         y_min: None,
         y_max: None,
+        time_range_seconds: None,
         width: Default::default(),
     };
     let mut settings = core.settings().await.unwrap();
@@ -759,6 +762,55 @@ async fn deleting_profile_removes_its_committed_archive_and_keeps_other_profiles
     ));
     reopened.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn failed_profile_deletion_preserves_config_and_history_after_reopen() {
+    for database in ["config.sqlite", "history.sqlite"] {
+        let path = temp_path();
+        let profile = profile();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        core.upsert_profile_with_password(profile.clone(), None)
+            .await
+            .unwrap();
+        core.shutdown().await.unwrap();
+        let message = MessageId::new();
+        {
+            let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
+            archive
+                .append_batch(&[ArchiveRecord {
+                    topic: TopicName::new("deletion/test").unwrap(),
+                    meta: MessageMeta {
+                        id: message,
+                        connection_id: profile.id,
+                        topic_id: TopicId(1),
+                        received_at: SystemTime::now(),
+                        qos: QoS::AtMostOnce,
+                        retain: false,
+                        duplicate: false,
+                        payload_len: 1,
+                        properties: None,
+                        payload_state: PayloadState::PendingArchive,
+                    },
+                    payload: Bytes::from_static(b"x"),
+                }])
+                .unwrap();
+        }
+        rusqlite::Connection::open(path.join(database)).unwrap().execute_batch(
+            "CREATE TRIGGER refuse_delete BEFORE DELETE ON profiles BEGIN SELECT RAISE(ABORT,'test refusal'); END;"
+        ).unwrap();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        assert!(core.delete_profile(profile.id).await.is_err());
+        core.shutdown().await.unwrap();
+        let reopened = CoreHandle::open(path.clone()).unwrap();
+        assert_eq!(reopened.profiles().await.unwrap(), [profile]);
+        assert!(
+            matches!(reopened.payload(message).await.unwrap(), app_core::PayloadLookup::Present(bytes) if bytes.as_ref() == b"x"),
+            "payload lost after {database} refused deletion"
+        );
+        reopened.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(path);
+    }
 }
 
 #[tokio::test]

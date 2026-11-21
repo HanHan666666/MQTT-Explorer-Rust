@@ -548,16 +548,12 @@ fn adapter_options(
     })
 }
 
-enum PollEvent {
-    Connected { session_present: bool },
-    SubscriptionRejected,
-}
 // Only one task polls the driver. It never awaits application queue admission or
 // client request capacity, so ACK/publish work cannot self-deadlock the poller.
 struct DriveContext {
     budget: Arc<Semaphore>,
     messages: mpsc::Sender<ReceivedEnvelope>,
-    control: mpsc::Sender<PollEvent>,
+    connected: mpsc::Sender<bool>,
     status: watch::Sender<Status>,
     reset: watch::Sender<u64>,
     limits: Limits,
@@ -570,7 +566,7 @@ async fn drive(
     let DriveContext {
         budget,
         messages,
-        control,
+        connected,
         status,
         reset,
         limits,
@@ -585,16 +581,18 @@ async fn drive(
                         s.reconnects = s.reconnects.saturating_add(1);
                     }
                 });
-                if control
-                    .try_send(PollEvent::Connected { session_present })
-                    .is_err()
-                {
+                if connected.try_send(session_present).is_err() {
                     break;
                 }
             }
             Ok(mqtt::Event::Disconnected) => return (driver, true),
-            Ok(mqtt::Event::Subscribed { accepted: false }) => {
-                let _ = control.try_send(PollEvent::SubscriptionRejected);
+            Ok(
+                mqtt::Event::Subscribed { accepted: false }
+                | mqtt::Event::Unsubscribed { accepted: false },
+            ) => {
+                status.send_modify(|status| {
+                    status.subscription_errors = status.subscription_errors.saturating_add(1)
+                });
             }
             Ok(mqtt::Event::Publish(p)) => {
                 let p = *p;
@@ -704,14 +702,14 @@ async fn run(
             s.state = State::Connecting;
             s.connection_attempts = s.connection_attempts.saturating_add(1);
         });
-        let (control_tx, mut control_rx) = mpsc::channel(limits.commands.get());
+        let (connected, mut connections) = mpsc::channel(1);
         let mut poller = tokio::spawn(drive(
             driver,
             client.clone(),
             DriveContext {
                 budget: budget.clone(),
                 messages: messages.clone(),
-                control: control_tx,
+                connected,
                 status: status.clone(),
                 reset: reset.clone(),
                 limits,
@@ -732,8 +730,8 @@ async fn run(
                     break 'session;
                 }
                 _ = reset_rx.changed() => { reset_connection = true; break; }
-                event = control_rx.recv() => match event {
-                    Some(PollEvent::Connected { session_present }) => {
+                event = connections.recv() => match event {
+                    Some(session_present) => {
                         backoff = limits.retry_initial;
                         // A resumed broker session already owns its subscriptions;
                         // resubscribing there can cause unexpected retained replay.
@@ -743,7 +741,6 @@ async fn run(
                             }
                         }
                     }
-                    Some(PollEvent::SubscriptionRejected) => status.send_modify(|s| s.subscription_errors = s.subscription_errors.saturating_add(1)),
                     None => break,
                 },
                 command = commands.recv() => match command {

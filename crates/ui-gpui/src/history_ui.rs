@@ -308,7 +308,9 @@ impl Explorer {
                 .with_decoration(HistoryViewport(cx.weak_entity())),
             )
             .when(scrolls, |list| {
-                list.child(
+                // The child list handles the wheel first. Stop it here so the
+                // detail pane stays put, even at either end of History.
+                list.on_scroll(|_, _, cx| cx.stop_propagation()).child(
                     Scrollbar::vertical(&self.history.scroll)
                         .mode(ScrollbarMode::Always)
                         .styles(|style| style.track(|track| track.width(px(12.)))),

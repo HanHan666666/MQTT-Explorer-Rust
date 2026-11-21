@@ -159,6 +159,69 @@ async fn payload_budget_overflow_is_visible_and_unacknowledged() {
 }
 
 #[tokio::test]
+async fn subscription_rejections_are_counted_even_with_one_control_slot() {
+    timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile = profile(listener.local_addr().unwrap().port());
+        profile.protocol = ProtocolVersion::V5;
+        let id = profile.id;
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0x10);
+            stream.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
+            let mut replies = Vec::new();
+            for reason in [0, 0x87, 0x87] {
+                let (header, body) = packet(&mut stream).await;
+                assert_eq!(header, 0x82);
+                replies.extend([0x90, 4, body[0], body[1], 0, reason]);
+            }
+            stream.write_all(&replies).await.unwrap();
+            let (header, body) = packet(&mut stream).await;
+            assert_eq!(header, 0xa2);
+            stream
+                .write_all(&[0xb0, 4, body[0], body[1], 0, 0x87])
+                .await
+                .unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0xe0);
+        });
+        let mut manager = SessionManager::new(NonZeroUsize::MIN);
+        let subscriptions = ["a", "b", "c"].map(|name| Subscription {
+            filter: TopicFilter::new(name).unwrap(),
+            qos: QoS::AtMostOnce,
+        });
+        let (mut handle, _messages) = manager
+            .start(
+                profile,
+                SecretConnectOptions::default(),
+                Limits {
+                    commands: NonZeroUsize::MIN,
+                    ..limits()
+                },
+                subscriptions.to_vec(),
+            )
+            .unwrap();
+        handle
+            .status
+            .wait_for(|status| status.subscription_errors == 2)
+            .await
+            .unwrap();
+        handle
+            .unsubscribe(TopicFilter::new("a").unwrap())
+            .await
+            .unwrap();
+        handle
+            .status
+            .wait_for(|status| status.subscription_errors == 3)
+            .await
+            .unwrap();
+        manager.stop(id).await.unwrap();
+        broker.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn mqtt5_properties_reach_session_consumer() {
     timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

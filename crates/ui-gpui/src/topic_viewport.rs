@@ -188,6 +188,37 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.search_debounce = None;
+        self.commit_topic_search(search, window, cx);
+    }
+
+    pub(super) fn schedule_topic_search(
+        &mut self,
+        search: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_debounce = None;
+        if search == self.search {
+            return;
+        }
+        if search.is_empty() {
+            self.commit_topic_search(search, window, cx);
+            return;
+        }
+        // Coalesce typed and pasted input before asking the worker to scan
+        // the trie. Enter and Clear bypass the delay.
+        self.search_debounce = Some(cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.commit_topic_search(search, window, cx);
+            });
+        }));
+    }
+
+    fn commit_topic_search(&mut self, search: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.search == search {
             return;
         }

@@ -1,4 +1,5 @@
 use super::*;
+use button_ui::ButtonPalette;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::{button::ButtonVariants as _, switch::Switch};
 
@@ -57,7 +58,6 @@ impl Explorer {
             .max(px(1.))
             .min(ui_px(440., cx));
         let compact = width < ui_px(820., cx);
-        let yellow = rgb(0xffc107);
         let muted = cx.theme().muted_foreground;
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
@@ -81,23 +81,21 @@ impl Explorer {
                     .items_center()
                     .gap_3()
                     .child(
-                        Button::new("modal-add-profile")
+                        ButtonPalette::amber()
+                            .button("modal-add-profile", cx)
                             .disabled(self.editor_saving || self.connecting_profile.is_some())
-                            .ghost()
                             .accessibility_label("Add connection")
                             .tooltip("Add connection")
                             .cursor_pointer()
                             .size(ui_px(32., cx))
                             .rounded_full()
-                            .bg(yellow)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(0x222222))
                             .text_size(ui_px(25., cx))
                             .child("+")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.edit(false, window, cx);
+                                this.edit(None, window, cx);
                                 this.editor_page = 0;
                             })),
                     )
@@ -127,14 +125,17 @@ impl Explorer {
                             .cursor_pointer()
                             .px_4()
                             .py_2()
-                            .when(active, |d| d.bg(border))
+                            .when(active, |d| {
+                                ButtonPalette::surface(border, cx.theme().secondary_foreground)
+                                    .apply(d, cx)
+                            })
                             .tooltip(profile.name.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.editor_saving || this.connecting_profile.is_some() {
                                     return;
                                 }
                                 this.select_connection(id, window, cx);
-                                this.edit(true, window, cx);
+                                this.edit(Some(id), window, cx);
                                 this.editor_page = 0;
                             }))
                             .child(
@@ -202,11 +203,12 @@ impl Explorer {
                                     })),
                             )
                             .child(
-                                Button::new("modal-sub-add")
+                                ButtonPalette::amber()
+                                    .button("modal-sub-add", cx)
                                     .icon(IconName::Plus)
                                     .label("ADD")
-                                    .bg(yellow)
-                                    .text_color(rgb(0x222222))
+                                    .border_1()
+                                    .border_color(cx.theme().input)
                                     .disabled(!can_subscribe)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let value = this.fields.filter.read(cx).value().to_string();
@@ -602,22 +604,23 @@ impl Explorer {
                 )
                 .child(div().flex_1())
                 .child(
-                    Button::new("modal-save")
+                    ButtonPalette::amber()
+                        .button("modal-save", cx)
                         .w(ui_px(if compact { 80. } else { 94. }, cx))
                         .h(ui_px(36., cx))
                         .label("SAVE")
                         .icon(IconName::Save)
                         .disabled(self.editor_saving || self.connecting_profile.is_some())
-                        .bg(yellow)
-                        .text_color(rgb(0x222222))
+                        .border_1()
+                        .border_color(cx.theme().input)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.connect_after_save = false;
                             this.save(window, cx);
                         })),
                 )
                 .child(
-                    Button::new("modal-connect")
-                        .primary()
+                    ButtonPalette::teal()
+                        .button("modal-connect", cx)
                         .w(ui_px(if compact { 112. } else { 128. }, cx))
                         .h(ui_px(36., cx))
                         .label(if self.connecting_profile.is_some() {
@@ -629,11 +632,9 @@ impl Explorer {
                         })
                         .disabled(self.editor_saving)
                         .icon(IconName::Power)
-                        .bg(rgb(0x315b64))
-                        .text_color(rgb(0xffffff))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.connecting_profile.is_some() {
-                                this.close_editor(window, cx);
+                                this.cancel_connection_attempt(cx);
                                 return;
                             }
                             this.connect_after_save = true;

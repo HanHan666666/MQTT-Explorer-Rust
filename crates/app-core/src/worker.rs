@@ -894,21 +894,12 @@ impl Worker {
         let config =
             ConfigStore::open(dir.join("config.sqlite")).map_err(|_| CoreError::Configuration)?;
         let settings = config.settings().map_err(|_| CoreError::Configuration)?;
-        let hot = HotStore::new(StoragePolicy {
-            hot_bytes: usize::try_from(settings.hot_bytes).map_err(|_| CoreError::Configuration)?,
-            hard_payload_bytes: usize::try_from(settings.max_payload_bytes)
-                .map_err(|_| CoreError::Configuration)?,
-            metadata_count: usize::try_from(settings.metadata_count)
-                .map_err(|_| CoreError::Configuration)?,
-            read_cache_bytes: usize::try_from(settings.read_cache_bytes)
-                .map_err(|_| CoreError::Configuration)?,
-            // Match the archive repository's bounded transaction row limit.
-            archive_batch_count: 500,
-            archive_batch_bytes: 4 * 1024 * 1024,
-        })
-        .map_err(|_| CoreError::Configuration)?;
-        let archive =
-            Repository::open(dir.join("history.sqlite")).map_err(|_| CoreError::Storage)?;
+        let hot = Self::hot_store(&settings)?;
+        let history_path = dir.join("history.sqlite");
+        let archive = Repository::open(&history_path).map_err(|_| CoreError::Storage)?;
+        config
+            .attach_history(&history_path)
+            .map_err(|_| CoreError::Storage)?;
         Ok(Self {
             config,
             archive,
@@ -930,6 +921,21 @@ impl Worker {
             dirty_views: std::collections::HashSet::new(),
             pending_hydration: std::collections::HashSet::new(),
         })
+    }
+    fn hot_store(settings: &AppSettings) -> Result<HotStore, CoreError> {
+        HotStore::new(StoragePolicy {
+            hot_bytes: usize::try_from(settings.hot_bytes).map_err(|_| CoreError::Configuration)?,
+            hard_payload_bytes: usize::try_from(settings.max_payload_bytes)
+                .map_err(|_| CoreError::Configuration)?,
+            metadata_count: usize::try_from(settings.metadata_count)
+                .map_err(|_| CoreError::Configuration)?,
+            read_cache_bytes: usize::try_from(settings.read_cache_bytes)
+                .map_err(|_| CoreError::Configuration)?,
+            // Match the archive repository's bounded transaction row limit.
+            archive_batch_count: 500,
+            archive_batch_bytes: 4 * 1024 * 1024,
+        })
+        .map_err(|_| CoreError::Configuration)
     }
     fn trie(&mut self, id: ConnectionId) -> Result<&mut TopicTrie, CoreError> {
         if !self.tries.contains_key(&id) && self.tries.len() >= 10 {
@@ -1817,12 +1823,16 @@ impl Worker {
                     }
                     let result = (|| {
                         self.flush_all()?;
-                        self.archive
-                            .clear_connection(id)
-                            .map_err(|_| CoreError::Storage)?;
-                        self.config
-                            .delete_profile(id)
+                        let (tx, _) = self
+                            .config
+                            .begin_profile_deletion(id)
                             .map_err(|_| CoreError::Configuration)?;
+                        let key = id.0.to_string();
+                        tx.execute("DELETE FROM history.tombstones WHERE profile_id=?1", [&key])
+                            .map_err(|_| CoreError::Storage)?;
+                        tx.execute("DELETE FROM history.profiles WHERE id=?1", [&key])
+                            .map_err(|_| CoreError::Storage)?;
+                        tx.commit().map_err(|_| CoreError::Storage)?;
                         self.settings
                             .saved_charts
                             .retain(|chart| chart.connection_id != id);
@@ -1868,20 +1878,7 @@ impl Worker {
                             self.apply_tree_settings(&previous);
                             return Ok(());
                         }
-                        let replacement = HotStore::new(StoragePolicy {
-                            hot_bytes: usize::try_from(s.hot_bytes)
-                                .map_err(|_| CoreError::Configuration)?,
-                            hard_payload_bytes: usize::try_from(s.max_payload_bytes)
-                                .map_err(|_| CoreError::Configuration)?,
-                            metadata_count: usize::try_from(s.metadata_count)
-                                .map_err(|_| CoreError::Configuration)?,
-                            read_cache_bytes: usize::try_from(s.read_cache_bytes)
-                                .map_err(|_| CoreError::Configuration)?,
-                            // Match the archive repository's bounded transaction row limit.
-                            archive_batch_count: 500,
-                            archive_batch_bytes: 4 * 1024 * 1024,
-                        })
-                        .map_err(|_| CoreError::Configuration)?;
+                        let replacement = Self::hot_store(&s)?;
                         // Signal all sessions before waiting for each one, and
                         // reject any relays queued by those generations.
                         self.generations.clear();

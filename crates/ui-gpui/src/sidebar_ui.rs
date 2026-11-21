@@ -1,6 +1,7 @@
 //! The stacked Topic, Value, Publish and Stats workspace.
 
 use super::*;
+use button_ui::{ButtonPalette, TEAL};
 use gpui_kit::component::{
     Icon, Sizable as _,
     button::ButtonRounded,
@@ -9,7 +10,6 @@ use gpui_kit::component::{
 };
 use value_diff::Comparison;
 
-const TEAL: u32 = 0x335c67;
 pub(super) const VALUE_CARD_INDEX: usize = 1;
 pub(super) const PUBLISH_CARD_INDEX: usize = 2;
 
@@ -34,14 +34,13 @@ fn card_header(
     id: &'static str,
     title: &'static str,
     open: bool,
-    state: fn(&mut Explorer) -> &mut bool,
+    toggle: fn(&mut Explorer, &mut Context<Explorer>),
     tools: impl IntoIterator<Item = AnyElement>,
     cx: &mut Context<Explorer>,
 ) -> Div {
-    let toggle =
+    let on_click =
         move |this: &mut Explorer, _: &ClickEvent, _: &mut Window, cx: &mut Context<Explorer>| {
-            let open = state(this);
-            *open = !*open;
+            toggle(this, cx);
             cx.notify();
         };
     div()
@@ -65,7 +64,7 @@ fn card_header(
                 .items_center()
                 .text_size(ui_px(15., cx))
                 .child(title)
-                .on_click(cx.listener(toggle)),
+                .on_click(cx.listener(on_click)),
         )
         .children(tools)
         .child(
@@ -78,7 +77,7 @@ fn card_header(
                 .items_center()
                 .cursor_pointer()
                 .text_color(cx.theme().muted_foreground)
-                .on_click(cx.listener(toggle))
+                .on_click(cx.listener(on_click))
                 .child(
                     Icon::new(if open {
                         IconName::ChevronUp
@@ -142,7 +141,7 @@ fn history_bar(
     open: bool,
     count: usize,
     truncated: bool,
-    state: fn(&mut Explorer) -> &mut bool,
+    toggle: fn(&mut Explorer, &mut Context<Explorer>),
     cx: &mut Context<Explorer>,
 ) -> Stateful<Div> {
     let accessible_count = if truncated {
@@ -191,7 +190,7 @@ fn history_bar(
             )
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            *state(this) = !*state(this);
+            toggle(this, cx);
             cx.notify();
         }))
 }
@@ -199,7 +198,7 @@ fn history_bar(
 impl Explorer {
     pub(super) fn value_focus(&self, cx: &App) -> Option<FocusHandle> {
         if self.selected_message.is_some() {
-            if matches!(self.value_comparison.status, Comparison::Changes { .. }) {
+            if self.value_comparison.visible_lines().is_some() {
                 return Some(self.value_comparison.model.focus_handle(cx));
             }
             if self
@@ -283,7 +282,7 @@ impl Explorer {
                 "topic-panel",
                 "Topic",
                 self.topic_open,
-                |this| &mut this.topic_open,
+                |this, _| this.topic_open = !this.topic_open,
                 tools,
                 cx,
             ))
@@ -315,8 +314,8 @@ impl Explorer {
                                             d.child(div().flex_shrink_0().child("/"))
                                         })
                                         .child(
-                                            Button::new(("topic-crumb", index))
-                                                .ghost()
+                                            ButtonPalette::teal()
+                                                .button(("topic-crumb", index), cx)
                                                 .compact()
                                                 .min_w(ui_px(28., cx))
                                                 .max_w_full()
@@ -325,8 +324,6 @@ impl Explorer {
                                                 .px(ui_px(5., cx))
                                                 .py(ui_px(4., cx))
                                                 .rounded_sm()
-                                                .bg(rgb(TEAL))
-                                                .text_color(rgb(0xffffff))
                                                 .shadow_sm()
                                                 .label(label.to_owned())
                                                 .accessibility_label(if path.is_empty() {
@@ -377,7 +374,11 @@ impl Explorer {
                 "value-panel",
                 "Value",
                 self.value_open,
-                |this| &mut this.value_open,
+                |this, cx| {
+                    this.value_open = !this.value_open;
+                    this.chart_preview = None;
+                    this.sync_scalar_chart(cx);
+                },
                 tools,
                 cx,
             ))
@@ -392,9 +393,6 @@ impl Explorer {
                         .gap(ui_px(14., cx))
                         .when_some(meta.as_ref(), |d, meta| {
                             d.child(self.value_view(meta, connected, cx))
-                        })
-                        .when(self.chart_open && self.selected_topic.is_some(), |d| {
-                            d.child(self.inline_chart(cx))
                         })
                         .when(self.selected_topic.is_some(), |d| {
                             d.child(
@@ -412,18 +410,21 @@ impl Explorer {
                                                 self.history_open,
                                                 count,
                                                 more,
-                                                |this| &mut this.history_open,
+                                                |this, cx| {
+                                                    this.history_open = !this.history_open;
+                                                    this.sync_scalar_chart(cx);
+                                                },
                                                 cx,
                                             ))
-                                            .when(meta.is_some() || self.chart_open, |d| {
-                                                d.child(self.chart_toggle(cx))
-                                            })
-                                            .when(!self.chart_fields.is_empty(), |d| {
-                                                d.child(self.plot_menu(cx))
+                                            .when(self.scalar_chart.eligible, |d| {
+                                                d.child(self.scalar_chart_button(cx))
                                             }),
                                     )
                                     .when(self.history_open, |d| {
-                                        d.child(self.history_details(count, more, cx))
+                                        d.when(self.scalar_chart.eligible, |d| {
+                                            d.child(self.scalar_plot(cx))
+                                        })
+                                        .child(self.history_details(count, more, cx))
                                     }),
                             )
                         }),
@@ -511,11 +512,13 @@ impl Explorer {
                                 .w(ui_px(46., cx))
                                 .rounded(ButtonRounded::None)
                                 .when(active, |d| {
-                                    d.bg(if dark {
+                                    let fill = if dark {
                                         cx.theme().border
                                     } else {
                                         rgb(0xe0e0e0).into()
-                                    })
+                                    };
+                                    ButtonPalette::surface(fill, cx.theme().secondary_foreground)
+                                        .apply(d, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.set_value_comparison(compare, window, cx)
@@ -532,28 +535,29 @@ impl Explorer {
             .min_w_0()
             .child(format!("QoS: {}", qos_number(meta.qos)))
             .child(div().italic().child(timestamp));
-        let changed = if let Comparison::Changes { lines, .. } = self.value_comparison.status {
-            Some(lines)
-        } else {
-            None
-        };
+        let changed = matches!(self.value_comparison.status, Comparison::Changes { .. });
         let summary = self
             .value_comparison
             .status
             .label(self.value_comparison.selected_is_latest);
-        let value = if let Some(lines) = changed {
+        let value = if let Some(lines) = self.value_comparison.visible_lines() {
             self.value_comparison.sync_highlighting(cx);
+            let changes = Diff::new(&self.value_comparison.model)
+                .header_visible(false)
+                .line_number(false)
+                .hunk_separator(DiffHunkSeparator::Simple)
+                .bg(editor_surface(cx))
+                .border_0();
+            // GPUI's diff scales the monospace size by the window rem size.
+            let row_px = f32::from(cx.theme().mono_font_size) * 1.6;
             div()
-                .h(ui_px(4. + lines.clamp(2, 8) as f32 * 21., cx))
+                // Show the whole short payload, and let the diff scroll when it gets longer.
+                .h(ui_px(
+                    lines.clamp(1, 10) as f32 * row_px + if changed { 2. } else { 0. },
+                    cx,
+                ))
                 .min_w_0()
-                .child(
-                    Diff::new(&self.value_comparison.model)
-                        .header_visible(false)
-                        .line_number(false)
-                        .hunk_separator(DiffHunkSeparator::Simple)
-                        .bg(editor_surface(cx))
-                        .border_0(),
-                )
+                .child(self.diff_chart_markers(changes, cx))
                 .into_any_element()
         } else if meta.payload_len == 0 {
             div()
@@ -603,13 +607,11 @@ impl Explorer {
                     .child(mode_controls)
                     .when(meta.retain, |d| {
                         d.child(
-                            Button::new("clear-retained-value")
-                                .ghost()
+                            ButtonPalette::amber()
+                                .button("clear-retained-value", cx)
                                 .compact()
                                 .h(ui_px(24., cx))
                                 .px(ui_px(6., cx))
-                                .bg(rgb(0xffc107))
-                                .text_color(rgb(0x262000))
                                 .label(if connected { "RETAINED ×" } else { "RETAINED" })
                                 .accessibility_label("Clear retained value on broker")
                                 .tooltip("Clear this topic's retained payload")
@@ -629,73 +631,6 @@ impl Explorer {
                         .text_color(cx.theme().muted_foreground)
                         .child(summary),
                 )
-            })
-            .into_any_element()
-    }
-
-    fn chart_toggle(&self, cx: &mut Context<Self>) -> Button {
-        icon_button(
-            "toggle-chart",
-            IconName::ChartLine,
-            if self.chart_open {
-                "Hide chart"
-            } else {
-                "Show chart"
-            },
-            cx,
-        )
-        .h(ui_px(24., cx))
-        .toggled(self.chart_open)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.chart_cancel
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            this.chart_revision = this.chart_revision.wrapping_add(1);
-            this.chart_loading = false;
-            this.chart_open = !this.chart_open;
-            if this.chart_open {
-                this.refresh_chart(cx);
-            }
-            cx.notify();
-        }))
-    }
-
-    fn plot_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let fields = self.chart_fields.clone();
-        let view = cx.weak_entity();
-        Button::new("chart-numeric-field")
-            .ghost()
-            .compact()
-            .label("Plot ▾")
-            .h(ui_px(24., cx))
-            .accessibility_label("Add numeric value to charts")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                fields.iter().fold(menu, |menu, (path, value)| {
-                    let path = path.clone();
-                    let view = view.clone();
-                    let label = if path.is_empty() {
-                        format!("Value: {value}")
-                    } else {
-                        format!("{path}: {value}")
-                    };
-                    menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.chart_path = (!path.is_empty()).then_some(path.clone());
-                            this.fields
-                                .chart_path
-                                .update(cx, |state, cx| state.set_value(path.clone(), window, cx));
-                            this.chart_cancel
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                            this.chart_revision = this.chart_revision.wrapping_add(1);
-                            this.chart_loading = false;
-                            this.chart = None;
-                            this.chart_newest = None;
-                            if this.chart_open && !this.chart_paused {
-                                this.refresh_chart(cx);
-                            }
-                            this.pin_chart(cx);
-                        });
-                    }))
-                })
             })
             .into_any_element()
     }
@@ -801,7 +736,7 @@ impl Explorer {
             .filter(|entry| Some(entry.connection) == self.selected_connection)
             .count();
         card("publish-details", "Publish message", cx)
-            .child(card_header("publish-panel", "Publish", self.publish_open, |this| &mut this.publish_open, [], cx))
+            .child(card_header("publish-panel", "Publish", self.publish_open, |this, _| this.publish_open = !this.publish_open, [], cx))
             .when(self.publish_open, |d| d.child(
                 div().id("publish-composer").role(Role::Group).aria_label("Publish message composer")
                     .aria_description("Control+Enter publishes the current draft. Control+Shift+P focuses the payload editor.")
@@ -821,7 +756,7 @@ impl Explorer {
                         .line_height(ui_px(16., cx)).aria_label("Publish payload"))
                     .child(self.publish_footer(cx))
                     .child(div().flex().items_center().mt(ui_px(16., cx)).bg(gutter_surface(cx))
-                        .child(history_bar("publish-history", "Publish history", self.publish_history_open, count, false, |this| &mut this.publish_history_open, cx)))
+                        .child(history_bar("publish-history", "Publish history", self.publish_history_open, count, false, |this, _| this.publish_history_open = !this.publish_history_open, cx)))
                     .when(self.publish_history_open, |d| d.child(self.publish_history(cx)))
                     .when(self.publish_options_open, |d| d.child(self.publish_options(cx)))
             )).into_any_element()
@@ -907,15 +842,19 @@ impl Explorer {
                     .items_center()
                     .gap(ui_px(6., cx))
                     .when(self.payload_mode == PayloadInputMode::Json, |d| {
+                        let format = icon_button(
+                            "format-publish-json",
+                            IconName::TextAlignStart,
+                            "Format JSON",
+                            cx,
+                        );
                         d.child(
-                            icon_button(
-                                "format-publish-json",
-                                IconName::TextAlignStart,
-                                "Format JSON",
-                                cx,
+                            ButtonPalette::surface(
+                                gutter_surface(cx),
+                                cx.theme().secondary_foreground,
                             )
+                            .apply(format, cx)
                             .rounded(ui_px(15., cx))
-                            .bg(gutter_surface(cx))
                             .shadow_sm()
                             .on_click(cx.listener(
                                 |this, _, window, cx| this.format_composer_json(window, cx),
@@ -937,11 +876,12 @@ impl Explorer {
                     ),
             )
             .child(
-                Button::new("publish")
-                    .bg(rgb(TEAL))
-                    .text_color(rgb(0xffffff))
+                ButtonPalette::teal()
+                    .button("publish", cx)
                     .icon(IconName::Navigation)
                     .h(ui_px(34., cx))
+                    .border_1()
+                    .border_color(cx.theme().input)
                     .shadow_sm()
                     .label("PUBLISH")
                     .disabled(self.selected_connection.is_none() || self.import_pending)
@@ -1171,10 +1111,9 @@ impl Explorer {
                     if entry.retain { "  ·  retained" } else { "" }
                 );
                 let reusable = entry.input.is_some();
-                Button::new(("published", index))
-                    .ghost()
+                ButtonPalette::surface(editor_surface(cx), cx.theme().secondary_foreground)
+                    .button(("published", index), cx)
                     .compact()
-                    .bg(editor_surface(cx))
                     .label(label)
                     .tooltip(if reusable {
                         "Reuse publish draft"
@@ -1342,148 +1281,6 @@ impl Explorer {
             .into_any_element()
     }
 
-    fn inline_chart(&self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let curve_view = cx.weak_entity();
-        let color_view = cx.weak_entity();
-        let height_view = cx.weak_entity();
-        let display = self
-            .chart
-            .clone()
-            .unwrap_or_default()
-            .filtered(self.chart_range, std::time::SystemTime::now());
-        div()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            Input::new(&self.fields.chart_path)
-                                .aria_label("Chart JSON path")
-                                .appearance(false),
-                        )
-                        .child(
-                            Button::new("chart-path-apply")
-                                .ghost()
-                                .label("Apply")
-                                .disabled(self.chart_loading)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        let path=this.fields.chart_path.read(cx).value().trim().to_owned();
-                                        this.chart_path=(!path.is_empty()).then_some(path);
-                                        this.chart_paused=false;
-                                        this.refresh_chart(cx)
-                                    }),
-                                ),
-                        )
-                        .child(
-                            Button::new("chart-pause")
-                                .toggled(self.chart_paused)
-                                .ghost()
-                                .icon(if self.chart_paused {
-                                    IconName::Play
-                                } else {
-                                    IconName::Pause
-                                })
-                                .accessibility_label(if self.chart_paused{"Resume chart"}else{"Pause chart"})
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.chart_paused = !this.chart_paused;
-                                    if this.chart_paused {
-                                        this.chart_cancel.store(true,std::sync::atomic::Ordering::Relaxed);
-                                        this.chart_revision =
-                                            this.chart_revision.wrapping_add(1);
-                                        this.chart_loading = false;
-                                    }
-                                    if !this.chart_paused {
-                                        this.refresh_chart(cx);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("chart-clear")
-                                .ghost()
-                                .icon(IconName::Trash)
-                                .accessibility_label("Clear chart")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.chart_cleared_at =
-                                        Some(std::time::SystemTime::now());
-                                    this.chart = Some(Default::default());
-                                    cx.notify();
-                                })),
-                        )
-                        .child(Button::new("pin-chart").ghost().icon(IconName::Plus).accessibility_label("Add to charts panel").on_click(cx.listener(|this,_,_,cx|this.pin_chart(cx))))
-                        .child(Button::new("chart-settings-toggle").toggled(self.chart_settings_open).ghost().icon(IconName::Settings).accessibility_label("Chart settings").on_click(cx.listener(|this,_,_,cx|{this.chart_settings_open = !this.chart_settings_open;cx.notify();}))),
-                )
-                .when(self.chart_settings_open, |d| d.child(div().flex().flex_col().gap_1()
-                    .child(div().flex().flex_wrap().gap_1()
-                        .child(Button::new("chart-interpolation").ghost().label(format!("{:?} ▾",self.chart_options.interpolation)).dropdown_menu(move |menu,_,_| {
-                            use chart_ui::Interpolation::*;
-                            [("curve",Curve),("linear",Linear),("step before",StepBefore),("step after",StepAfter),("cubic basis spline",Basis)].into_iter().fold(menu,|menu,(name,value)|{let view=curve_view.clone();menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.chart_options.interpolation=value;cx.notify();});}))})
-                        }))
-                        .child(Button::new("chart-color").ghost().label("Color ▾").dropdown_menu(move|menu,_,_|{
-                            [("Teal",0x335c67),("Blue",0x1976d2),("Orange",0xed6c02),("Green",0x2e7d32),("Purple",0x9c27b0)].into_iter().fold(menu,|menu,(name,color)|{let view=color_view.clone();menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.chart_options.color=Some(rgb(color).into());cx.notify();});}))})
-                        }))
-                        .child(Button::new("chart-height").ghost().label("Height ▾").dropdown_menu(move|menu,_,_|{
-                            [("Small",110.),("Medium",180.),("Large",280.)].into_iter().fold(menu,|menu,(name,height)|{let view=height_view.clone();menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{let _=view.update(cx,|this,cx|{this.chart_options.height=px(height);cx.notify();});}))})
-                        })))
-                    .child(div().flex().items_center().gap_1()
-                        .child(div().text_xs().child("Y min"))
-                        .child(Input::new(&self.fields.chart_y_min).aria_label("Chart Y minimum"))
-                        .child(div().text_xs().child("Y max"))
-                        .child(Input::new(&self.fields.chart_y_max).aria_label("Chart Y maximum"))
-                        .child(Button::new("chart-y-apply").ghost().label("Apply").on_click(cx.listener(|this,_,_,cx|{
-                            let parse=|text:SharedString|->Result<Option<f64>,()> {if text.trim().is_empty(){Ok(None)}else{text.parse::<f64>().ok().filter(|n|n.is_finite()).map(Some).ok_or(())}};
-                            match (parse(this.fields.chart_y_min.read(cx).value()),parse(this.fields.chart_y_max.read(cx).value())) {
-                                (Ok(min),Ok(max)) if min.zip(max).is_none_or(|(a,b)|a<b)=>{this.chart_options.y_min=min;this.chart_options.y_max=max;this.error=None;}
-                                _=>this.error=Some("Chart bounds must be finite numbers with minimum below maximum".into()),
-                            }cx.notify();
-                        }))))))
-                .child(
-                    div().flex().gap_1().children(
-                        [
-                            ("All", None),
-                            ("1m", Some(Duration::from_secs(60))),
-                            ("5m", Some(Duration::from_secs(300))),
-                            ("1h", Some(Duration::from_secs(3600))),
-                        ]
-                        .into_iter()
-                        .map(
-                            |(label, duration)| {
-                                Button::new(label).ghost().label(label).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.chart_range = duration;
-                                        cx.notify();
-                                    }),
-                                )
-                            },
-                        ),
-                    ),
-                )
-                .when(self.chart_loading, |d| {
-                    d.child(div().text_xs().child("Loading chart…"))
-                })
-                .child(chart_ui::render_chart(
-                    &display,
-                    self.chart_hover,
-                    self.chart_bounds.clone(),
-                    chart_ui::ChartOptions{height:ui_px(f32::from(self.chart_options.height),cx),..self.chart_options},
-                    cx,
-                ))
-                .when(display.skipped > 0, |d| {
-                    d.child(div().text_xs().text_color(muted).child(format!(
-                        "{} messages omitted (non-numeric, expired or above 4 KiB)",
-                        display.skipped
-                    )))
-                })
-        .into_any_element()
-    }
-
     fn topic_stats(&self, stats: String, cx: &mut Context<Self>) -> AnyElement {
         let degraded = self.snapshot.as_ref().is_some_and(|s| s.degraded);
         card("statistics-panel", "Topic statistics", cx)
@@ -1491,7 +1288,7 @@ impl Explorer {
                 "stats-panel",
                 "Stats",
                 self.stats_open,
-                |this| &mut this.stats_open,
+                |this, _| this.stats_open = !this.stats_open,
                 [],
                 cx,
             ))

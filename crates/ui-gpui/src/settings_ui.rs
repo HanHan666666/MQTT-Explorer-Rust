@@ -276,6 +276,7 @@ impl Explorer {
                     .child(
                         div().border_t_1().border_color(border).p_2().flex().flex_col().gap_1()
                             .child(Button::new("reset-pane-sizes").ghost().label("Reset pane sizes").on_click(cx.listener(|this,_,_,cx|{this.split_fraction=0.6;this.chart_fraction=0.42;cx.notify();})))
+                            .child(Button::new("settings-charts-toggle").ghost().label(self.charts_toggle_label()).on_click(cx.listener(|this, _, _, cx| this.toggle_charts(cx))))
                             .child(Button::new("clear-local-history").ghost().label("Clear connection history").disabled(self.selected_connection.is_none()).on_click(cx.listener(|this,_,window,cx|this.confirm_clear(false,window,cx))))
                     )
                     .child(

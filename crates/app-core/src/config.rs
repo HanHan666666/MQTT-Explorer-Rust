@@ -119,8 +119,14 @@ pub struct SavedChart {
     pub color: Option<u32>,
     pub y_min: Option<f64>,
     pub y_max: Option<f64>,
+    /// A trailing time window; missing in older settings means all samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_range_seconds: Option<u64>,
     pub width: ChartWidth,
 }
+
+pub const MAX_CHART_TIME_RANGE_SECONDS: u64 = 10 * 365 * 24 * 60 * 60;
+
 fn default_auto_expand_limit() -> u32 {
     0
 }
@@ -177,6 +183,9 @@ impl AppSettings {
                 || chart.color.is_some_and(|color| color > 0xFF_FFFF)
                 || chart.y_min.is_some_and(|v| !v.is_finite())
                 || chart.y_max.is_some_and(|v| !v.is_finite())
+                || chart
+                    .time_range_seconds
+                    .is_some_and(|seconds| !(1..=MAX_CHART_TIME_RANGE_SECONDS).contains(&seconds))
                 || chart
                     .y_min
                     .zip(chart.y_max)
@@ -320,8 +329,23 @@ impl ConfigStore {
         Ok(profiles)
     }
     pub fn delete_profile(&mut self, id: ConnectionId) -> Result<bool, ConfigError> {
+        let (tx, deleted) = self.begin_profile_deletion(id)?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+    pub(crate) fn attach_history(&self, path: &Path) -> Result<(), ConfigError> {
+        self.connection.execute(
+            "ATTACH DATABASE CAST(?1 AS TEXT) AS history",
+            [path.as_os_str().as_encoded_bytes()],
+        )?;
+        Ok(())
+    }
+    pub(crate) fn begin_profile_deletion(
+        &mut self,
+        id: ConnectionId,
+    ) -> Result<(rusqlite::Transaction<'_>, bool), ConfigError> {
         let tx = self.connection.transaction()?;
-        let deleted = tx.execute("DELETE FROM profiles WHERE id=?1", [id.0.to_string()])? != 0;
+        let deleted = tx.execute("DELETE FROM main.profiles WHERE id=?1", [id.0.to_string()])? != 0;
         if deleted {
             let json: Option<String> = tx
                 .query_row("SELECT json FROM settings WHERE id=1", [], |row| row.get(0))
@@ -341,8 +365,7 @@ impl ConfigStore {
                 }
             }
         }
-        tx.commit()?;
-        Ok(deleted)
+        Ok((tx, deleted))
     }
     pub fn set_subscriptions(
         &mut self,
@@ -632,6 +655,7 @@ mod tests {
             color: Some(0x12_3456),
             y_min: Some(-10.0),
             y_max: Some(100.0),
+            time_range_seconds: Some(15 * 60),
             width: ChartWidth::Medium,
         };
         let mut settings = AppSettings {
@@ -661,6 +685,14 @@ mod tests {
                 y_min: Some(100.0),
                 ..chart.clone()
             },
+            SavedChart {
+                time_range_seconds: Some(0),
+                ..chart.clone()
+            },
+            SavedChart {
+                time_range_seconds: Some(MAX_CHART_TIME_RANGE_SECONDS + 1),
+                ..chart.clone()
+            },
         ] {
             settings.saved_charts = vec![invalid];
             assert!(matches!(
@@ -676,6 +708,24 @@ mod tests {
         ));
         assert_eq!(store.settings().unwrap().saved_charts, vec![chart]);
     }
+
+    #[test]
+    fn older_saved_charts_default_to_all_times() {
+        let chart: SavedChart = serde_json::from_value(serde_json::json!({
+            "connection_id": ConnectionId::new(),
+            "topic": "fixture/temperature",
+            "interpolation": "Curve",
+            "width": "Auto"
+        }))
+        .unwrap();
+        assert_eq!(chart.time_range_seconds, None);
+        assert!(
+            serde_json::to_value(chart)
+                .unwrap()
+                .get("time_range_seconds")
+                .is_none()
+        );
+    }
     #[test]
     fn deleting_profile_atomically_removes_only_its_saved_charts_after_reopen() {
         let path =
@@ -690,6 +740,7 @@ mod tests {
             color: None,
             y_min: None,
             y_max: None,
+            time_range_seconds: None,
             width: ChartWidth::Auto,
         };
         {

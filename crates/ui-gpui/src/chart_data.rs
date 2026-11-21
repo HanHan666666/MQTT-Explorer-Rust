@@ -12,7 +12,8 @@ use std::{
 };
 
 pub const MAX_CHART_MESSAGES: usize = 500;
-const MAX_NUMERIC_PAYLOAD_BYTES: u64 = 4 * 1024;
+pub(super) const MAX_NUMERIC_PAYLOAD_BYTES: usize = 4 * 1024;
+const MAX_PREVIEW_MESSAGES: usize = 48;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChartPoint {
@@ -36,30 +37,25 @@ struct ChartCache {
     path: Option<String>,
     values: HashMap<MessageId, Option<f64>>,
 }
+
+#[derive(Default)]
+pub struct ChartSeries<'a> {
+    pub points: &'a [ChartPoint],
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
 impl ChartData {
-    /// Select a trailing duration without mutating the underlying chart buffer.
-    pub fn filtered(&self, duration: Option<Duration>, now: SystemTime) -> Self {
-        let threshold = duration.and_then(|duration| now.checked_sub(duration));
-        Self {
-            points: self
-                .points
-                .iter()
-                .filter(|point| threshold.is_none_or(|t| point.received_at >= t))
-                .cloned()
-                .collect(),
+    /// Points come from newest-first history pages consumed in reverse order.
+    pub fn series_since(&self, threshold: Option<SystemTime>) -> ChartSeries<'_> {
+        let start = threshold.map_or(0, |time| {
+            self.points.partition_point(|p| p.received_at < time)
+        });
+        ChartSeries {
+            points: &self.points[start..],
             skipped: self.skipped,
             truncated: self.truncated,
-            cache: None,
         }
-    }
-    /// Return the sample nearest to an x coordinate in the visible plot.
-    pub fn nearest(&self, x: f32) -> Option<&ChartPoint> {
-        let positions = normalized(&self.points);
-        positions
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| (a.0 - x).abs().total_cmp(&(b.0 - x).abs()))
-            .and_then(|(index, _)| self.points.get(index))
     }
 }
 
@@ -162,13 +158,17 @@ pub fn numeric_payload(payload: &[u8], path: Option<&str>) -> Option<f64> {
                         }
                         _ => None,
                     })?;
-            match value {
-                serde_json::Value::Number(number) => number.as_f64().filter(|n| n.is_finite()),
-                serde_json::Value::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
-                serde_json::Value::String(text) => parse_scalar(text),
-                _ => None,
-            }
+            numeric_json_value(value)
         }
+    }
+}
+
+pub(super) fn numeric_json_value(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_f64().filter(|n| n.is_finite()),
+        serde_json::Value::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
+        serde_json::Value::String(text) => parse_scalar(text),
+        _ => None,
     }
 }
 
@@ -203,6 +203,46 @@ pub async fn load_chart_cached(
     previous: Option<ChartData>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<ChartData, CoreError> {
+    load_recent(
+        core,
+        connection,
+        topic,
+        path,
+        previous,
+        cancelled,
+        MAX_CHART_MESSAGES,
+    )
+    .await
+}
+
+/// A hover should not compete with the full history load of a pinned chart.
+pub(super) async fn load_preview(
+    core: CoreHandle,
+    connection: ConnectionId,
+    topic: TopicId,
+    path: Option<String>,
+) -> Result<ChartData, CoreError> {
+    load_recent(
+        core,
+        connection,
+        topic,
+        path,
+        None,
+        Arc::default(),
+        MAX_PREVIEW_MESSAGES,
+    )
+    .await
+}
+
+async fn load_recent(
+    core: CoreHandle,
+    connection: ConnectionId,
+    topic: TopicId,
+    path: Option<String>,
+    previous: Option<ChartData>,
+    cancelled: Arc<AtomicBool>,
+    max_messages: usize,
+) -> Result<ChartData, CoreError> {
     let mut old = previous
         .and_then(|data| data.cache)
         .filter(|cache| {
@@ -213,11 +253,11 @@ pub async fn load_chart_cached(
     let mut messages = Vec::new();
     let mut cursor = None;
     let mut truncated = false;
-    while messages.len() < MAX_CHART_MESSAGES {
+    while messages.len() < max_messages {
         if cancelled.load(Ordering::Relaxed) {
             return Err(CoreError::Stopped);
         }
-        let limit = (MAX_CHART_MESSAGES - messages.len()).min(200);
+        let limit = (max_messages - messages.len()).min(200);
         let page = core.history(connection, topic, cursor, limit).await?;
         messages.extend(page.messages);
         cursor = page.next;
@@ -237,7 +277,7 @@ pub async fn load_chart_cached(
         }
         let parsed = if let Some(cached) = old.remove(&message.id) {
             cached
-        } else if message.payload_len > MAX_NUMERIC_PAYLOAD_BYTES {
+        } else if message.payload_len > MAX_NUMERIC_PAYLOAD_BYTES as u64 {
             None
         } else {
             match core.payload(message.id).await? {
@@ -280,8 +320,10 @@ pub fn bounds(points: &[ChartPoint]) -> Option<(SystemTime, SystemTime, f64, f64
         min = min.min(point.value);
         max = max.max(point.value);
     }
-    if min == max {
-        let padding = (min.abs() * 0.05).max(1.0);
+    if matches!(min, 0.0 | 1.0) && matches!(max, 0.0 | 1.0) {
+        (min, max) = (0.0, 1.0);
+    } else if min == max {
+        let padding = (min.abs() * 0.5).max(f64::MIN_POSITIVE);
         let lower = min - padding;
         let upper = max + padding;
         if lower.is_finite() {
@@ -294,25 +336,22 @@ pub fn bounds(points: &[ChartPoint]) -> Option<(SystemTime, SystemTime, f64, f64
     Some((first.received_at, points.last()?.received_at, min, max))
 }
 
-pub fn normalized(points: &[ChartPoint]) -> Vec<(f32, f32)> {
-    normalized_with_range(points, None)
-}
-
-pub fn normalized_with_range(points: &[ChartPoint], range: Option<(f64, f64)>) -> Vec<(f32, f32)> {
-    let Some((start, end, min, max)) = bounds(points) else {
+#[cfg(test)]
+fn normalized(points: &[ChartPoint]) -> Vec<(f32, f32)> {
+    let Some(domain) = bounds(points) else {
         return Vec::new();
     };
-    let (min, max) = range
-        .filter(|(min, max)| min.is_finite() && max.is_finite() && min < max)
-        .unwrap_or((min, max));
+    normalized_in_domain(points, domain)
+}
+
+pub(super) fn normalized_in_domain(
+    points: &[ChartPoint],
+    (start, end, min, max): (SystemTime, SystemTime, f64, f64),
+) -> Vec<(f32, f32)> {
     let duration = end
         .duration_since(start)
         .unwrap_or(Duration::ZERO)
         .as_secs_f64();
-    // Scaling separately before subtraction avoids overflow on opposite extremes.
-    let scale = min.abs().max(max.abs()).max(f64::MIN_POSITIVE);
-    let low = min / scale;
-    let span = max / scale - low;
     points
         .iter()
         .map(|point| {
@@ -326,15 +365,23 @@ pub fn normalized_with_range(points: &[ChartPoint], range: Option<(f64, f64)>) -
                     .as_secs_f64()
                     / duration
             };
-            let y = if span == 0.0 {
-                // Adjacent floats can collapse when divided by a huge scale.
-                (point.value - min) / (max - min)
-            } else {
-                (point.value / scale - low) / span
-            };
-            (x.clamp(0.0, 1.0) as f32, y.clamp(0.0, 1.0) as f32)
+            // Keep off-screen points outside the plot for clipping, but bound
+            // their coordinates before handing them to the canvas tessellator.
+            let y = value_fraction(point.value, min, max).clamp(-32.0, 33.0);
+            (x.clamp(0.0, 1.0) as f32, y as f32)
         })
         .collect()
+}
+
+pub(super) fn value_fraction(value: f64, min: f64, max: f64) -> f64 {
+    let span = max - min;
+    if span.is_infinite() {
+        // Divide before subtracting only when a normal subtraction overflows;
+        // otherwise division can collapse adjacent floats to the same value.
+        (value * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5)
+    } else {
+        (value - min) / span
+    }
 }
 
 #[cfg(test)]
@@ -409,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn range_and_nearest_preserve_source() {
+    fn trailing_series_includes_equal_timestamps_and_preserves_summary() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         let point = |offset, value| ChartPoint {
             id: MessageId::new(),
@@ -417,13 +464,21 @@ mod tests {
             value,
         };
         let data = ChartData {
-            points: vec![point(0, 2.0), point(5, 3.0), point(10, 4.0)],
+            points: vec![point(0, 2.0), point(5, 3.0), point(5, 4.0)],
+            skipped: 1,
+            truncated: true,
             ..Default::default()
         };
-        let filtered = data.filtered(Some(Duration::from_secs(6)), at + Duration::from_secs(10));
-        assert_eq!(filtered.points.len(), 2);
-        assert_eq!(data.points.len(), 3);
-        assert_eq!(data.nearest(0.55).unwrap().value, 3.0);
+        let filtered = data.series_since(Some(at + Duration::from_secs(5)));
+        assert_eq!(filtered.points, &data.points[1..]);
+        assert_eq!(filtered.skipped, 1);
+        assert!(filtered.truncated);
+        assert!(
+            data.series_since(Some(at + Duration::from_secs(6)))
+                .points
+                .is_empty()
+        );
+        assert_eq!(data.series_since(None).points, data.points);
     }
 
     #[tokio::test]
@@ -494,6 +549,14 @@ mod tests {
         assert_eq!(cached.points, chart.points);
         assert_eq!(cached.skipped, chart.skipped);
         assert_eq!(cached.cache.as_ref().unwrap().values.len(), 500);
+        let preview = load_preview(core.clone(), connection, topic, None)
+            .await
+            .unwrap();
+        assert!(preview.truncated);
+        assert_eq!(preview.skipped, 2);
+        assert_eq!(preview.points.len(), 46);
+        assert_eq!(preview.points.first().unwrap().value, 455.0);
+        assert_eq!(preview.points.last().unwrap().value, 500.0);
         let changed_path = load_chart_cached(
             core.clone(),
             connection,
