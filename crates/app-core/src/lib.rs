@@ -1,6 +1,7 @@
 //! Bounded application facade; UI code holds no database or MQTT client.
 pub mod config;
 mod publish_file;
+mod topic_search;
 mod worker;
 pub use archive_sqlite::repository::PayloadLookup;
 pub use decoder::{Content, Format, Preview};

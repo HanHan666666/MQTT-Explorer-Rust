@@ -355,13 +355,13 @@ impl Explorer {
             .history
             .rows
             .iter()
-            .find(|m| Some(m.id) == self.selected_message)
+            .find(|m| Some(m.id) == self.value_comparison.displayed)
             .cloned();
         let count = self.history.rows.len();
         let more = count > 0 && self.history.more;
         let tools = [
             icon_button("copy-preview", IconName::Copy, "Copy value", cx)
-                .disabled(meta.is_none())
+                .disabled(meta.is_none() || self.value_comparison.loading())
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         this.fields.preview.read(cx).value().to_string(),
@@ -393,6 +393,14 @@ impl Explorer {
                         .gap(ui_px(14., cx))
                         .when_some(meta.as_ref(), |d, meta| {
                             d.child(self.value_view(meta, connected, cx))
+                        })
+                        .when(meta.is_none() && self.value_comparison.loading(), |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Loading…"),
+                            )
                         })
                         .when(self.selected_topic.is_some(), |d| {
                             d.child(
@@ -636,11 +644,9 @@ impl Explorer {
     }
 
     fn history_details(&self, count: usize, more: bool, cx: &mut Context<Self>) -> AnyElement {
-        let has_properties = self
-            .history
-            .rows
-            .iter()
-            .any(|meta| Some(meta.id) == self.selected_message && meta.properties.is_some());
+        let has_properties = self.history.rows.iter().any(|meta| {
+            Some(meta.id) == self.value_comparison.displayed && meta.properties.is_some()
+        });
         div()
             .flex()
             .flex_col()

@@ -176,6 +176,95 @@ async fn restored_message_aggregates_include_descendants_and_order_siblings() {
 }
 
 #[tokio::test]
+async fn filtered_tree_keeps_shared_ancestors_and_searches_only_latest_text() {
+    let path = temp_path();
+    std::fs::create_dir_all(&path).unwrap();
+    let connection = profile();
+    let branch = "70:B3:D5:6F:3A:89/energy-dsmr4/538d72d9";
+    let leaf = format!("{branch}/L1Pimp");
+    let meter = format!("{branch}/meter");
+    let base = SystemTime::now();
+    {
+        let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
+        let data = [
+            (leaf.as_str(), Bytes::from_static(b"0.608")),
+            (
+                meter.as_str(),
+                Bytes::from(format!("{}L1P", "x".repeat(256))),
+            ),
+            ("stale", Bytes::from_static(b"l1p")),
+            ("stale", Bytes::from_static(b"gone")),
+            ("binary", Bytes::from_static(b"l1p\xff")),
+        ];
+        let records: Vec<_> = data
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, payload))| ArchiveRecord {
+                topic: TopicName::new(name).unwrap(),
+                meta: MessageMeta {
+                    id: MessageId::new(),
+                    connection_id: connection.id,
+                    topic_id: TopicId(1),
+                    received_at: base + std::time::Duration::from_secs(index as u64),
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    duplicate: false,
+                    payload_len: payload.len() as u64,
+                    properties: None,
+                    payload_state: PayloadState::PendingArchive,
+                },
+                payload,
+            })
+            .collect();
+        archive.append_batch(&records).unwrap();
+    }
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let read = |query: &str| core.topic_window(connection.id, query.to_owned(), 0);
+    let original = read("").await.unwrap();
+    let mut found = read("L1p").await.unwrap();
+    while found.searching_values {
+        found = read("L1p").await.unwrap();
+    }
+    assert_eq!(
+        found
+            .rows
+            .iter()
+            .map(|row| (
+                row.name.rsplit('/').next().unwrap(),
+                row.depth,
+                row.expanded
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("70:B3:D5:6F:3A:89", 0, true),
+            ("energy-dsmr4", 1, true),
+            ("538d72d9", 2, true),
+            ("L1Pimp", 3, false),
+            ("meter", 3, false)
+        ]
+    );
+    let parent = found.rows[2].id;
+    let toggle =
+        || core.expand_filtered_topic_rows_at(connection.id, parent, None, 0, "L1p".into());
+    assert_eq!(toggle().await.unwrap().total, 3);
+    assert!(!read("L1p").await.unwrap().rows[2].expanded);
+    assert_eq!(toggle().await.unwrap().total, 5);
+    let crossed = read("72D9/l1").await.unwrap();
+    assert_eq!(crossed.rows.last().unwrap().name, leaf);
+    assert_eq!(crossed.total, 4);
+    let cleared = read("").await.unwrap();
+    let layout = |rows: &app_core::TopicRows| {
+        rows.rows
+            .iter()
+            .map(|r| (r.id, r.depth, r.expanded))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(layout(&cleared), layout(&original));
+    core.shutdown().await.unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
 async fn tree_expansion_returns_only_open_levels_and_counts_topics_with_values() {
     let path = temp_path();
     std::fs::create_dir_all(&path).unwrap();
@@ -258,13 +347,16 @@ async fn tree_expansion_returns_only_open_levels_and_counts_topics_with_values()
         .snapshot(Some(connection.id), None, "site".into())
         .await
         .unwrap();
-    assert_eq!(search.topics.len(), 3);
-    assert!(
+    assert_eq!(search.topics.len(), 4);
+    assert_eq!(
         search
             .topics
             .iter()
-            .all(|row| !row.expanded && !row.has_children)
+            .map(|row| row.depth)
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 2]
     );
+    assert!(search.topics[0].expanded && search.topics[1].expanded);
     core.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(path);
 }
@@ -552,8 +644,14 @@ async fn leading_empty_level_is_browsable_after_restore() {
         .snapshot(Some(profile.id), Some(ancestor), "temp".into())
         .await
         .unwrap();
-    assert_eq!(filtered.topics.len(), 1);
-    assert_eq!(filtered.topics[0].id, resolved);
+    assert_eq!(
+        filtered
+            .topics
+            .iter()
+            .map(|row| (row.id, row.depth))
+            .collect::<Vec<_>>(),
+        [(root.id, 0), (ancestor, 1), (resolved, 2)]
+    );
     assert_eq!(
         filtered.selected_topic_stats,
         Some(app_core::TopicStats {
@@ -695,14 +793,25 @@ async fn topic_windows_reach_the_end_without_materializing_hidden_descendants() 
         .topic_window(profile.id, "reading".into(), usize::MAX)
         .await
         .unwrap();
-    assert_eq!((search.start, search.total), (0, TOPIC_WINDOW_SIZE));
+    // Ancestors do not consume the match budget. Page through the filtered
+    // hierarchy just like the ordinary tree, including its final leaf.
+    assert_eq!(
+        (search.start, search.total),
+        (TOPIC_WINDOW_SIZE, 2 * TOPIC_WINDOW_SIZE)
+    );
     assert!(search.truncated);
-    assert!(search.rows.iter().all(|row| row.name.ends_with("/reading")));
+    assert_eq!(search.rows.len(), TOPIC_WINDOW_SIZE);
+    let (pairs, remainder) = search.rows.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    assert!(pairs.iter().all(|pair| pair[0].expanded
+        && pair[0].depth == 0
+        && pair[1].depth == 1
+        && pair[1].name == format!("{}/reading", pair[0].name)));
     let narrow = core
         .topic_window(profile.id, branch.name.clone(), 0)
         .await
         .unwrap();
-    assert_eq!(narrow.total, 1);
+    assert_eq!(narrow.total, 2);
     assert!(!narrow.truncated);
     core.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(path);

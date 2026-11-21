@@ -2,10 +2,10 @@
 
 use std::{rc::Rc, time::Duration};
 
-use app_core::{Content, Format};
+use app_core::{Content, CoreHandle, Format};
 use domain::{MessageId, MessageMeta, TopicId};
 use gpui_kit::{
-    AppContext as _, Context, Entity, SharedString, Task, Window,
+    AppContext as _, BackgroundExecutor, Context, Entity, SharedString, Task, Window,
     component::{
         ActiveTheme as _,
         diff::{DiffFile, DiffState},
@@ -50,7 +50,6 @@ fn reference_message(
 pub(super) enum Comparison {
     #[default]
     None,
-    Loading,
     Equal,
     TooLarge,
     Unavailable,
@@ -69,7 +68,7 @@ impl Comparison {
             "selected history"
         };
         match self {
-            Self::None | Self::Loading => None,
+            Self::None => None,
             Self::Equal => Some(format!("No changes compared with {compared}")),
             Self::TooLarge => Some("Payload is too large to compare; showing the value".into()),
             Self::Unavailable => Some("Comparison unavailable; showing the value".into()),
@@ -87,6 +86,7 @@ pub(super) struct DiffTarget {
 }
 
 pub(super) struct ValueComparison {
+    pub(super) displayed: Option<MessageId>,
     pub(super) enabled: bool,
     pub(super) status: Comparison,
     pub(super) selected_is_latest: bool,
@@ -101,6 +101,7 @@ pub(super) struct ValueComparison {
 impl ValueComparison {
     pub(super) fn new(cx: &mut Context<Explorer>) -> Self {
         Self {
+            displayed: None,
             enabled: true,
             status: Comparison::None,
             selected_is_latest: true,
@@ -118,6 +119,7 @@ impl ValueComparison {
 
     pub(super) fn reset(&mut self) {
         self.task = None;
+        self.displayed = None;
         self.status = Comparison::None;
         self.chart_fields = Rc::default();
         self.json_lines = None;
@@ -149,28 +151,8 @@ impl ValueComparison {
         }
     }
 
-    pub(super) fn start(
-        &mut self,
-        rows: &[MessageMeta],
-        topic: Option<TopicId>,
-        selected: MessageId,
-    ) -> Option<DiffTarget> {
-        self.reset();
-        if !self.enabled {
-            return None;
-        }
-        let (reference, selected_is_latest) = reference_message(rows, topic?, selected)?;
-        let selected = rows.iter().find(|message| message.id == selected)?;
-        self.selected_is_latest = selected_is_latest;
-        if selected.payload_len.max(reference.payload_len) > MAX_INPUT_BYTES {
-            self.status = Comparison::TooLarge;
-            return None;
-        }
-        self.status = Comparison::Loading;
-        Some(DiffTarget {
-            reference: reference.id,
-            selected_is_latest,
-        })
+    pub(super) fn loading(&self) -> bool {
+        self.task.is_some()
     }
 
     pub(super) fn sync_highlighting(&mut self, cx: &mut Context<Explorer>) {
@@ -210,58 +192,187 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(super) fn load_value_diff(
+    pub(super) fn load_message_value(
         &mut self,
-        target: DiffTarget,
-        text: String,
-        format: Format,
-        chartable: bool,
+        id: MessageId,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(core) = self.core.clone() else {
             return;
         };
+        let rows = &self.history.rows;
+        let Some(meta) = rows.iter().find(|row| row.id == id) else {
+            return;
+        };
+        let properties = meta
+            .properties
+            .as_ref()
+            .map(super::properties_preview)
+            .unwrap_or_else(|| "No MQTT 5 properties".into());
+        let reference = self
+            .selected_topic
+            .filter(|_| self.value_comparison.enabled)
+            .and_then(|topic| reference_message(rows, topic, id));
+        let target = reference.map(|(reference, selected_is_latest)| {
+            if meta.payload_len.max(reference.payload_len) > MAX_INPUT_BYTES {
+                Err(Comparison::TooLarge)
+            } else {
+                Ok(DiffTarget {
+                    reference: reference.id,
+                    selected_is_latest,
+                })
+            }
+        });
+        let format = if self.format == Format::Raw {
+            Format::Hex
+        } else {
+            self.format
+        };
         let revision = self.decode_revision;
-        self.value_comparison.task = Some(cx.spawn(async move |view, cx| {
-            let reference = core.decode(target.reference, format).await;
-            let (status, files, fields) = match reference {
-                Ok(app_core::Preview {
-                    content: Content::Text(reference),
-                    truncated: false,
-                    total_input_bytes,
-                    ..
-                }) => {
-                    cx.background_executor()
-                        .spawn(async move {
-                            let (older, newer, chartable) = if target.selected_is_latest {
-                                (reference, text, chartable)
-                            } else {
-                                (
-                                    text,
-                                    reference,
-                                    total_input_bytes <= MAX_NUMERIC_PAYLOAD_BYTES,
-                                )
-                            };
-                            compare_values(&older, &newer, format, chartable)
-                        })
-                        .await
-                }
-                _ => (Comparison::Unavailable, Vec::new(), Vec::new()),
-            };
-            let _ = view.update(cx, |this, cx| {
-                if this.decode_revision != revision || !this.value_comparison.enabled {
+        // Keep the last complete value on screen until its replacement (including
+        // its diff, markers and caption) can be installed in one GPUI update.
+        self.value_comparison.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let ready =
+                PreparedValue::load(core, id, format, target, cx.background_executor()).await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                if this.decode_revision != revision || this.selected_message != Some(id) {
                     return;
                 }
-                this.value_comparison.status = status;
-                if matches!(this.value_comparison.status, Comparison::Changes { .. }) {
-                    this.value_comparison.chart_fields = fields.into();
-                    this.value_comparison
+                let comparison = &mut this.value_comparison;
+                comparison.task = None;
+                comparison.displayed = Some(id);
+                comparison.status = ready.status;
+                comparison.selected_is_latest = ready.selected_is_latest;
+                comparison.json_lines = None;
+                comparison.chart_fields = Rc::default();
+                let scalar = matches!(ready.plain, ChartablePayload::Scalar);
+                if matches!(comparison.status, Comparison::Changes { .. }) {
+                    comparison.chart_fields = ready.fields.into();
+                    comparison
                         .model
-                        .update(cx, |model, cx| model.set_files(files, cx));
+                        .update(cx, |model, cx| model.set_files(ready.files, cx));
+                } else if let ChartablePayload::Json { pretty, fields } = ready.plain {
+                    comparison.set_json(&pretty, fields, cx);
                 }
+                this.scalar_chart.eligible = scalar;
+                this.sync_scalar_chart(cx);
+                this.preview_lines = ready.text.lines().take(8).count().max(1);
+                this.syntax_preview_revision = u64::MAX;
+                this.fields
+                    .preview
+                    .update(cx, |state, cx| state.set_value(ready.text, window, cx));
+                this.fields
+                    .properties_preview
+                    .update(cx, |state, cx| state.set_value(properties, window, cx));
                 cx.notify();
             });
         }));
+    }
+}
+
+struct PreparedValue {
+    text: String,
+    plain: ChartablePayload,
+    status: Comparison,
+    selected_is_latest: bool,
+    files: Vec<DiffFile>,
+    fields: Vec<ChartField>,
+}
+
+impl PreparedValue {
+    async fn load(
+        core: CoreHandle,
+        id: MessageId,
+        format: Format,
+        target: Option<Result<DiffTarget, Comparison>>,
+        executor: &BackgroundExecutor,
+    ) -> Self {
+        let result = core.decode(id, format).await;
+        let binary = result.is_err() && format == Format::Utf8;
+        let result = if binary {
+            core.decode(id, Format::Hex).await
+        } else {
+            result
+        };
+        let reference = if let Some(Ok(target)) = &target
+            && !binary
+            && result.as_ref().is_ok_and(|preview| !preview.truncated)
+        {
+            core.decode(target.reference, format).await.ok()
+        } else {
+            None
+        };
+        executor
+            .spawn(async move {
+                let mut ready = Self {
+                    text: String::new(),
+                    plain: ChartablePayload::Other,
+                    status: Comparison::None,
+                    selected_is_latest: true,
+                    files: Vec::new(),
+                    fields: Vec::new(),
+                };
+                let mut chartable = false;
+                match result {
+                    Ok(preview) => {
+                        chartable = !binary
+                            && !preview.truncated
+                            && matches!(format, Format::Utf8 | Format::Json)
+                            && preview.total_input_bytes <= MAX_NUMERIC_PAYLOAD_BYTES;
+                        ready.text = match preview.content {
+                            Content::Text(text) => text,
+                            Content::Bytes(bytes) => bytes
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        };
+                        if binary {
+                            ready.text = format!("[Binary payload shown as Hex]\n{}", ready.text);
+                        }
+                        if preview.truncated {
+                            ready.text.push_str(&format!(
+                                "\n\n[Preview truncated; original {} bytes]",
+                                preview.total_input_bytes
+                            ));
+                        }
+                    }
+                    Err(error) => ready.text = format!("Unable to load payload: {error}"),
+                }
+                if let Some(target) = target {
+                    match (target, reference) {
+                        (
+                            Ok(target),
+                            Some(app_core::Preview {
+                                content: Content::Text(reference),
+                                truncated: false,
+                                total_input_bytes,
+                            }),
+                        ) => {
+                            ready.selected_is_latest = target.selected_is_latest;
+                            let (older, newer, markers) = if target.selected_is_latest {
+                                (reference.as_str(), ready.text.as_str(), chartable)
+                            } else {
+                                (
+                                    ready.text.as_str(),
+                                    reference.as_str(),
+                                    total_input_bytes <= MAX_NUMERIC_PAYLOAD_BYTES,
+                                )
+                            };
+                            (ready.status, ready.files, ready.fields) =
+                                compare_values(older, newer, format, markers);
+                        }
+                        (Err(status), _) => ready.status = status,
+                        _ => ready.status = Comparison::Unavailable,
+                    }
+                }
+                if chartable {
+                    ready.plain = chart_fields::inspect(&ready.text);
+                }
+                ready
+            })
+            .await
     }
 }
 

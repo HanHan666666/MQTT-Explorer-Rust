@@ -161,6 +161,7 @@ pub struct Snapshot {
     pub topic_start: usize,
     pub topic_total: usize,
     pub topics_truncated: bool,
+    pub searching_values: bool,
     /// The selected node may be outside the current topic window or search.
     pub selected_topic_stats: Option<TopicStats>,
     pub messages: Vec<MessageMeta>,
@@ -180,6 +181,7 @@ pub struct TopicRows {
     pub total: usize,
     /// Only search results can be truncated. Browsing exposes the full index.
     pub truncated: bool,
+    pub searching_values: bool,
 }
 pub const TOPIC_WINDOW_SIZE: usize = 500;
 #[derive(Clone, Copy, Debug)]
@@ -226,7 +228,14 @@ enum Request {
     ),
     TopicWindow(ConnectionId, String, usize, Reply<TopicRows>),
     Expand(ConnectionId, TopicId, bool, Reply<()>),
-    ExpandAndRead(ConnectionId, TopicId, Option<bool>, usize, Reply<TopicRows>),
+    ExpandAndRead(
+        ConnectionId,
+        TopicId,
+        Option<bool>,
+        usize,
+        String,
+        Reply<TopicRows>,
+    ),
     TopicId(ConnectionId, TopicName, Reply<TopicId>),
     TopicNode(ConnectionId, String, Reply<TopicId>),
     History(
@@ -582,9 +591,25 @@ impl CoreHandle {
         expanded: Option<bool>,
         start: usize,
     ) -> Result<TopicRows, CoreError> {
+        self.expand_filtered_topic_rows_at(id, topic, expanded, start, String::new())
+            .await
+    }
+    pub async fn expand_filtered_topic_rows_at(
+        &self,
+        id: ConnectionId,
+        topic: TopicId,
+        expanded: Option<bool>,
+        start: usize,
+        search: String,
+    ) -> Result<TopicRows, CoreError> {
         let _admission = self.admission()?;
+        if search.len() > 65535 {
+            return Err(CoreError::Configuration);
+        }
         let (tx, rx) = oneshot::channel();
-        self.send(Request::ExpandAndRead(id, topic, expanded, start, tx))?;
+        self.send(Request::ExpandAndRead(
+            id, topic, expanded, start, search, tx,
+        ))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     /// Resolve an existing terminal topic, restoring its archive index if needed.
@@ -769,6 +794,7 @@ struct Worker {
     settings: AppSettings,
     tries: HashMap<ConnectionId, TopicTrie>,
     visible: HashMap<ConnectionId, topic_engine::VisibleRowIndex>,
+    search: Option<crate::topic_search::TopicSearch>,
     sessions: SessionManager,
     handles: HashMap<ConnectionId, SessionHandle>,
     generations: HashMap<ConnectionId, u64>,
@@ -907,6 +933,7 @@ impl Worker {
             settings,
             tries: HashMap::new(),
             visible: HashMap::new(),
+            search: None,
             sessions: SessionManager::new(NonZeroUsize::new(10).unwrap()),
             handles: HashMap::new(),
             generations: HashMap::new(),
@@ -957,6 +984,7 @@ impl Worker {
                 .map_err(|_| CoreError::Storage)?;
             self.tries.remove(&idle);
             self.visible.remove(&idle);
+            self.clear_search_for(idle);
             self.dirty_views.remove(&idle);
             self.pending_hydration.remove(&idle);
         }
@@ -1228,7 +1256,7 @@ impl Worker {
         (true, envelope)
     }
     fn snapshot(
-        &self,
+        &mut self,
         id: Option<ConnectionId>,
         topic: Option<TopicId>,
         search: &str,
@@ -1269,6 +1297,7 @@ impl Worker {
             start: topic_start,
             total: topic_total,
             truncated: topics_truncated,
+            searching_values,
         } = self.topic_rows(id, search, start)?;
         let selected_topic_stats = id
             .and_then(|id| self.tries.get(&id))
@@ -1301,6 +1330,7 @@ impl Worker {
             topic_start,
             topic_total,
             topics_truncated,
+            searching_values,
             selected_topic_stats,
             messages,
             messages_truncated,
@@ -1334,8 +1364,17 @@ impl Worker {
         }
         Ok(())
     }
+    fn clear_search_for(&mut self, id: ConnectionId) {
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|state| state.connection == id)
+        {
+            self.search = None;
+        }
+    }
     fn topic_rows(
-        &self,
+        &mut self,
         id: Option<ConnectionId>,
         search: &str,
         start: usize,
@@ -1344,42 +1383,73 @@ impl Worker {
         let mut topics_truncated = false;
         let mut page_start = 0;
         let mut total = 0;
-        if let Some(trie) = id.and_then(|id| self.tries.get(&id)) {
-            let view = self
-                .visible
-                .get(&id.expect("trie selected"))
-                .ok_or(CoreError::Storage)?;
-            let (rows, truncated): (Vec<(TopicId, usize)>, bool) = if search.is_empty() {
+        let mut searching_values = false;
+        if search.is_empty() {
+            self.search = None;
+        }
+        if let Some((id, trie)) = id.and_then(|id| self.tries.get(&id).map(|trie| (id, trie))) {
+            let view = self.visible.get(&id).ok_or(CoreError::Storage)?;
+            let rows: Vec<topic_engine::FilteredRow> = if search.is_empty() {
                 total = view.rows().len();
                 page_start = start.min(total.saturating_sub(TOPIC_WINDOW_SIZE));
-                (
-                    view.viewport(page_start, TOPIC_WINDOW_SIZE)
-                        .iter()
-                        .map(|r| (r.id, r.depth))
-                        .collect(),
-                    false,
-                )
+                view.viewport(page_start, TOPIC_WINDOW_SIZE)
+                    .iter()
+                    .map(|r| topic_engine::FilteredRow {
+                        id: r.id,
+                        depth: r.depth,
+                        has_children: trie.has_children(r.id),
+                        expanded: view.is_expanded(r.id),
+                        matched: true,
+                    })
+                    .collect()
             } else {
-                let (ids, truncated) = trie.terminal_topics(search, TOPIC_WINDOW_SIZE);
-                total = ids.len();
-                (ids.into_iter().map(|id| (id, 0)).collect(), truncated)
+                let state = if let Some(state) = self
+                    .search
+                    .as_mut()
+                    .filter(|state| state.connection == id && state.query == search)
+                {
+                    state
+                } else {
+                    self.search
+                        .insert(crate::topic_search::TopicSearch::new(id, search))
+                };
+                state.refresh(
+                    trie,
+                    row_order(self.settings.topic_order),
+                    &self.hot,
+                    &self.archive,
+                )?;
+                topics_truncated = state.truncated;
+                searching_values = state.pending;
+                total = state.rows.len();
+                page_start = start.min(total.saturating_sub(TOPIC_WINDOW_SIZE));
+                state.rows[page_start..total.min(page_start + TOPIC_WINDOW_SIZE)].to_vec()
             };
-            topics_truncated = truncated;
             let mut archived_preview_ids = Vec::new();
             let mut archived_preview_rows = Vec::new();
-            for (tid, depth) in rows {
+            for topic_engine::FilteredRow {
+                id: tid,
+                depth,
+                has_children,
+                expanded,
+                matched,
+            } in rows
+            {
                 let name = trie.topic(tid).unwrap_or_default();
                 let meta = trie.get(tid).ok_or(CoreError::Storage)?;
-                let preview = meta.direct_latest_message.and_then(|message| {
-                    if let Some(payload) = self.hot.hot_payload(message) {
-                        let prefix = &payload[..payload.len().min(129)];
-                        Some(topic_payload_preview(prefix, payload.len() as u64))
-                    } else {
-                        archived_preview_ids.push(message);
-                        archived_preview_rows.push(topics.len());
-                        None
-                    }
-                });
+                let preview = meta
+                    .direct_latest_message
+                    .filter(|_| matched)
+                    .and_then(|message| {
+                        if let Some(payload) = self.hot.hot_payload(message) {
+                            let prefix = &payload[..payload.len().min(129)];
+                            Some(topic_payload_preview(prefix, payload.len() as u64))
+                        } else {
+                            archived_preview_ids.push(message);
+                            archived_preview_rows.push(topics.len());
+                            None
+                        }
+                    });
                 topics.push(TopicRow {
                     id: tid,
                     name,
@@ -1389,8 +1459,8 @@ impl Worker {
                     last_received_at: meta.last_received_at,
                     preview,
                     depth,
-                    has_children: search.is_empty() && trie.has_children(tid),
-                    expanded: search.is_empty() && view.is_expanded(tid),
+                    has_children,
+                    expanded,
                 });
             }
             let previews = self
@@ -1407,6 +1477,7 @@ impl Worker {
             start: page_start,
             total,
             truncated: topics_truncated,
+            searching_values,
         })
     }
     fn set_topic_expanded(
@@ -1644,6 +1715,7 @@ impl Worker {
         if result.is_err() {
             self.tries.remove(&id);
             self.visible.remove(&id);
+            self.clear_search_for(id);
             self.dirty_views.remove(&id);
             self.pending_hydration.remove(&id);
         }
@@ -1841,6 +1913,7 @@ impl Worker {
                             .map_err(|_| CoreError::Storage)?;
                         self.tries.remove(&id);
                         self.visible.remove(&id);
+                        self.clear_search_for(id);
                         self.dirty_views.remove(&id);
                         self.pending_hydration.remove(&id);
                         self.received.remove(&id);
@@ -2047,10 +2120,17 @@ impl Worker {
                 Request::Expand(id, topic, expanded, tx) => {
                     let _ = tx.send(self.set_topic_expanded(id, topic, Some(expanded)));
                 }
-                Request::ExpandAndRead(id, topic, expanded, start, tx) => {
-                    let result = self
-                        .set_topic_expanded(id, topic, expanded)
-                        .and_then(|_| self.topic_rows(Some(id), "", start));
+                Request::ExpandAndRead(id, topic, expanded, start, search, tx) => {
+                    let result = if search.is_empty() {
+                        self.set_topic_expanded(id, topic, expanded)
+                    } else {
+                        self.search
+                            .as_mut()
+                            .filter(|state| state.connection == id && state.query == search)
+                            .ok_or(CoreError::NotFound)
+                            .and_then(|state| state.expand(topic, expanded))
+                    }
+                    .and_then(|_| self.topic_rows(Some(id), &search, start));
                     let _ = tx.send(result);
                 }
                 Request::TopicId(id, topic, tx) => {
@@ -2128,6 +2208,7 @@ impl Worker {
                     if result.is_ok() {
                         self.tries.remove(&id);
                         self.visible.remove(&id);
+                        self.clear_search_for(id);
                         self.dirty_views.remove(&id);
                         self.pending_hydration.remove(&id);
                     }

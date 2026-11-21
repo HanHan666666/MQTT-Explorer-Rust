@@ -156,7 +156,6 @@ impl Explorer {
         if self.tree_window_pending
             || self.tree_expanding
             || self.tree_collapsed
-            || !self.search.is_empty()
             || visible.is_empty()
             || ((snapshot.topic_start == 0 || snapshot.topic_start + PREFETCH <= visible.start)
                 && (end == snapshot.topic_total || visible.end + PREFETCH <= end))
@@ -179,6 +178,7 @@ impl Explorer {
             snapshot.topic_start = 0;
             snapshot.topic_total = 0;
             snapshot.topics_truncated = false;
+            snapshot.searching_values = false;
         }
     }
 
@@ -246,6 +246,7 @@ impl Explorer {
             snapshot.topic_start = rows.start;
             snapshot.topic_total = rows.total;
             snapshot.topics_truncated = rows.truncated;
+            snapshot.searching_values = rows.searching_values;
         }
         self.tree_revision = self.tree_revision.wrapping_add(1);
     }

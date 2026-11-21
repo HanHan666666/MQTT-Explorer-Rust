@@ -222,9 +222,7 @@ impl Explorer {
         let (Some(core), Some(connection)) = (self.core.clone(), self.selected_connection) else {
             return;
         };
-        if !self.search.is_empty() {
-            return;
-        }
+        let search = self.search.clone();
         self.tree_request = self.tree_request.wrapping_add(1);
         self.tree_expanding = true;
         self.tree_jump = None;
@@ -233,7 +231,7 @@ impl Explorer {
         let start = self.snapshot.as_ref().map_or(0, |s| s.topic_start);
         cx.spawn(async move |view, cx| {
             let result = core
-                .expand_topic_rows_at(connection, id, expanded, start)
+                .expand_filtered_topic_rows_at(connection, id, expanded, start, search)
                 .await;
             let _ = view.update(cx, |this, cx| {
                 if this.tree_generation != generation || this.tree_request != request {

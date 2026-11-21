@@ -8,6 +8,9 @@ use std::{
 };
 use thiserror::Error;
 
+mod search;
+pub use search::FilteredRow;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Includes the invisible root.
@@ -467,10 +470,17 @@ impl VisibleRowIndex {
     }
     fn children(&self, trie: &TopicTrie, id: TopicId) -> Vec<TopicId> {
         let mut children: Vec<_> = trie.node(id).unwrap().children.values().copied().collect();
+        self.order.sort(trie, &mut children);
+        children
+    }
+}
+
+impl RowOrder {
+    fn sort(self, trie: &TopicTrie, children: &mut [TopicId]) {
         children.sort_unstable_by(|a, b| {
             let na = &trie.nodes[a.0 as usize];
             let nb = &trie.nodes[b.0 as usize];
-            let ordering = match self.order {
+            let ordering = match self {
                 RowOrder::Default => a.0.cmp(&b.0),
                 RowOrder::Alphabetical => {
                     trie.segments[na.segment.unwrap()].cmp(&trie.segments[nb.segment.unwrap()])
@@ -482,8 +492,10 @@ impl VisibleRowIndex {
             };
             ordering.then_with(|| a.0.cmp(&b.0))
         });
-        children
     }
+}
+
+impl VisibleRowIndex {
     pub fn expand(&mut self, trie: &TopicTrie, id: TopicId) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.owner, &trie.owner) {
             return Err(Error::WrongTrie);

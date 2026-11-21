@@ -17,7 +17,7 @@ mod topic_viewport;
 mod value_chart;
 mod value_diff;
 
-use app_core::{Content, CoreHandle, Format, Snapshot};
+use app_core::{CoreHandle, Format, Snapshot};
 use domain::{
     ConnectionId, ConnectionProfile, MessageId, MessageMeta, ProtocolVersion, ProxyKind,
     ProxyOptions, PublishProperties, QoS, TlsOptions, TopicFilter, TopicId, TopicName, Transport,
@@ -501,6 +501,7 @@ impl Explorer {
                                     snapshot.topic_start = current.topic_start;
                                     snapshot.topic_total = current.topic_total;
                                     snapshot.topics_truncated = current.topics_truncated;
+                                    snapshot.searching_values = current.searching_values;
                                 }
                                 view.apply_snapshot(snapshot, window, cx);
                             }
@@ -699,118 +700,10 @@ impl Explorer {
         // not displace the selected row or move the user's scroll position.
         self.paused = true;
         self.selected_message = Some(id);
-        let rows = &self.history.rows;
-        let properties = rows
-            .iter()
-            .find(|m| m.id == id)
-            .and_then(|m| m.properties.as_ref())
-            .map(properties_preview)
-            .unwrap_or_else(|| "No MQTT 5 properties".into());
-        let diff_target = self.value_comparison.start(rows, self.selected_topic, id);
-        self.fields
-            .properties_preview
-            .update(cx, |state, cx| state.set_value(properties, window, cx));
         self.decode_revision = self.decode_revision.wrapping_add(1);
-        let revision = self.decode_revision;
-        self.fields
-            .preview
-            .update(cx, |state, cx| state.set_value("Loading…", window, cx));
-        self.preview_lines = 1;
         self.chart_preview = None;
-        let Some(core) = self.core.clone() else {
-            return;
-        };
-        let format = self.format;
-        cx.spawn_in(window, async move |view, cx| {
-            let format = if format == Format::Raw {
-                Format::Hex
-            } else {
-                format
-            };
-            let result = core.decode(id, format).await;
-            // UTF-8 is the default inspector view, but MQTT payloads are raw
-            // bytes. Fall back to a lossless hexadecimal preview for binary
-            // values instead of presenting a generic decoder error.
-            let (result, binary_fallback) = if result.is_err() && format == Format::Utf8 {
-                (core.decode(id, Format::Hex).await, true)
-            } else {
-                (result, false)
-            };
-            let chartable = !binary_fallback
-                && matches!(format, Format::Utf8 | Format::Json)
-                && result.as_ref().is_ok_and(|preview| {
-                    !preview.truncated
-                        && preview.total_input_bytes <= chart_data::MAX_NUMERIC_PAYLOAD_BYTES
-                });
-            let fields = if chartable
-                && let Ok(app_core::Preview {
-                    content: Content::Text(text),
-                    ..
-                }) = &result
-            {
-                let text = text.clone();
-                cx.background_executor()
-                    .spawn(async move { chart_fields::inspect(&text) })
-                    .await
-            } else {
-                chart_fields::ChartablePayload::Other
-            };
-            let _ = view.update_in(cx, |this, window, cx| {
-                if this.decode_revision != revision || this.selected_message != Some(id) {
-                    return;
-                }
-                this.scalar_chart.eligible =
-                    matches!(fields, chart_fields::ChartablePayload::Scalar);
-                this.sync_scalar_chart(cx);
-                if let chart_fields::ChartablePayload::Json { pretty, fields } = fields {
-                    this.value_comparison.set_json(&pretty, fields, cx);
-                }
-                let mut diff_text = None;
-                let text = match result {
-                    Ok(preview) => {
-                        let content = match preview.content {
-                            Content::Text(text) => text,
-                            Content::Bytes(bytes) => bytes
-                                .iter()
-                                .map(|b| format!("{b:02x}"))
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        };
-                        if diff_target.is_some() && !binary_fallback && !preview.truncated {
-                            diff_text = Some(content.clone());
-                        }
-                        let content = if binary_fallback {
-                            format!("[Binary payload shown as Hex]\n{content}")
-                        } else {
-                            content
-                        };
-                        if preview.truncated {
-                            format!(
-                                "{content}\n\n[Preview truncated; original {} bytes]",
-                                preview.total_input_bytes
-                            )
-                        } else {
-                            content
-                        }
-                    }
-                    Err(error) => format!("Unable to load payload: {error}"),
-                };
-                this.preview_lines = text.lines().take(8).count().max(1);
-                this.syntax_preview_revision = u64::MAX;
-                this.fields
-                    .preview
-                    .update(cx, |state, cx| state.set_value(text, window, cx));
-                if let Some(target) = diff_target.filter(|_| this.value_comparison.enabled) {
-                    if let Some(text) = diff_text {
-                        this.load_value_diff(target, text, format, chartable, cx);
-                    } else {
-                        this.value_comparison.status = value_diff::Comparison::Unavailable;
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.load_message_value(id, window, cx);
+        cx.notify();
     }
     fn action(
         &mut self,
@@ -2169,13 +2062,7 @@ impl Render for Explorer {
                                         return row.into_any_element();
                                     };
                                     let id = topic.id;
-                                    let label = if topic.name.is_empty() {
-                                        "(empty level)"
-                                    } else if browsing_topics {
-                                        topic.name.rsplit('/').next().unwrap_or_default()
-                                    } else {
-                                        &topic.name
-                                    };
+                                    let label = topic.name.rsplit('/').next().filter(|level| !level.is_empty()).unwrap_or("(empty level)");
                                     let has_children=topic.has_children;
                                     let expanded=topic.expanded;
                                     let active = Some(id) == selected_topic;
@@ -2309,7 +2196,10 @@ impl Render for Explorer {
             ))
             .when(!self.tree_collapsed && topics_truncated, |d| {
                 d.child(div().flex_shrink_0().px_4().text_xs().text_color(muted)
-                    .child(format!("Showing first {topic_total} search matches. Narrow the search to see other matches.")))
+                    .child(format!("Showing the first {} matching topics. Narrow the search to see other matches.", app_core::TOPIC_WINDOW_SIZE)))
+            })
+            .when(!self.tree_collapsed && !browsing_topics && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.searching_values), |d| {
+                d.child(div().flex_shrink_0().px_4().text_xs().text_color(muted).child("Searching latest values…"))
             })
             .into_any_element();
         let detail = self.detail_sidebar(
