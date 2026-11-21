@@ -83,9 +83,10 @@ pub(super) fn chart_button(
     };
     ButtonPalette::overlay(ink)
         .button(id, cx)
-        .compact()
         .rounded_full()
         .size(ui_px(button_size, cx))
+        // Custom children get text-button padding, which clips the icon slot.
+        .px_0()
         .flex_shrink_0()
         .child(chart_icon(kind, ui_px(icon_size, cx)))
         .accessibility_label(label)

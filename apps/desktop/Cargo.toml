@@ -8,3 +8,5 @@ gpui-kit.workspace = true
 ui-gpui = { path = "../../crates/ui-gpui" }
 app-core = { path = "../../crates/app-core" }
 tracing-subscriber.workspace = true
+async-channel = "2.5"
+uuid.workspace = true

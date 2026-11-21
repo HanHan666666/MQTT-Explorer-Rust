@@ -81,6 +81,58 @@ enum ClientInner {
     V311(mqtt311::AsyncClient),
     V5(mqtt5::AsyncClient),
 }
+
+/// Correlates a client request with its own transport or protocol result.
+#[derive(Debug)]
+pub struct PublishReceipt(PublishReceiptInner);
+
+#[derive(Debug)]
+enum PublishReceiptInner {
+    V311(mqtt311::PublishNotice),
+    V5(mqtt5::PublishNotice),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcome {
+    Sent,
+    Acknowledged,
+    NoMatchingSubscribers,
+    BrokerRejected(u8),
+    Unconfirmed,
+    TimedOut,
+}
+
+impl PublishReceipt {
+    pub async fn wait(self) -> PublishOutcome {
+        match self.0 {
+            PublishReceiptInner::V311(notice) => match notice.wait_async().await {
+                Ok(mqtt311::PublishResult::Qos0Flushed) => PublishOutcome::Sent,
+                Ok(mqtt311::PublishResult::Qos1(_) | mqtt311::PublishResult::Qos2Completed(_)) => {
+                    PublishOutcome::Acknowledged
+                }
+                Err(_) => PublishOutcome::Unconfirmed,
+            },
+            PublishReceiptInner::V5(notice) => match notice.wait_async().await {
+                Ok(mqtt5::PublishResult::Qos0Flushed) => PublishOutcome::Sent,
+                Ok(mqtt5::PublishResult::Qos1(ack)) => match ack.reason {
+                    mqtt5::PubAckReason::Success => PublishOutcome::Acknowledged,
+                    mqtt5::PubAckReason::NoMatchingSubscribers => {
+                        PublishOutcome::NoMatchingSubscribers
+                    }
+                    reason => PublishOutcome::BrokerRejected(reason as u8),
+                },
+                Ok(mqtt5::PublishResult::Qos2Completed(ack)) => match ack.reason {
+                    mqtt5::PubCompReason::Success => PublishOutcome::Acknowledged,
+                    reason => PublishOutcome::BrokerRejected(reason as u8),
+                },
+                Ok(mqtt5::PublishResult::Qos2PubRecRejected(ack)) => {
+                    PublishOutcome::BrokerRejected(ack.reason as u8)
+                }
+                Err(_) => PublishOutcome::Unconfirmed,
+            },
+        }
+    }
+}
 pub struct Driver {
     inner: DriverInner,
     manual_ack: bool,
@@ -119,6 +171,29 @@ fn qos(q: QoS) -> mqtt311::QoS {
         QoS::AtMostOnce => mqtt311::QoS::AtMostOnce,
         QoS::AtLeastOnce => mqtt311::QoS::AtLeastOnce,
         QoS::ExactlyOnce => mqtt311::QoS::ExactlyOnce,
+    }
+}
+
+fn v5_publish_options(
+    quality: QoS,
+    retain: bool,
+    properties: Option<domain::PublishProperties>,
+) -> mqtt5::PublishOptions {
+    let options = mqtt5::PublishOptions::new(qos(quality)).retain(retain);
+    match properties {
+        Some(properties) => options.properties(mqtt5::PublishProperties {
+            payload_format_indicator: properties.payload_format_indicator,
+            message_expiry_interval: properties.message_expiry_interval,
+            topic_alias: properties.topic_alias,
+            response_topic: properties
+                .response_topic
+                .map(|topic| topic.as_str().to_owned()),
+            correlation_data: properties.correlation_data.map(Bytes::from),
+            user_properties: properties.user_properties,
+            subscription_identifiers: vec![],
+            content_type: properties.content_type,
+        }),
+        None => options,
     }
 }
 fn from_qos(q: mqtt311::QoS) -> QoS {
@@ -338,6 +413,66 @@ impl Client {
         retain: bool,
         properties: Option<domain::PublishProperties>,
     ) -> Result<(), Error> {
+        self.validate_publish(topic, &payload, quality, properties.as_ref())?;
+        match &self.0 {
+            ClientInner::V311(client) => client
+                .publish(
+                    topic.to_owned(),
+                    payload,
+                    mqtt311::PublishOptions::new(qos(quality)).retain(retain),
+                )
+                .await
+                .map_err(|error| Error::Request(error.to_string())),
+            ClientInner::V5(client) => client
+                .publish(
+                    topic.to_owned(),
+                    payload,
+                    v5_publish_options(quality, retain, properties),
+                )
+                .await
+                .map_err(|error| Error::Request(error.to_string())),
+        }
+    }
+
+    pub async fn publish_tracked(
+        &self,
+        topic: &str,
+        payload: Bytes,
+        quality: QoS,
+        retain: bool,
+        properties: Option<domain::PublishProperties>,
+    ) -> Result<PublishReceipt, Error> {
+        self.validate_publish(topic, &payload, quality, properties.as_ref())?;
+        let receipt = match &self.0 {
+            ClientInner::V311(client) => client
+                .publish_tracked(
+                    topic.to_owned(),
+                    payload,
+                    mqtt311::PublishOptions::new(qos(quality)).retain(retain),
+                )
+                .await
+                .map(PublishReceiptInner::V311)
+                .map_err(|error| Error::Request(error.to_string()))?,
+            ClientInner::V5(client) => client
+                .publish_tracked(
+                    topic.to_owned(),
+                    payload,
+                    v5_publish_options(quality, retain, properties),
+                )
+                .await
+                .map(PublishReceiptInner::V5)
+                .map_err(|error| Error::Request(error.to_string()))?,
+        };
+        Ok(PublishReceipt(receipt))
+    }
+
+    fn validate_publish(
+        &self,
+        topic: &str,
+        payload: &[u8],
+        quality: QoS,
+        properties: Option<&domain::PublishProperties>,
+    ) -> Result<(), Error> {
         // Compute the encoded size for the publish. MQTT
         // variable-length encoding consumes up to four bytes in the fixed header.
         let is_v5 = matches!(&self.0, ClientInner::V5(_));
@@ -345,7 +480,7 @@ impl Client {
             return Err(Error::InvalidProperties);
         }
         let mut property_bytes = 0usize;
-        if let Some(p) = &properties {
+        if let Some(p) = properties {
             if p.payload_format_indicator.is_some_and(|n| n > 1)
                 || p.topic_alias == Some(0)
                 || !p.subscription_identifiers.is_empty()
@@ -428,35 +563,7 @@ impl Client {
         if remaining + 1 + length_bytes > self.2 {
             return Err(Error::PacketTooLarge);
         }
-        match &self.0 {
-            ClientInner::V311(c) => c
-                .publish(
-                    topic.to_owned(),
-                    payload,
-                    mqtt311::PublishOptions::new(qos(quality)).retain(retain),
-                )
-                .await
-                .map_err(|e| Error::Request(e.to_string())),
-            ClientInner::V5(c) => c
-                .publish(topic.to_owned(), payload, {
-                    let base = mqtt5::PublishOptions::new(qos(quality)).retain(retain);
-                    match properties {
-                        Some(p) => base.properties(mqtt5::PublishProperties {
-                            payload_format_indicator: p.payload_format_indicator,
-                            message_expiry_interval: p.message_expiry_interval,
-                            topic_alias: p.topic_alias,
-                            response_topic: p.response_topic.map(|t| t.as_str().to_owned()),
-                            correlation_data: p.correlation_data.map(Bytes::from),
-                            user_properties: p.user_properties,
-                            subscription_identifiers: vec![],
-                            content_type: p.content_type,
-                        }),
-                        None => base,
-                    }
-                })
-                .await
-                .map_err(|e| Error::Request(e.to_string())),
-        }
+        Ok(())
     }
     pub async fn acknowledge(&self, ack: Acknowledgement) -> Result<(), Error> {
         // A packet identifier is only meaningful in the session that received it.

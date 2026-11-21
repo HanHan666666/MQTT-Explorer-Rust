@@ -5,6 +5,7 @@ use domain::{
     Subscription, TopicFilter, TopicName, Transport,
 };
 use mqtt_adapter as mqtt;
+pub use mqtt_adapter::{PublishOutcome, PublishReceipt};
 use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroUsize,
@@ -176,7 +177,7 @@ enum Command {
         qos: QoS,
         retain: bool,
         properties: Option<domain::PublishProperties>,
-        result: oneshot::Sender<Result<(), Error>>,
+        result: oneshot::Sender<Result<PublishReceipt, Error>>,
         _permit: OwnedSemaphorePermit,
     },
 }
@@ -240,6 +241,20 @@ impl SessionHandle {
         retain: bool,
         properties: Option<domain::PublishProperties>,
     ) -> Result<(), Error> {
+        self.publish_tracked(topic, payload, qos, retain, properties)
+            .await
+            .map(|_| ())
+    }
+
+    /// Returns after queue admission. Wait on the receipt outside the actor.
+    pub async fn publish_tracked(
+        &self,
+        topic: TopicName,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+        properties: Option<domain::PublishProperties>,
+    ) -> Result<PublishReceipt, Error> {
         if payload.len() > self.max_payload_bytes {
             return Err(Error::InvalidLimits);
         }
@@ -756,9 +771,14 @@ async fn run(
                         let _ = result.send(if matches!(sent, Ok(Ok(()))) { Ok(()) } else { Err(Error::Request) });
                     }
                     Some(Command::Publish { topic, payload, qos, retain, properties, result, _permit }) => {
-                        let sent = timeout(Duration::from_secs(2), client.publish_with_properties(topic.as_str(), payload, adapter_qos(qos), retain, properties)).await;
-                        if !matches!(sent, Ok(Ok(()))) { status.send_modify(|s| s.request_errors = s.request_errors.saturating_add(1)); }
-                        let _ = result.send(if matches!(sent, Ok(Ok(()))) { Ok(()) } else { Err(Error::Request) });
+                        let receipt = timeout(Duration::from_secs(2), client.publish_tracked(topic.as_str(), payload, adapter_qos(qos), retain, properties)).await;
+                        let _ = result.send(match receipt {
+                            Ok(Ok(receipt)) => Ok(receipt),
+                            _ => {
+                                status.send_modify(|s| s.request_errors = s.request_errors.saturating_add(1));
+                                Err(Error::Request)
+                            }
+                        });
                     }
                     None => { poller.abort(); break 'session; }
                 },

@@ -1098,17 +1098,15 @@ impl Explorer {
             .gap(ui_px(4., cx))
             .pt(ui_px(8., cx))
             .min_w_0()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if entries.clone().next().is_some() {
-                        "Queued in this session; broker acceptance is not confirmed"
-                    } else {
-                        "No publishes queued in this session"
-                    }),
-            )
-            .children(entries.cloned().enumerate().map(|(index, entry)| {
+            .when(entries.clone().next().is_none(), |history| {
+                history.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No publishes in this session"),
+                )
+            })
+            .children(entries.map(|entry| {
                 let label = format!(
                     "{}  ·  {} B  ·  QoS {}{}",
                     entry.topic,
@@ -1116,37 +1114,57 @@ impl Explorer {
                     qos_number(entry.qos),
                     if entry.retain { "  ·  retained" } else { "" }
                 );
+                let status = entry.status();
+                let id = entry.id;
                 let reusable = entry.input.is_some();
-                ButtonPalette::surface(editor_surface(cx), cx.theme().secondary_foreground)
-                    .button(("published", index), cx)
-                    .compact()
-                    .label(label)
-                    .tooltip(if reusable {
-                        "Reuse publish draft"
-                    } else {
-                        "Payload is too large to reuse"
-                    })
-                    .disabled(!reusable)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let Some(input) = &entry.input else { return };
-                        this.fields.topic.update(cx, |state, cx| {
-                            state.set_value(entry.topic.clone(), window, cx)
-                        });
-                        this.fields
-                            .payload
-                            .update(cx, |state, cx| state.set_value(input.clone(), window, cx));
-                        this.fields.publish_properties.update(cx, |state, cx| {
-                            state.set_value(entry.properties.clone(), window, cx)
-                        });
-                        if !entry.properties.trim().is_empty() {
-                            this.publish_options_open = true;
-                            this.publish_properties_open = true;
-                        }
-                        this.payload_mode = entry.mode;
-                        this.qos = entry.qos;
-                        this.retain = entry.retain;
-                        cx.notify();
-                    }))
+                div()
+                    .min_w_0()
+                    .child(
+                        ButtonPalette::surface(editor_surface(cx), cx.theme().secondary_foreground)
+                            .button(SharedString::from(format!("published-{}", id.0)), cx)
+                            .w_full()
+                            .min_w_0()
+                            .compact()
+                            .label(label.clone())
+                            .accessibility_label(format!("{label}. {status}"))
+                            .tooltip(if reusable {
+                                "Reuse publish draft"
+                            } else {
+                                "Payload is too large to reuse"
+                            })
+                            .disabled(!reusable)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let Some(entry) =
+                                    this.published.iter().find(|entry| entry.id == id)
+                                else {
+                                    return;
+                                };
+                                let Some(input) = &entry.input else { return };
+                                this.fields.topic.update(cx, |state, cx| {
+                                    state.set_value(entry.topic.clone(), window, cx)
+                                });
+                                this.fields.payload.update(cx, |state, cx| {
+                                    state.set_value(input.clone(), window, cx)
+                                });
+                                this.fields.publish_properties.update(cx, |state, cx| {
+                                    state.set_value(entry.properties.clone(), window, cx)
+                                });
+                                if !entry.properties.trim().is_empty() {
+                                    this.publish_options_open = true;
+                                    this.publish_properties_open = true;
+                                }
+                                this.payload_mode = entry.mode;
+                                this.qos = entry.qos;
+                                this.retain = entry.retain;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(status),
+                    )
             }))
             .into_any_element()
     }

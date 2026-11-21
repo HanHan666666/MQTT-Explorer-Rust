@@ -1,4 +1,4 @@
-use app_core::{ConnectionState, CoreHandle, PayloadLookup};
+use app_core::{ConnectionState, CoreHandle, PayloadLookup, PublishOutcome};
 use bytes::Bytes;
 use domain::{
     ConnectionId, ConnectionProfile, ProtocolVersion, QoS, TopicFilter, TopicName, Transport,
@@ -51,6 +51,152 @@ fn temp_path() -> PathBuf {
     std::env::temp_dir().join(format!("mqtt-core-workflow-{}", uuid::Uuid::new_v4()))
 }
 
+#[tokio::test]
+async fn tracked_publish_reports_wire_outcomes_instead_of_queue_admission() {
+    timeout(Duration::from_secs(20), async {
+        for protocol in [ProtocolVersion::V311, ProtocolVersion::V5] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (release_ack, wait_for_release) = tokio::sync::oneshot::channel();
+            let (release_late_ack, wait_for_timeout) = tokio::sync::oneshot::channel();
+            let (disconnected, finish_broker) = tokio::sync::oneshot::channel();
+            let v5 = protocol == ProtocolVersion::V5;
+            let broker = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(packet(&mut stream).await.0, 0x10);
+                let connack: &[u8] = if v5 {
+                    &[0x20, 3, 0, 0, 0]
+                } else {
+                    &[0x20, 2, 0, 0]
+                };
+                stream.write_all(connack).await.unwrap();
+
+                let (header, body) = packet(&mut stream).await;
+                assert_eq!(header, 0x30);
+                assert!(body.ends_with(b"qos0"));
+
+                let (header, body) = packet(&mut stream).await;
+                assert_eq!(header, 0x32);
+                assert!(body.ends_with(b"qos1"));
+                wait_for_release.await.unwrap();
+                let first_id = [body[3], body[4]];
+
+                if v5 {
+                    let (header, body) = packet(&mut stream).await;
+                    assert_eq!(header, 0x32);
+                    assert!(body.ends_with(b"rejected"));
+                    // A newer publish can finish first. Match each receipt to its own packet ID.
+                    stream
+                        .write_all(&[0x40, 4, body[3], body[4], 0x87, 0])
+                        .await
+                        .unwrap();
+                    stream
+                        .write_all(&[0x40, 4, first_id[0], first_id[1], 0x10, 0])
+                        .await
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(&[0x40, 2, first_id[0], first_id[1]])
+                        .await
+                        .unwrap();
+                }
+
+                let (header, body) = packet(&mut stream).await;
+                assert_eq!(header, 0x34);
+                assert!(body.ends_with(b"qos2"));
+                let packet_id = [body[3], body[4]];
+                stream
+                    .write_all(&[0x50, 2, packet_id[0], packet_id[1]])
+                    .await
+                    .unwrap();
+                assert_eq!(packet(&mut stream).await, (0x62, packet_id.to_vec()));
+                stream
+                    .write_all(&[0x70, 2, packet_id[0], packet_id[1]])
+                    .await
+                    .unwrap();
+
+                if v5 {
+                    let (header, body) = packet(&mut stream).await;
+                    assert_eq!(header, 0x32);
+                    assert!(body.ends_with(b"no-ack"));
+                    wait_for_timeout.await.unwrap();
+                    // Timing out locally does not cancel protocol work. Let the
+                    // client finish the publish so graceful disconnect can drain.
+                    stream
+                        .write_all(&[0x40, 2, body[3], body[4]])
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(packet(&mut stream).await.0, 0xe0);
+                // Keep the peer open while the client observes its DISCONNECT flush.
+                finish_broker.await.unwrap();
+            });
+            let path = temp_path();
+            let core = CoreHandle::open(path.clone()).unwrap();
+            let mut connection = profile(port);
+            connection.protocol = protocol;
+            let id = connection.id;
+            core.upsert_profile_with_password(connection, None)
+                .await
+                .unwrap();
+            core.connect(id).await.unwrap();
+            let publish = |payload: &'static [u8], qos| {
+                core.publish_tracked(
+                    id,
+                    TopicName::new("t").unwrap(),
+                    Bytes::from_static(payload),
+                    qos,
+                    false,
+                    None,
+                )
+            };
+            let receipt = publish(b"qos0", QoS::AtMostOnce).await.unwrap();
+            let sent =
+                tokio::task::spawn_blocking(move || futures_lite::future::block_on(receipt.wait()))
+                    .await
+                    .unwrap();
+            assert_eq!(sent, PublishOutcome::Sent);
+
+            let mut first =
+                std::pin::pin!(publish(b"qos1", QoS::AtLeastOnce).await.unwrap().wait());
+            assert!(
+                futures_lite::future::poll_once(first.as_mut())
+                    .await
+                    .is_none()
+            );
+            release_ack.send(()).unwrap();
+            if v5 {
+                let rejected = publish(b"rejected", QoS::AtLeastOnce).await.unwrap();
+                assert_eq!(rejected.wait().await, PublishOutcome::BrokerRejected(0x87));
+            }
+            assert_eq!(
+                first.await,
+                if v5 {
+                    PublishOutcome::NoMatchingSubscribers
+                } else {
+                    PublishOutcome::Acknowledged
+                }
+            );
+
+            let completed = publish(b"qos2", QoS::ExactlyOnce).await.unwrap();
+            assert_eq!(completed.wait().await, PublishOutcome::Acknowledged);
+            if v5 {
+                let missing = publish(b"no-ack", QoS::AtLeastOnce).await.unwrap();
+                assert_eq!(missing.wait().await, PublishOutcome::TimedOut);
+                release_late_ack.send(()).unwrap();
+            }
+            let result = core.disconnect(id).await;
+            disconnected.send(()).unwrap();
+            broker.await.unwrap();
+            result.unwrap();
+            core.shutdown().await.unwrap();
+            let _ = std::fs::remove_dir_all(path);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publish_ingest_archive_and_restart() {
     timeout(Duration::from_secs(20), async {
@@ -89,6 +235,8 @@ async fn publish_ingest_archive_and_restart() {
             sleep(Duration::from_millis(20)).await;
         }
         core.subscribe(id, TopicFilter::new("test/+").unwrap(), QoS::AtLeastOnce).await.unwrap();
+        let other_window = core.for_window();
+        other_window.connect(id).await.unwrap();
         timeout(Duration::from_secs(5), suback_rx).await.expect("broker did not receive subscribe").unwrap();
         core.publish(id, TopicName::new("test/topic").unwrap(), Bytes::from_static(br#"{"value":42}"#), QoS::AtLeastOnce, false).await.unwrap();
         let message = timeout(Duration::from_secs(5), async { loop {
@@ -96,7 +244,10 @@ async fn publish_ingest_archive_and_restart() {
             if let Some(m) = s.messages.first() { break m.clone(); }
             sleep(Duration::from_millis(20)).await;
         }}).await.expect("ingested message did not appear");
-        let hot_snapshot = core.snapshot(Some(id), None, String::new()).await.unwrap();
+        let hot_snapshot = other_window.snapshot(Some(id), None, String::new()).await.unwrap();
+        assert_eq!(hot_snapshot.connections.len(), 1);
+        assert_eq!(hot_snapshot.messages[0].id, message.id);
+        drop(other_window);
         let hot_root = hot_snapshot.topics.iter().find(|row| row.name == "test").unwrap();
         assert!(!hot_root.expanded);
         assert_eq!((hot_root.subtopics, hot_root.subtree_messages), (1, 1));

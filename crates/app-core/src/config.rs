@@ -173,6 +173,34 @@ impl Default for AppSettings {
     }
 }
 impl AppSettings {
+    /// Apply only fields edited since `base`. Divergent edits to the same field
+    /// require a new decision; independent edits from other windows survive.
+    pub fn merge_preferences(&self, base: &Self, edited: &Self) -> Option<Self> {
+        let mut merged = self.clone();
+        macro_rules! merge {
+            ($($field:ident),+) => {$(
+                if edited.$field != base.$field {
+                    if self.$field != base.$field && self.$field != edited.$field { return None; }
+                    merged.$field = edited.$field.clone();
+                }
+            )+};
+        }
+        merge!(
+            hot_bytes,
+            archive_bytes,
+            max_payload_bytes,
+            metadata_count,
+            read_cache_bytes,
+            theme,
+            auto_expand_limit,
+            topic_order,
+            show_activity,
+            quick_preview,
+            time_format,
+            saved_charts
+        );
+        Some(merged)
+    }
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.saved_charts.len() > 64 {
             return Err(ConfigError::Settings("too many saved charts"));
@@ -265,6 +293,13 @@ impl ConfigStore {
         Ok(Self { connection })
     }
     pub fn upsert_profile(&mut self, profile: &ConnectionProfile) -> Result<(), ConfigError> {
+        self.save_profile(profile, None)
+    }
+    pub(crate) fn save_profile(
+        &mut self,
+        profile: &ConnectionProfile,
+        subscriptions: Option<&[Subscription]>,
+    ) -> Result<(), ConfigError> {
         validate_profile(profile)?;
         let json = bounded_json(profile)?;
         let tx = self.connection.transaction()?;
@@ -290,6 +325,9 @@ impl ConfigStore {
             return Err(ConfigError::Limit);
         }
         tx.execute("INSERT INTO profiles(id,json) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET json=excluded.json", params![profile.id.0.to_string(), json])?;
+        if let Some(filters) = subscriptions {
+            Self::write_subscriptions(&tx, profile.id, filters)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -372,6 +410,16 @@ impl ConfigStore {
         id: ConnectionId,
         subscriptions: &[Subscription],
     ) -> Result<(), ConfigError> {
+        let tx = self.connection.transaction()?;
+        Self::write_subscriptions(&tx, id, subscriptions)?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn write_subscriptions(
+        tx: &rusqlite::Transaction<'_>,
+        id: ConnectionId,
+        subscriptions: &[Subscription],
+    ) -> Result<(), ConfigError> {
         if subscriptions.len() > MAX_SUBSCRIPTIONS {
             return Err(ConfigError::Limit);
         }
@@ -385,7 +433,6 @@ impl ConfigStore {
             }
             encoded.push(json);
         }
-        let tx = self.connection.transaction()?;
         let id = id.0.to_string();
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM profiles WHERE id=?1)",
@@ -402,7 +449,6 @@ impl ConfigStore {
                 params![id, sub.filter.as_str(), json],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
     pub fn subscriptions(&self, id: ConnectionId) -> Result<Vec<Subscription>, ConfigError> {

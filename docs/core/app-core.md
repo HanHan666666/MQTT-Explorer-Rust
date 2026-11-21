@@ -10,6 +10,19 @@ Settings validation and persistence run on the worker. Visual preferences preser
 
 Deleting a profile also removes its saved subscriptions, chart preferences and local history. The worker attaches the opened history database to the configuration connection so that a rejected delete in either database rolls back both sets of changes. The existing stop and pre-delete flush still occur before this transaction. Because the archive uses WAL, this does not guarantee cross-file atomicity if the host crashes during commit.
 
-Export is a single background job per core, writes a new destination exclusively and streams complete payloads encoded as Base64 in JSONL or CSV. It returns message and byte counts. Existing files are never overwritten; an error or cancellation may leave a partial output file. Retention, history clearing and profile deletion are blocked during export; if archiving reaches quota during export it reports storage degradation instead of pruning. The export uses a receive-time/UUID cutoff and paginated reads, not an atomic database snapshot: clock rollback and concurrent arrivals can affect inclusion. Payloads that become unavailable cause an error. Export writes to the user-selected destination and is not counted against the archive quota.
+Export is a single background job per core. It writes complete payloads to a new destination and returns message and byte counts. Existing files are never overwritten. An error or cancellation may leave a partial output file. Retention, history clearing and profile deletion are blocked during export. If archiving reaches quota during export, it reports storage degradation instead of pruning. Export uses a receive-time/UUID cutoff and paginated reads. Clock rollback and concurrent arrivals can affect inclusion. Payloads that become unavailable cause an error. The selected export destination is outside the archive quota.
 
 Physical DB/WAL/SHM quota checks use snapshots and an estimated incoming batch size. SQLite metadata, WAL and VACUUM can temporarily use additional disk; these checks are not a strict filesystem quota. Retention and maintenance can be slow. Shutdown attempts to flush for up to five seconds between SQLite operations; a single blocking operation cannot be preempted and an error indicates incomplete persistence. Full production backpressure, fault recovery, accessibility and cross-platform performance remain under validation.
+
+## JSONL payloads
+
+Each JSON object has one of two payload representations. `payload_len` always counts original bytes.
+
+| `payload_encoding` | Field | Recovering the original bytes |
+| --- | --- | --- |
+| `utf8` | `payload` | Parse the JSONL row, then encode the string as UTF-8. |
+| `base64` | `payload_base64` | Decode the string as standard Base64. |
+
+Valid UTF-8 without control characters other than tab, carriage return and line feed is stored as text. Empty payloads are empty strings. Text that contains JSON keeps its original whitespace and number spelling. JSON string escaping keeps each record on one physical line.
+
+Older JSONL files have only `payload_base64` and omit `payload_encoding`. Readers that previously assumed every row contains `payload_base64` should branch on `payload_encoding` and treat a missing tag as Base64. CSV uses `payload_base64` for every row.

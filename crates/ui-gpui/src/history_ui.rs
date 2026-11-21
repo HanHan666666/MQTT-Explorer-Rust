@@ -220,7 +220,7 @@ impl Explorer {
                 cx.stop_propagation();
             }))
             .child(
-                uniform_list("history-rows", count, move |range, _, cx| {
+                uniform_list("history-rows", count, move |range, window, cx| {
                     let Some(entity) = weak.upgrade() else {
                         return Vec::new();
                     };
@@ -258,7 +258,12 @@ impl Explorer {
                                 .aria_selected(picked)
                                 .aria_position_in_set(index + 1)
                                 .aria_label(format!("{timestamp}, {meta}, {summary}"))
-                                .when(picked, |d| d.aria_active_descendant())
+                                // The topic tree and history can both retain a selected
+                                // row. Only the list that owns native focus may claim the
+                                // active descendant for this accessibility frame.
+                                .when(picked && this.history.focus.is_focused(window), |d| {
+                                    d.aria_active_descendant()
+                                })
                                 .h(ui_px(ROW_HEIGHT, cx))
                                 .w_full()
                                 .min_w_0()

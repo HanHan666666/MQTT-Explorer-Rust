@@ -11,6 +11,7 @@ gpui_kit::actions!(
     explorer,
     [
         AboutApplication,
+        NewWindow,
         DeveloperTools,
         QuitApplication,
         DefaultSize,
@@ -23,8 +24,17 @@ gpui_kit::actions!(
     ]
 );
 
-pub(super) fn init(cx: &mut App) -> Entity<ExplorerMenuBar> {
+pub(super) fn init(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-n"
+            } else {
+                "ctrl-n"
+            },
+            NewWindow,
+            None,
+        ),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-0"
@@ -147,6 +157,7 @@ pub(super) fn init(cx: &mut App) -> Entity<ExplorerMenuBar> {
     let menus = || {
         vec![
             Menu::new("Application").items([
+                MenuItem::action("New Window", NewWindow),
                 MenuItem::action("About Application", AboutApplication),
                 MenuItem::separator(),
                 MenuItem::action("Dev Tools", DeveloperTools),
@@ -171,7 +182,6 @@ pub(super) fn init(cx: &mut App) -> Entity<ExplorerMenuBar> {
     cx.set_menus(menus());
     gpui_kit::base::GlobalState::global_mut(cx)
         .set_app_menus(menus().into_iter().map(Menu::owned).collect());
-    cx.new(|_| ExplorerMenuBar::default())
 }
 
 /// A menu bar with an explicit keyboard entry point and the original focus
@@ -210,6 +220,7 @@ impl ExplorerMenuBar {
             };
             match index {
                 0 => menu
+                    .item(PopupMenuItem::new("New Window").action(Box::new(NewWindow)))
                     .item(
                         PopupMenuItem::new("About Application").action(Box::new(AboutApplication)),
                     )

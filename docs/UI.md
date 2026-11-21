@@ -4,11 +4,13 @@ The native desktop connects through the application core and displays broker dat
 
 ## Connections
 
-The connection editor opens when the application starts. It selects the first saved profile if one exists, or opens a new connection form if the list is empty. A saved profile does not connect until you choose **Connect**. Press Esc to close the editor and browse any available local history offline; click the round **Connections** icon at the right of the toolbar or press Ctrl+O (Command+O on macOS) to reopen it. The icon shows the selected profile's connection status in its tooltip and accessible label.
+Start the desktop again with the same local data directory, or use **Application → New Window** (`Ctrl+N`, `Command+N` on macOS), to open another view of the same sessions and history. Each window keeps its own search, selection, and expanded topic branches. Closing one window leaves the others connected; **Quit** closes all of them. Use a different `--data-dir` for an independent workspace. Close older builds before using the same directory with this version.
+
+A new window shows an existing session when one is available. Otherwise the connection editor opens, selecting the first saved profile or a new connection form. A saved profile does not connect until you choose **Connect**. Press Esc to close the editor and browse local history offline; click the round **Connections** icon at the right of the toolbar or press Ctrl+O (Command+O on macOS) to reopen it. The icon shows the selected profile's connection status in its tooltip and accessible label.
 
 The centered editor is up to 850 × 440 pixels, with a 190-pixel profile list on the left. Select a profile or use **+** to create one. Enter a name, client ID, host and port, and select MQTT 3.1.1 or 5.0 and the transport. For WebSocket, enter the complete `ws://` or `wss://` URL, including port and path; the separate port field is hidden. TLS certificate verification is always enabled.
 
-**Advanced** contains the subscription list, client ID, certificate paths, and session, proxy and Will options. Add or remove subscription filters and set their QoS in the editor; those changes are staged until **Save** or **Connect**. **Save** persists the profile and subscriptions and leaves the editor open. Saved subscription changes take effect on the broker after reconnecting. **Connect** saves the current draft and reconnects the profile using those settings. It closes the editor when the session connects. If the broker cannot be reached, **Cancel** stops retries and leaves the form open for corrections. **Delete** removes the selected profile after confirmation. **Disconnect** in the toolbar stops the selected session and reopens its form; local history remains available.
+**Advanced** contains the subscription list, client ID, certificate paths, and session, proxy and Will options. Changes are staged until **Save** or **Connect**. **Save** stores the profile and its subscriptions together. **Connect** saves the draft, then joins an existing session for that profile or starts one. To apply changed transport or subscription settings to an active session, explicitly disconnect and reconnect. **Disconnect** affects all windows using that profile; local history remains available. If another window has edited or deleted the profile, reopen the editor before saving. **Delete** removes the selected profile after confirmation.
 
 The editor supports optional TLS certificate paths, proxy host and port, session expiry, clean start, and a Will topic, text payload, QoS and retain flag. A password is stored through the operating system credential service; leaving it blank while editing preserves the existing credential. Existing proxy credentials and private-key passphrase references are preserved, but cannot yet be edited here. Certificate files are referenced by path, not imported. Will text is stored as plaintext profile metadata; MQTT 5 Will properties are not supported.
 
@@ -42,7 +44,9 @@ Enter a topic and payload, set publish QoS and retain, then choose **Publish**. 
 
 Open **Additional publish options** (`…`) beside the byte-encoding control for **MQTT 5 properties** and **Saved subscriptions**. The properties editor accepts supported JSON fields up to 16 KiB. Expand Saved subscriptions to subscribe or unsubscribe directly, using its separate subscription QoS control. The saved-filter search displays the first 20 matches; selecting a filter fills the subscription editor. Changes made in the connection editor are staged separately until saved.
 
-**Publish history** holds up to 20 publishes queued successfully during the current application session for the selected profile. Entries with at most 64 KiB of composer input can refill the topic, payload format, QoS and retain controls; larger entries show metadata only. A queued entry does not prove broker acceptance, and the list is not persisted across app restarts. Reusing an entry with MQTT 5 properties opens that section.
+**Publish history** shows up to 20 recent publish requests accepted into the client queue, filtered to the selected profile. It updates each row when the client flushes a QoS 0 publish or receives the QoS 1 or 2 protocol result. Broker acknowledgement confirms that protocol step. To verify that a subscriber received the message, check the subscriber separately. If no result arrives within ten seconds, the row reports a timeout with an unknown outcome. The client may still complete the publish later.
+
+Entries with at most 64 KiB of composer input can refill the topic, payload format, QoS and retain controls. Larger entries show metadata only. Reusing an entry with MQTT 5 properties opens that section. Publish history lasts for the current application session.
 
 ## Settings and export
 
@@ -54,9 +58,11 @@ The toolbar menu opens a persistent 300-pixel Settings drawer that shifts the wo
 
 The menu bar provides **Application** (About Application, Dev Tools and Quit), **Edit** (Undo, Redo, Cut, Copy, Paste and Select All) and **View** (Default size, Increase size and Reduce size). View zoom changes in 10% steps from 50% to 200%; use Ctrl+0, Ctrl+Plus or Ctrl+Minus, or Command equivalents on macOS. On Windows and Linux, F10 opens the menu bar and Alt+A, Alt+E and Alt+V open the respective menus. Arrow keys, Enter and Escape navigate and close menus. Dev Tools displays native GPUI and service diagnostics; it is not Electron's browser developer tools.
 
-CSV and JSONL export use a native save dialog and include complete payloads encoded as Base64 for the selected connection, or only the selected topic when one is selected. Export refuses to overwrite an existing file and fails visibly if required payloads are unavailable. An error or interruption can leave a partial file. Export uses a time cutoff rather than an atomic snapshot and can be affected by clock rollback.
+**History → Export JSONL** writes one message per line. Readable UTF-8 appears directly in `payload`, including the original text of JSON messages. Quotes, tabs and line breaks use standard JSON escapes. Binary data appears in `payload_base64`. Each row includes `payload_encoding` so scripts can distinguish the two. **Export CSV** encodes all payloads as Base64.
 
-Stored history, Will text and configuration are plaintext on disk. Base64 is an encoding, so exported payloads remain readable. Native credential-service behavior still needs platform validation.
+Both formats use a native save dialog and include complete payloads for the selected topic, or for the selected connection when no topic is selected. Export refuses to overwrite an existing file and fails visibly if required payloads are unavailable. An error or interruption can leave a partial file. Export uses a time cutoff and can be affected by clock rollback. See the [JSONL field contract](core/app-core.md#jsonl-payloads) for how to read current and older files.
+
+Stored history, Will text, configuration and exports are unencrypted on disk. Native credential-service behavior still needs platform validation.
 
 ## Validation status
 

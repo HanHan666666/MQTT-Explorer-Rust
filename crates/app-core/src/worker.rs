@@ -8,7 +8,7 @@ use domain::{
 use message_store::{HotStore, StoragePolicy};
 use session_manager::{SecretConnectOptions, SessionHandle, SessionManager, State};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     num::NonZeroUsize,
     path::PathBuf,
     sync::Arc,
@@ -20,6 +20,14 @@ use topic_engine::{Limits as TopicLimits, RowOrder, TopicTrie};
 
 #[derive(Debug, Error)]
 pub enum CoreError {
+    #[error("this data directory is already open in another process")]
+    DirectoryInUse,
+    #[error("another window changed the same preference; review its latest value and retry")]
+    PreferenceConflict,
+    #[error(
+        "the saved connection or subscriptions changed in another window; reopen the editor before saving"
+    )]
+    ProfileConflict,
     #[error("application worker is busy")]
     Busy,
     #[error("application worker stopped")]
@@ -30,6 +38,8 @@ pub enum CoreError {
     Storage,
     #[error("connection operation failed")]
     Connection,
+    #[error("publish could not be queued; check the connection and try again")]
+    PublishQueue,
     #[error("credential operation failed")]
     Credential,
     #[error("item not found")]
@@ -42,6 +52,26 @@ pub enum CoreError {
     Export,
     #[error("unable to read publish file; select a regular file no larger than 16 MiB")]
     Import,
+}
+
+/// Returned once the client's request queue admits a publish.
+pub struct PublishReceipt {
+    notice: session_manager::PublishReceipt,
+    runtime: tokio::runtime::Handle,
+}
+
+impl PublishReceipt {
+    /// Stop waiting after ten seconds. A timeout does not cancel the publish.
+    pub async fn wait(self) -> session_manager::PublishOutcome {
+        let result = {
+            // The UI polls this future on GPUI rather than on a Tokio thread.
+            let _entered = self.runtime.enter();
+            tokio::time::timeout(Duration::from_secs(10), self.notice.wait())
+        };
+        result
+            .await
+            .unwrap_or(session_manager::PublishOutcome::TimedOut)
+    }
 }
 #[derive(Clone, Debug)]
 pub struct ConnectionSummary {
@@ -155,6 +185,7 @@ pub struct ArchiveMetrics {
 }
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    pub preferences: Arc<AppSettings>,
     pub profiles: Vec<ConnectionProfile>,
     pub connections: Vec<ConnectionSummary>,
     pub topics: Arc<[TopicRow]>,
@@ -196,12 +227,22 @@ pub struct ExportStats {
 }
 
 type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
+struct ProfileEdit {
+    original: Option<ConnectionProfile>,
+    original_filters: Vec<Subscription>,
+    filters: Vec<Subscription>,
+}
 enum Request {
     Profiles(Reply<Vec<ConnectionProfile>>),
-    Upsert(ConnectionProfile, Option<String>, Reply<()>),
+    Upsert(
+        ConnectionProfile,
+        Option<String>,
+        Option<Box<ProfileEdit>>,
+        Reply<ConnectionProfile>,
+    ),
     Delete(ConnectionId, Reply<()>),
     Settings(Reply<AppSettings>),
-    SetSettings(AppSettings, Reply<()>),
+    SetSettings(Option<AppSettings>, AppSettings, Reply<AppSettings>),
     Connect(ConnectionId, Reply<()>),
     Disconnect(ConnectionId, Reply<()>),
     Subscriptions(ConnectionId, Reply<Vec<Subscription>>),
@@ -217,18 +258,26 @@ enum Request {
         Option<domain::PublishProperties>,
         OwnedSemaphorePermit,
         OwnedSemaphorePermit,
-        Reply<()>,
+        Reply<session_manager::PublishReceipt>,
     ),
     Snapshot(
+        Arc<uuid::Uuid>,
         Option<ConnectionId>,
         Option<TopicId>,
         String,
         usize,
         Reply<Snapshot>,
     ),
-    TopicWindow(ConnectionId, String, usize, Reply<TopicRows>),
-    Expand(ConnectionId, TopicId, bool, Reply<()>),
+    TopicWindow(
+        Arc<uuid::Uuid>,
+        ConnectionId,
+        String,
+        usize,
+        Reply<TopicRows>,
+    ),
+    Expand(Arc<uuid::Uuid>, ConnectionId, TopicId, bool, Reply<()>),
     ExpandAndRead(
+        Arc<uuid::Uuid>,
         ConnectionId,
         TopicId,
         Option<bool>,
@@ -282,6 +331,7 @@ impl Drop for Owner {
 }
 #[derive(Clone)]
 pub struct CoreHandle {
+    view: Arc<uuid::Uuid>,
     tx: mpsc::Sender<Request>,
     decoder: decoder::DecoderPool,
     publish_budget: Arc<Semaphore>,
@@ -293,11 +343,21 @@ pub struct CoreHandle {
     export_slot: Arc<Semaphore>,
 }
 impl CoreHandle {
-    pub fn open_default() -> Result<Self, CoreError> {
+    pub fn default_directory() -> Result<PathBuf, CoreError> {
         let dirs =
             directories::ProjectDirs::from("org", "mqtt-explorer-next", "MQTT Explorer Next")
                 .ok_or(CoreError::Configuration)?;
-        Self::open(dirs.data_dir().to_path_buf())
+        Ok(dirs.data_dir().to_path_buf())
+    }
+    pub fn open_default() -> Result<Self, CoreError> {
+        Self::open(Self::default_directory()?)
+    }
+    /// Share sessions and storage, but keep each window's filtered tree independent.
+    pub fn for_window(&self) -> Self {
+        Self {
+            view: Arc::new(uuid::Uuid::new_v4()),
+            ..self.clone()
+        }
     }
     /// Startup opens databases on a newly created worker. Invoke away from the UI thread.
     pub fn open(data_dir: PathBuf) -> Result<Self, CoreError> {
@@ -338,6 +398,7 @@ impl CoreHandle {
             .map_err(|_| CoreError::Stopped)?;
         ready_rx.recv().map_err(|_| CoreError::Stopped)??;
         Ok(Self {
+            view: Arc::new(uuid::Uuid::new_v4()),
             tx,
             decoder,
             publish_budget: Arc::new(Semaphore::new(32 * 1024 * 1024)),
@@ -374,7 +435,41 @@ impl CoreHandle {
     ) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
-        self.send(Request::Upsert(p, password, tx))?;
+        self.send(Request::Upsert(p, password, None, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?.map(|_| ())
+    }
+    /// Reject a stale editor before touching credentials or persistent configuration.
+    pub async fn save_profile_edit(
+        &self,
+        profile: ConnectionProfile,
+        password: Option<String>,
+        original: Option<ConnectionProfile>,
+        original_filters: Vec<Subscription>,
+        filters: Vec<Subscription>,
+    ) -> Result<ConnectionProfile, CoreError> {
+        let _admission = self.admission()?;
+        for set in [&original_filters, &filters] {
+            if set.len() > crate::config::MAX_SUBSCRIPTIONS
+                || set
+                    .iter()
+                    .map(|sub| sub.filter.as_str().len())
+                    .sum::<usize>()
+                    > crate::config::MAX_JSON_BYTES
+            {
+                return Err(CoreError::Configuration);
+            }
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::Upsert(
+            profile,
+            password,
+            Some(Box::new(ProfileEdit {
+                original,
+                original_filters,
+                filters,
+            })),
+            tx,
+        ))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn delete_profile(&self, id: ConnectionId) -> Result<(), CoreError> {
@@ -392,7 +487,17 @@ impl CoreHandle {
     pub async fn set_settings(&self, s: AppSettings) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
-        self.send(Request::SetSettings(s, tx))?;
+        self.send(Request::SetSettings(None, s, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?.map(|_| ())
+    }
+    pub async fn save_preferences(
+        &self,
+        base: AppSettings,
+        edited: AppSettings,
+    ) -> Result<AppSettings, CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::SetSettings(Some(base), edited, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn connect(&self, id: ConnectionId) -> Result<(), CoreError> {
@@ -499,6 +604,20 @@ impl CoreHandle {
         retain: bool,
         properties: Option<domain::PublishProperties>,
     ) -> Result<(), CoreError> {
+        self.publish_tracked(id, topic, payload, qos, retain, properties)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn publish_tracked(
+        &self,
+        id: ConnectionId,
+        topic: TopicName,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+        properties: Option<domain::PublishProperties>,
+    ) -> Result<PublishReceipt, CoreError> {
         let _admission = self.admission()?;
         if payload.len() > 16 * 1024 * 1024 {
             return Err(CoreError::Storage);
@@ -523,7 +642,10 @@ impl CoreHandle {
                 .map_err(|_| CoreError::Busy)?,
             tx,
         ))?;
-        rx.await.map_err(|_| CoreError::Stopped)?
+        Ok(PublishReceipt {
+            notice: rx.await.map_err(|_| CoreError::Stopped)??,
+            runtime: self.runtime.clone(),
+        })
     }
     pub async fn snapshot(
         &self,
@@ -545,7 +667,14 @@ impl CoreHandle {
             return Err(CoreError::Configuration);
         }
         let (tx, rx) = oneshot::channel();
-        self.send(Request::Snapshot(id, topic, search, start, tx))?;
+        self.send(Request::Snapshot(
+            self.view.clone(),
+            id,
+            topic,
+            search,
+            start,
+            tx,
+        ))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn topic_window(
@@ -559,7 +688,13 @@ impl CoreHandle {
             return Err(CoreError::Configuration);
         }
         let (tx, rx) = oneshot::channel();
-        self.send(Request::TopicWindow(id, search, start, tx))?;
+        self.send(Request::TopicWindow(
+            self.view.clone(),
+            id,
+            search,
+            start,
+            tx,
+        ))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn expand_topic(
@@ -570,7 +705,7 @@ impl CoreHandle {
     ) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
-        self.send(Request::Expand(id, topic, expanded, tx))?;
+        self.send(Request::Expand(self.view.clone(), id, topic, expanded, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     /// Apply an expansion change and return only the bounded tree rows, without
@@ -608,7 +743,13 @@ impl CoreHandle {
         }
         let (tx, rx) = oneshot::channel();
         self.send(Request::ExpandAndRead(
-            id, topic, expanded, start, search, tx,
+            self.view.clone(),
+            id,
+            topic,
+            expanded,
+            start,
+            search,
+            tx,
         ))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
@@ -787,14 +928,61 @@ impl CoreHandle {
     }
 }
 
+struct BrowseView {
+    window: std::sync::Weak<uuid::Uuid>,
+    revision: Option<u64>,
+    rows: topic_engine::VisibleRowIndex,
+}
+
+/// Archived payloads are immutable. Key by message so a topic's new latest value
+/// never reuses its old preview. Share this bounded cache across window views.
+#[derive(Default)]
+struct TopicPreviews {
+    values: HashMap<(ConnectionId, MessageId), String>,
+    insertion_order: VecDeque<(ConnectionId, MessageId)>,
+}
+
+impl TopicPreviews {
+    const CAPACITY: usize = 8 * TOPIC_WINDOW_SIZE;
+
+    fn get(&self, connection: ConnectionId, message: MessageId) -> Option<&str> {
+        self.values.get(&(connection, message)).map(String::as_str)
+    }
+
+    fn insert(&mut self, key: (ConnectionId, MessageId), preview: String) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.values.entry(key) {
+            entry.insert(preview);
+            self.insertion_order.push_back(key);
+            if self.insertion_order.len() > Self::CAPACITY
+                && let Some(oldest) = self.insertion_order.pop_front()
+            {
+                self.values.remove(&oldest);
+            }
+        }
+    }
+
+    fn clear_connection(&mut self, connection: ConnectionId) {
+        self.values.retain(|(id, _), _| *id != connection);
+        self.insertion_order.retain(|(id, _)| *id != connection);
+    }
+}
+
 struct Worker {
     config: ConfigStore,
     archive: Repository,
     hot: HotStore,
     settings: AppSettings,
     tries: HashMap<ConnectionId, TopicTrie>,
-    visible: HashMap<ConnectionId, topic_engine::VisibleRowIndex>,
-    search: Option<crate::topic_search::TopicSearch>,
+    visible: HashMap<(uuid::Uuid, ConnectionId), BrowseView>,
+    topic_previews: TopicPreviews,
+    searches: HashMap<
+        uuid::Uuid,
+        (
+            std::sync::Weak<uuid::Uuid>,
+            crate::topic_search::TopicSearch,
+        ),
+    >,
+    preferences: Arc<AppSettings>,
     sessions: SessionManager,
     handles: HashMap<ConnectionId, SessionHandle>,
     generations: HashMap<ConnectionId, u64>,
@@ -806,25 +994,44 @@ struct Worker {
     evicted_messages: u64,
     archive_metrics: ArchiveMetrics,
     received: HashMap<ConnectionId, (u64, u64)>,
-    dirty_views: std::collections::HashSet<ConnectionId>,
+    tree_revisions: HashMap<ConnectionId, u64>,
     pending_hydration: std::collections::HashSet<ConnectionId>,
+    // Drop last, after SQLite connections close. The OS also releases it on crash.
+    _directory_lock: std::fs::File,
 }
 impl Worker {
-    fn refresh_view(&mut self, id: ConnectionId) -> Result<(), CoreError> {
-        let Some(trie) = self.tries.get(&id) else {
-            return Ok(());
-        };
+    // A shared trie changes once, but each window reconciles its own expansion
+    // choices on demand. Reading window A must not mark window B up to date.
+    fn invalidate_tree(&mut self, id: ConnectionId) {
+        let revision = self.tree_revisions.entry(id).or_default();
+        *revision = revision.wrapping_add(1);
+    }
+    fn prepare_browse_view(
+        &mut self,
+        window: &Arc<uuid::Uuid>,
+        id: ConnectionId,
+    ) -> Result<(), CoreError> {
+        let trie = self.tries.get(&id).ok_or(CoreError::NotFound)?;
+        let revision = self.tree_revisions.get(&id).copied().unwrap_or_default();
         let view = self
             .visible
-            .entry(id)
-            .or_insert_with(|| topic_engine::VisibleRowIndex::new(trie));
-        view.refresh_with_preferences(
-            trie,
-            row_order(self.settings.topic_order),
-            self.settings.auto_expand_limit as usize,
-        )
-        .map_err(|_| CoreError::Storage)?;
-        self.dirty_views.remove(&id);
+            .entry((**window, id))
+            .or_insert_with(|| BrowseView {
+                window: Arc::downgrade(window),
+                revision: None,
+                rows: topic_engine::VisibleRowIndex::new(trie),
+            });
+        if view.revision == Some(revision) {
+            return Ok(());
+        }
+        view.rows
+            .refresh_with_preferences(
+                trie,
+                row_order(self.settings.topic_order),
+                self.settings.auto_expand_limit as usize,
+            )
+            .map_err(|_| CoreError::Storage)?;
+        view.revision = Some(revision);
         Ok(())
     }
     // The archive maintains one aggregate per topic, so hydration visits topic
@@ -881,11 +1088,13 @@ impl Worker {
         if pending_error {
             return Err(CoreError::Storage);
         }
-        self.dirty_views.insert(id);
+        self.invalidate_tree(id);
         self.pending_hydration.remove(&id);
         Ok(())
     }
     fn rehydrate_loaded_aggregates(&mut self) -> Result<(), CoreError> {
+        // Retention has already committed and may have removed cached messages.
+        self.topic_previews = TopicPreviews::default();
         let ids: Vec<_> = self.tries.keys().copied().collect();
         self.pending_hydration.extend(ids.iter().copied());
         for id in ids {
@@ -900,14 +1109,12 @@ impl Worker {
         }
         if expand_changed {
             for view in self.visible.values_mut() {
-                view.reset_auto_expansion();
+                view.rows.reset_auto_expansion();
             }
         }
         let ids: Vec<_> = self.tries.keys().copied().collect();
         for id in ids {
-            if self.refresh_view(id).is_err() {
-                self.degraded = true;
-            }
+            self.invalidate_tree(id);
         }
     }
     fn open(
@@ -917,6 +1124,17 @@ impl Worker {
         export_slot: Arc<Semaphore>,
     ) -> Result<Self, CoreError> {
         std::fs::create_dir_all(&dir).map_err(|_| CoreError::Storage)?;
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("core.lock"))
+            .map_err(|_| CoreError::Storage)?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => CoreError::DirectoryInUse,
+            std::fs::TryLockError::Error(_) => CoreError::Storage,
+        })?;
         let config =
             ConfigStore::open(dir.join("config.sqlite")).map_err(|_| CoreError::Configuration)?;
         let settings = config.settings().map_err(|_| CoreError::Configuration)?;
@@ -930,10 +1148,13 @@ impl Worker {
             config,
             archive,
             hot,
+            preferences: Arc::new(settings.clone()),
             settings,
+            _directory_lock: lock,
             tries: HashMap::new(),
             visible: HashMap::new(),
-            search: None,
+            topic_previews: TopicPreviews::default(),
+            searches: HashMap::new(),
             sessions: SessionManager::new(NonZeroUsize::new(10).unwrap()),
             handles: HashMap::new(),
             generations: HashMap::new(),
@@ -945,7 +1166,7 @@ impl Worker {
             evicted_messages: 0,
             archive_metrics: ArchiveMetrics::default(),
             received: HashMap::new(),
-            dirty_views: std::collections::HashSet::new(),
+            tree_revisions: HashMap::new(),
             pending_hydration: std::collections::HashSet::new(),
         })
     }
@@ -983,9 +1204,7 @@ impl Worker {
                 .clear_connection(idle)
                 .map_err(|_| CoreError::Storage)?;
             self.tries.remove(&idle);
-            self.visible.remove(&idle);
-            self.clear_search_for(idle);
-            self.dirty_views.remove(&idle);
+            self.clear_tree_views(idle);
             self.pending_hydration.remove(&idle);
         }
         if let std::collections::hash_map::Entry::Vacant(entry) = self.tries.entry(id) {
@@ -1241,7 +1460,7 @@ impl Worker {
                 TopicOrder::Messages | TopicOrder::Topics
             )
         {
-            self.dirty_views.insert(id);
+            self.invalidate_tree(id);
         }
         let counters = self.received.entry(id).or_default();
         counters.0 = counters.0.saturating_add(1);
@@ -1257,6 +1476,7 @@ impl Worker {
     }
     fn snapshot(
         &mut self,
+        window: &Arc<uuid::Uuid>,
         id: Option<ConnectionId>,
         topic: Option<TopicId>,
         search: &str,
@@ -1298,7 +1518,7 @@ impl Worker {
             total: topic_total,
             truncated: topics_truncated,
             searching_values,
-        } = self.topic_rows(id, search, start)?;
+        } = self.topic_rows(window, id, search, start)?;
         let selected_topic_stats = id
             .and_then(|id| self.tries.get(&id))
             .zip(topic)
@@ -1324,6 +1544,7 @@ impl Worker {
             .saturating_add(sizes.wal)
             .saturating_add(sizes.shm);
         Ok(Snapshot {
+            preferences: self.preferences.clone(),
             profiles,
             connections,
             topics,
@@ -1353,28 +1574,23 @@ impl Worker {
             degraded: self.degraded,
         })
     }
-    fn prepare_topic_view(&mut self, id: ConnectionId) -> Result<(), CoreError> {
+    fn prepare_topic_trie(&mut self, id: ConnectionId) -> Result<(), CoreError> {
         if !self.tries.contains_key(&id) {
             self.restore(id)?;
         } else if self.pending_hydration.contains(&id) {
             self.hydrate_aggregates(id)?;
-            self.refresh_view(id)?;
-        } else if self.dirty_views.contains(&id) || !self.visible.contains_key(&id) {
-            self.refresh_view(id)?;
         }
         Ok(())
     }
-    fn clear_search_for(&mut self, id: ConnectionId) {
-        if self
-            .search
-            .as_ref()
-            .is_some_and(|state| state.connection == id)
-        {
-            self.search = None;
-        }
+    fn clear_tree_views(&mut self, id: ConnectionId) {
+        self.visible.retain(|(_, connection), _| *connection != id);
+        self.topic_previews.clear_connection(id);
+        self.tree_revisions.remove(&id);
+        self.searches.retain(|_, (_, state)| state.connection != id);
     }
     fn topic_rows(
         &mut self,
+        window: &Arc<uuid::Uuid>,
         id: Option<ConnectionId>,
         search: &str,
         start: usize,
@@ -1384,12 +1600,23 @@ impl Worker {
         let mut page_start = 0;
         let mut total = 0;
         let mut searching_values = false;
+        self.visible
+            .retain(|_, view| view.window.strong_count() != 0);
+        self.searches
+            .retain(|_, (owner, _)| owner.strong_count() != 0);
         if search.is_empty() {
-            self.search = None;
+            self.searches.remove(window.as_ref());
+            if let Some(id) = id {
+                self.prepare_browse_view(window, id)?;
+            }
         }
         if let Some((id, trie)) = id.and_then(|id| self.tries.get(&id).map(|trie| (id, trie))) {
-            let view = self.visible.get(&id).ok_or(CoreError::Storage)?;
             let rows: Vec<topic_engine::FilteredRow> = if search.is_empty() {
+                let view = &self
+                    .visible
+                    .get(&(**window, id))
+                    .ok_or(CoreError::Storage)?
+                    .rows;
                 total = view.rows().len();
                 page_start = start.min(total.saturating_sub(TOPIC_WINDOW_SIZE));
                 view.viewport(page_start, TOPIC_WINDOW_SIZE)
@@ -1403,16 +1630,15 @@ impl Worker {
                     })
                     .collect()
             } else {
-                let state = if let Some(state) = self
-                    .search
-                    .as_mut()
-                    .filter(|state| state.connection == id && state.query == search)
-                {
-                    state
-                } else {
-                    self.search
-                        .insert(crate::topic_search::TopicSearch::new(id, search))
-                };
+                let (_, state) = self.searches.entry(**window).or_insert_with(|| {
+                    (
+                        Arc::downgrade(window),
+                        crate::topic_search::TopicSearch::new(id, search),
+                    )
+                });
+                if state.connection != id || state.query != search {
+                    *state = crate::topic_search::TopicSearch::new(id, search);
+                }
                 state.refresh(
                     trie,
                     row_order(self.settings.topic_order),
@@ -1444,6 +1670,8 @@ impl Worker {
                         if let Some(payload) = self.hot.hot_payload(message) {
                             let prefix = &payload[..payload.len().min(129)];
                             Some(topic_payload_preview(prefix, payload.len() as u64))
+                        } else if let Some(preview) = self.topic_previews.get(id, message) {
+                            Some(preview.to_owned())
                         } else {
                             archived_preview_ids.push(message);
                             archived_preview_rows.push(topics.len());
@@ -1463,13 +1691,18 @@ impl Worker {
                     expanded,
                 });
             }
-            let previews = self
-                .archive
-                .message_previews(&archived_preview_ids)
-                .map_err(|_| CoreError::Storage)?;
-            for (index, preview) in archived_preview_rows.into_iter().zip(previews) {
-                topics[index].preview = preview
-                    .map(|preview| topic_payload_preview(&preview.prefix, preview.payload_len));
+            if !archived_preview_ids.is_empty() {
+                let previews = self
+                    .archive
+                    .message_previews(&archived_preview_ids)
+                    .map_err(|_| CoreError::Storage)?;
+                for (index, preview) in archived_preview_rows.into_iter().zip(previews) {
+                    if let Some(preview) = preview {
+                        let text = topic_payload_preview(&preview.prefix, preview.payload_len);
+                        self.topic_previews.insert((id, preview.id), text.clone());
+                        topics[index].preview = Some(text);
+                    }
+                }
             }
         }
         Ok(TopicRows {
@@ -1482,18 +1715,19 @@ impl Worker {
     }
     fn set_topic_expanded(
         &mut self,
+        window: &Arc<uuid::Uuid>,
         id: ConnectionId,
         topic: TopicId,
         expanded: Option<bool>,
     ) -> Result<(), CoreError> {
-        if self.pending_hydration.contains(&id) {
-            self.hydrate_aggregates(id)?;
-        }
-        if self.dirty_views.contains(&id) || !self.visible.contains_key(&id) {
-            self.refresh_view(id)?;
-        }
+        self.prepare_topic_trie(id)?;
+        self.prepare_browse_view(window, id)?;
         let trie = self.tries.get(&id).ok_or(CoreError::NotFound)?;
-        let view = self.visible.get_mut(&id).ok_or(CoreError::NotFound)?;
+        let view = &mut self
+            .visible
+            .get_mut(&(**window, id))
+            .ok_or(CoreError::NotFound)?
+            .rows;
         if expanded.unwrap_or_else(|| !view.is_expanded(topic)) {
             view.expand(trie, topic)
         } else {
@@ -1709,19 +1943,22 @@ impl Worker {
         Ok(rows)
     }
     fn restore(&mut self, id: ConnectionId) -> Result<(), CoreError> {
-        let result = self
-            .hydrate_aggregates(id)
-            .and_then(|_| self.refresh_view(id));
+        let result = self.hydrate_aggregates(id);
         if result.is_err() {
             self.tries.remove(&id);
-            self.visible.remove(&id);
-            self.clear_search_for(id);
-            self.dirty_views.remove(&id);
+            self.clear_tree_views(id);
             self.pending_hydration.remove(&id);
         }
         result
     }
     fn connect(&mut self, id: ConnectionId) -> Result<(), CoreError> {
+        if self
+            .handles
+            .get(&id)
+            .is_some_and(|handle| handle.status.borrow().state != State::Stopped)
+        {
+            return Ok(());
+        }
         let profile = self
             .config
             .profile(id)
@@ -1861,8 +2098,21 @@ impl Worker {
                 Request::Profiles(tx) => {
                     let _ = tx.send(self.config.profiles().map_err(|_| CoreError::Configuration));
                 }
-                Request::Upsert(mut p, password, tx) => {
+                Request::Upsert(mut p, password, edit, tx) => {
                     let result = (|| {
+                        if let Some(edit) = &edit {
+                            let current = self
+                                .config
+                                .profile(p.id)
+                                .map_err(|_| CoreError::Configuration)?;
+                            let filters = self
+                                .config
+                                .subscriptions(p.id)
+                                .map_err(|_| CoreError::Configuration)?;
+                            if current != edit.original || filters != edit.original_filters {
+                                return Err(CoreError::ProfileConflict);
+                            }
+                        }
                         if let Some(secret) = password.filter(|s| !s.is_empty()) {
                             let reference = p.password.clone().unwrap_or_else(|| {
                                 CredentialReference(uuid::Uuid::new_v4().to_string())
@@ -1879,8 +2129,9 @@ impl Worker {
                                 .and_then(|old| old.password);
                         }
                         self.config
-                            .upsert_profile(&p)
-                            .map_err(|_| CoreError::Configuration)
+                            .save_profile(&p, edit.as_ref().map(|edit| edit.filters.as_slice()))
+                            .map_err(|_| CoreError::Configuration)?;
+                        Ok(p)
                     })();
                     let _ = tx.send(result);
                 }
@@ -1908,13 +2159,12 @@ impl Worker {
                         self.settings
                             .saved_charts
                             .retain(|chart| chart.connection_id != id);
+                        self.preferences = Arc::new(self.settings.clone());
                         self.hot
                             .clear_connection(id)
                             .map_err(|_| CoreError::Storage)?;
                         self.tries.remove(&id);
-                        self.visible.remove(&id);
-                        self.clear_search_for(id);
-                        self.dirty_views.remove(&id);
+                        self.clear_tree_views(id);
                         self.pending_hydration.remove(&id);
                         self.received.remove(&id);
                         Ok(())
@@ -1924,8 +2174,15 @@ impl Worker {
                 Request::Settings(tx) => {
                     let _ = tx.send(Ok(self.settings.clone()));
                 }
-                Request::SetSettings(s, tx) => {
+                Request::SetSettings(base, edited, tx) => {
                     let result = (|| {
+                        let s = match base {
+                            Some(base) => self
+                                .settings
+                                .merge_preferences(&base, &edited)
+                                .ok_or(CoreError::PreferenceConflict)?,
+                            None => edited,
+                        };
                         s.validate().map_err(|_| CoreError::Configuration)?;
                         // A queued settings update may have been prepared before
                         // profile deletion. Reject it before changing storage or
@@ -1978,7 +2235,10 @@ impl Worker {
                         self.apply_tree_settings(&previous);
                         Ok(())
                     })();
-                    let _ = tx.send(result);
+                    let _ = tx.send(result.map(|()| {
+                        self.preferences = Arc::new(self.settings.clone());
+                        self.settings.clone()
+                    }));
                 }
                 Request::Connect(id, tx) => {
                     let result = self.connect(id);
@@ -2096,41 +2356,42 @@ impl Worker {
                             let _permit = permit;
                             let _task_permit = task_permit;
                             let _ = tx.send(
-                                h.publish_with_properties(topic, payload, qos, retain, properties)
+                                h.publish_tracked(topic, payload, qos, retain, properties)
                                     .await
-                                    .map_err(|_| CoreError::Connection),
+                                    .map_err(|_| CoreError::PublishQueue),
                             );
                         });
                     } else {
                         let _ = tx.send(Err(CoreError::NotFound));
                     }
                 }
-                Request::Snapshot(id, topic, search, start, tx) => {
+                Request::Snapshot(window, id, topic, search, start, tx) => {
                     let result = id
-                        .map_or(Ok(()), |id| self.prepare_topic_view(id))
-                        .and_then(|_| self.snapshot(id, topic, &search, start));
+                        .map_or(Ok(()), |id| self.prepare_topic_trie(id))
+                        .and_then(|_| self.snapshot(&window, id, topic, &search, start));
                     let _ = tx.send(result);
                 }
-                Request::TopicWindow(id, search, start, tx) => {
+                Request::TopicWindow(window, id, search, start, tx) => {
                     let result = self
-                        .prepare_topic_view(id)
-                        .and_then(|_| self.topic_rows(Some(id), &search, start));
+                        .prepare_topic_trie(id)
+                        .and_then(|_| self.topic_rows(&window, Some(id), &search, start));
                     let _ = tx.send(result);
                 }
-                Request::Expand(id, topic, expanded, tx) => {
-                    let _ = tx.send(self.set_topic_expanded(id, topic, Some(expanded)));
+                Request::Expand(window, id, topic, expanded, tx) => {
+                    let _ = tx.send(self.set_topic_expanded(&window, id, topic, Some(expanded)));
                 }
-                Request::ExpandAndRead(id, topic, expanded, start, search, tx) => {
+                Request::ExpandAndRead(window, id, topic, expanded, start, search, tx) => {
                     let result = if search.is_empty() {
-                        self.set_topic_expanded(id, topic, expanded)
+                        self.set_topic_expanded(&window, id, topic, expanded)
                     } else {
-                        self.search
-                            .as_mut()
+                        self.searches
+                            .get_mut(window.as_ref())
+                            .map(|(_, state)| state)
                             .filter(|state| state.connection == id && state.query == search)
                             .ok_or(CoreError::NotFound)
                             .and_then(|state| state.expand(topic, expanded))
                     }
-                    .and_then(|_| self.topic_rows(Some(id), &search, start));
+                    .and_then(|_| self.topic_rows(&window, Some(id), &search, start));
                     let _ = tx.send(result);
                 }
                 Request::TopicId(id, topic, tx) => {
@@ -2146,7 +2407,7 @@ impl Worker {
                     let _ = tx.send(result);
                 }
                 Request::TopicNode(id, path, tx) => {
-                    let result = self.prepare_topic_view(id).and_then(|_| {
+                    let result = self.prepare_topic_trie(id).and_then(|_| {
                         self.tries
                             .get(&id)
                             .and_then(|trie| trie.find_node(&path))
@@ -2207,9 +2468,7 @@ impl Worker {
                         });
                     if result.is_ok() {
                         self.tries.remove(&id);
-                        self.visible.remove(&id);
-                        self.clear_search_for(id);
-                        self.dirty_views.remove(&id);
+                        self.clear_tree_views(id);
                         self.pending_hydration.remove(&id);
                     }
                     let _ = tx.send(result);
@@ -2284,7 +2543,6 @@ fn export_file(
                 PayloadLookup::Present(bytes) => bytes,
                 _ => return Err(CoreError::Export),
             };
-            let encoded = STANDARD.encode(&payload);
             let timestamp = meta
                 .received_at
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -2297,14 +2555,24 @@ fn export_file(
             };
             let line = match format {
                 ExportFormat::Jsonl => {
-                    let mut text=serde_json::to_string(&serde_json::json!({"id":meta.id.0.to_string(),"topic":name,"received_at_ns":timestamp.to_string(),"qos":qos,"retain":meta.retain,"dup":meta.duplicate,"payload_len":meta.payload_len,"payload_base64":encoded,"properties":meta.properties})).map_err(|_|CoreError::Export)?;
-                    text.push('\n');
-                    text
+                    let record = JsonlRecord {
+                        id: meta.id.0,
+                        topic: &name,
+                        received_at_ns: timestamp.to_string(),
+                        qos,
+                        retain: meta.retain,
+                        dup: meta.duplicate,
+                        payload_len: meta.payload_len,
+                        properties: &meta.properties,
+                        payload: JsonlPayload::from_bytes(&payload),
+                    };
+                    serde_json::to_string(&record).map_err(|_| CoreError::Export)?
                 }
                 ExportFormat::Csv => {
+                    let encoded = STANDARD.encode(&payload);
                     let field = |v: &str| format!("\"{}\"", v.replace('\"', "\"\""));
                     format!(
-                        "{},{},{},{},{},{},{},{}\n",
+                        "{},{},{},{},{},{},{},{}",
                         field(&meta.id.0.to_string()),
                         field(&name),
                         timestamp,
@@ -2318,10 +2586,11 @@ fn export_file(
             };
             writer
                 .write_all(line.as_bytes())
+                .and_then(|()| writer.write_all(b"\n"))
                 .map_err(|_| CoreError::Export)?;
             stats.bytes = stats
                 .bytes
-                .checked_add(line.len() as u64)
+                .checked_add(line.len() as u64 + 1)
                 .ok_or(CoreError::Export)?;
             stats.messages = stats.messages.checked_add(1).ok_or(CoreError::Export)?;
             cursor = Some(HistoryCursor {
@@ -2332,4 +2601,73 @@ fn export_file(
     }
     writer.flush().map_err(|_| CoreError::Export)?;
     Ok(stats)
+}
+
+#[derive(serde::Serialize)]
+struct JsonlRecord<'a> {
+    id: uuid::Uuid,
+    topic: &'a str,
+    received_at_ns: String,
+    qos: u8,
+    retain: bool,
+    dup: bool,
+    payload_len: u64,
+    #[serde(flatten)]
+    payload: JsonlPayload<'a>,
+    properties: &'a Option<domain::PublishProperties>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "payload_encoding", rename_all = "lowercase")]
+enum JsonlPayload<'a> {
+    Utf8 { payload: &'a str },
+    Base64 { payload_base64: String },
+}
+
+impl<'a> JsonlPayload<'a> {
+    fn from_bytes(bytes: &'a [u8]) -> Self {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        // Preserve the original text, including JSON formatting. Binary bytes
+        // such as NUL can be valid UTF-8, so allow only normal text whitespace.
+        match std::str::from_utf8(bytes) {
+            Ok(payload)
+                if !payload
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n')) =>
+            {
+                Self::Utf8 { payload }
+            }
+            _ => Self::Base64 {
+                payload_base64: STANDARD.encode(bytes),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topic_preview_cache_is_bounded_and_scoped_to_the_archived_message() {
+        let mut cache = TopicPreviews::default();
+        let connection = ConnectionId::new();
+        let unrelated = ConnectionId::new();
+        let old = MessageId::new();
+        let shared = MessageId::new();
+        cache.insert((connection, old), "old".into());
+        cache.insert((unrelated, old), "unrelated".into());
+        assert_eq!(cache.get(connection, shared), None);
+        cache.insert((connection, shared), "current".into());
+        for _ in 0..TopicPreviews::CAPACITY - 2 {
+            cache.insert((connection, MessageId::new()), "recent".into());
+        }
+        assert_eq!(cache.values.len(), TopicPreviews::CAPACITY);
+        assert_eq!(cache.get(connection, old), None);
+        assert_eq!(cache.get(connection, shared), Some("current"));
+
+        cache.clear_connection(connection);
+        assert_eq!(cache.get(connection, shared), None);
+        assert_eq!(cache.get(unrelated, old), Some("unrelated"));
+    }
 }

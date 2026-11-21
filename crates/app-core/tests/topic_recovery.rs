@@ -33,6 +33,175 @@ fn temp_path() -> PathBuf {
 }
 
 #[tokio::test]
+async fn jsonl_export_preserves_readable_text_and_binary_in_the_same_file() {
+    use app_core::ExportFormat;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::time::Duration;
+
+    let path = temp_path();
+    std::fs::create_dir(&path).unwrap();
+    let connection = profile();
+    let topic = TopicName::new("export/readings").unwrap();
+    let fixtures: &[(&[u8], &str)] = &[
+        ("  café 温度\t21 °C\r\nsecond \"line\"\n".as_bytes(), "utf8"),
+        (
+            b" {\n  \"temperature\": 21.5, \"sensor\": \"north\"\n}\n",
+            "utf8",
+        ),
+        (b"", "utf8"),
+        (b"\0\x01ASCII", "base64"),
+        (b"\xff\x80mixed", "base64"),
+    ];
+    let properties = domain::PublishProperties {
+        content_type: Some("application/octet-stream".into()),
+        ..Default::default()
+    };
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let records: Vec<_> = fixtures
+        .iter()
+        .enumerate()
+        .map(|(index, &(payload, _))| ArchiveRecord {
+            topic: topic.clone(),
+            payload: Bytes::from_static(payload),
+            meta: MessageMeta {
+                id: MessageId::new(),
+                connection_id: connection.id,
+                topic_id: TopicId(1),
+                received_at: base + Duration::from_secs(index as u64),
+                qos: QoS::AtLeastOnce,
+                retain: true,
+                duplicate: false,
+                payload_len: payload.len() as u64,
+                properties: Some(properties.clone()),
+                payload_state: PayloadState::PendingArchive,
+            },
+        })
+        .collect();
+    Repository::open(path.join("history.sqlite"))
+        .unwrap()
+        .append_batch(&records)
+        .unwrap();
+
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let topic_id = core.topic_id(connection.id, topic).await.unwrap();
+    let destination = path.join("messages.jsonl");
+    let stats = core
+        .export_messages(
+            connection.id,
+            Some(topic_id),
+            destination.clone(),
+            ExportFormat::Jsonl,
+        )
+        .await
+        .unwrap();
+    let content = std::fs::read_to_string(destination).unwrap();
+    assert_eq!(stats.messages, fixtures.len() as u64);
+    assert_eq!(stats.bytes, content.len() as u64);
+    assert!(content.ends_with('\n'));
+    assert_eq!(content.lines().count(), fixtures.len());
+    assert!(content.contains("café 温度"));
+    for (line, (&(original, encoding), record)) in
+        content.lines().zip(fixtures.iter().zip(&records).rev())
+    {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["id"], record.meta.id.0.to_string());
+        assert_eq!(row["topic"], record.topic.as_str());
+        assert_eq!(row["payload_len"], original.len());
+        assert_eq!(row["qos"], 1);
+        assert_eq!(row["retain"], true);
+        assert_eq!(row["dup"], false);
+        assert_eq!(
+            row["properties"],
+            serde_json::to_value(&properties).unwrap()
+        );
+        assert_eq!(row["payload_encoding"], encoding);
+        if encoding == "utf8" {
+            assert_eq!(row["payload"].as_str().unwrap().as_bytes(), original);
+            assert!(row.get("payload_base64").is_none());
+        } else {
+            assert_eq!(
+                STANDARD
+                    .decode(row["payload_base64"].as_str().unwrap())
+                    .unwrap(),
+                original
+            );
+            assert!(row.get("payload").is_none());
+        }
+    }
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn windows_merge_disjoint_edits_and_reject_stale_writes_after_reopen() {
+    use app_core::{CoreError, ThemeMode};
+    let path = temp_path();
+    let owner = CoreHandle::open(path.clone()).unwrap();
+    assert!(matches!(
+        CoreHandle::open(path.join(".")),
+        Err(CoreError::DirectoryInUse)
+    ));
+    let a = owner.for_window();
+    let b = owner.for_window();
+    let base = a.settings().await.unwrap();
+    let mut activity = base.clone();
+    activity.show_activity = false;
+    a.save_preferences(base.clone(), activity).await.unwrap();
+    let mut preview = base.clone();
+    preview.quick_preview = true;
+    let merged = b.save_preferences(base, preview).await.unwrap();
+    assert!(!merged.show_activity && merged.quick_preview);
+    let mut dark = merged.clone();
+    dark.theme = ThemeMode::Dark;
+    let mut light = merged.clone();
+    light.theme = ThemeMode::Light;
+    let expected = b.save_preferences(merged.clone(), dark).await.unwrap();
+    assert!(matches!(
+        a.save_preferences(merged, light).await,
+        Err(CoreError::PreferenceConflict)
+    ));
+    let original = profile();
+    let id = original.id;
+    a.upsert_profile_with_password(original.clone(), None)
+        .await
+        .unwrap();
+    let mut edited = original.clone();
+    edited.name = "First window".into();
+    let saved = a
+        .save_profile_edit(edited.clone(), None, Some(original.clone()), vec![], vec![])
+        .await
+        .unwrap();
+    assert!(matches!(
+        b.save_profile_edit(original.clone(), None, Some(original), vec![], vec![])
+            .await,
+        Err(CoreError::ProfileConflict)
+    ));
+    let filter = domain::Subscription {
+        filter: domain::TopicFilter::new("#").unwrap(),
+        qos: QoS::AtMostOnce,
+    };
+    edited.name = "Must not persist".into();
+    assert!(
+        b.save_profile_edit(
+            edited,
+            None,
+            Some(saved.clone()),
+            vec![],
+            vec![filter.clone(), filter]
+        )
+        .await
+        .is_err()
+    );
+    owner.shutdown().await.unwrap();
+    let reopened = CoreHandle::open(path.clone()).unwrap();
+    assert_eq!(reopened.settings().await.unwrap(), expected);
+    assert_eq!(reopened.profiles().await.unwrap(), [saved]);
+    assert!(reopened.subscriptions(id).await.unwrap().is_empty());
+    reopened.shutdown().await.unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
 async fn restored_tree_applies_preferences_and_preserves_manual_collapse() {
     let path = temp_path();
     std::fs::create_dir_all(&path).unwrap();
@@ -244,6 +413,15 @@ async fn filtered_tree_keeps_shared_ancestors_and_searches_only_latest_text() {
         ]
     );
     let parent = found.rows[2].id;
+    let other_window = core.for_window();
+    assert!(
+        other_window
+            .topic_window(connection.id, String::new(), 0)
+            .await
+            .unwrap()
+            .total
+            > 0
+    );
     let toggle =
         || core.expand_filtered_topic_rows_at(connection.id, parent, None, 0, "L1p".into());
     assert_eq!(toggle().await.unwrap().total, 3);
@@ -313,12 +491,32 @@ async fn tree_expansion_returns_only_open_levels_and_counts_topics_with_values()
         ("site", 0, false)
     );
     assert_eq!((site.subtopics, site.subtree_messages), (2, 5));
+    // Both windows initially show a closed branch. Their row clicks must each
+    // open it, even if the other window clicked before the next snapshot.
+    let other = core.for_window();
+    let before = other
+        .topic_window(connection.id, String::new(), 0)
+        .await
+        .unwrap();
+    assert!(!before.rows[0].expanded);
     let expanded = core
         .expand_topic_rows(connection.id, site.id, None)
         .await
         .unwrap();
     assert_eq!(expanded.rows.len(), 2);
     assert!(expanded.rows[0].expanded);
+    let second_click = other
+        .expand_topic_rows(connection.id, site.id, None)
+        .await
+        .unwrap();
+    assert!(
+        second_click.rows[0].expanded,
+        "the second window must open its own branch"
+    );
+    other
+        .expand_topic(connection.id, site.id, false)
+        .await
+        .unwrap();
     let area = &expanded.rows[1];
     assert_eq!(
         (area.name.as_str(), area.depth, area.expanded),
@@ -330,6 +528,21 @@ async fn tree_expansion_returns_only_open_levels_and_counts_topics_with_values()
         .await
         .unwrap();
     assert_eq!(deep.rows.len(), 4);
+    assert_eq!(
+        other
+            .snapshot(Some(connection.id), None, String::new())
+            .await
+            .unwrap()
+            .topic_total,
+        1
+    );
+    assert_eq!(
+        core.snapshot(Some(connection.id), None, String::new())
+            .await
+            .unwrap()
+            .topic_total,
+        4
+    );
     let collapsed = core
         .expand_topic_rows(connection.id, site.id, None)
         .await

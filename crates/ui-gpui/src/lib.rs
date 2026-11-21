@@ -8,6 +8,7 @@ mod chart_workspace;
 mod connection_ui;
 mod history_ui;
 mod menu_ui;
+pub use menu_ui::NewWindow;
 mod publish_payload;
 mod settings_ui;
 mod sidebar_ui;
@@ -74,6 +75,7 @@ fn display_time(value: std::time::SystemTime, format: app_core::config::TimeForm
 
 #[derive(Clone)]
 struct PublishedEntry {
+    id: MessageId,
     connection: ConnectionId,
     topic: String,
     bytes: usize,
@@ -82,6 +84,27 @@ struct PublishedEntry {
     input: Option<String>,
     properties: String,
     mode: PayloadInputMode,
+    outcome: Option<app_core::PublishOutcome>,
+}
+
+impl PublishedEntry {
+    fn status(&self) -> String {
+        use app_core::PublishOutcome;
+        match self.outcome {
+            None if self.qos == QoS::AtMostOnce => "Queued for sending".into(),
+            None => "Waiting for broker acknowledgement".into(),
+            Some(PublishOutcome::Sent) => "Sent (QoS 0 has no acknowledgement)".into(),
+            Some(PublishOutcome::Acknowledged) => "Broker acknowledged".into(),
+            Some(PublishOutcome::NoMatchingSubscribers) => {
+                "Broker accepted (no matching subscribers)".into()
+            }
+            Some(PublishOutcome::BrokerRejected(reason)) => {
+                format!("Broker rejected (MQTT 5 code 0x{reason:02X})")
+            }
+            Some(PublishOutcome::Unconfirmed) => "Publish outcome unknown".into(),
+            Some(PublishOutcome::TimedOut) => "Confirmation timed out (outcome unknown)".into(),
+        }
+    }
 }
 
 fn parse_properties(text: &str) -> Result<Option<PublishProperties>, String> {
@@ -223,6 +246,8 @@ pub struct Explorer {
     editing: bool,
     open_connections_on_start: bool,
     edit_id: Option<ConnectionId>,
+    original_profile: Option<ConnectionProfile>,
+    original_filters: Vec<domain::Subscription>,
     editor_generation: u64,
     editor_page: u8,
     connect_after_save: bool,
@@ -321,7 +346,13 @@ impl Explorer {
         };
         let history = history_ui::HistoryView::new(cx);
         let fields = Fields::new(window, cx);
-        accessibility_ui::init(cx);
+        struct ShortcutsInstalled;
+        impl Global for ShortcutsInstalled {}
+        if !cx.has_global::<ShortcutsInstalled>() {
+            accessibility_ui::init(cx);
+            menu_ui::init(cx);
+            cx.set_global(ShortcutsInstalled);
+        }
         let workspace_focus = cx.focus_handle();
         workspace_focus.focus(window, cx);
         let chart_workspace = cx.new(|cx| chart_workspace::ChartWorkspace::new(core.clone(), cx));
@@ -341,7 +372,7 @@ impl Explorer {
         });
         fields.payload.update(cx, syntax_ui::install_highlighter);
         fields.preview.update(cx, syntax_ui::install_highlighter);
-        let app_menu = menu_ui::init(cx);
+        let app_menu = cx.new(|_| menu_ui::ExplorerMenuBar::default());
         let subscription_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter saved subscriptions"));
         let search_subscription = cx.subscribe(&subscription_search, |_, _, event, cx| {
@@ -419,52 +450,6 @@ impl Explorer {
         }
         // One coalesced poll is in flight at a time. The revision rejects
         // results from an older connection, topic, or search selection.
-        if let Some(settings_core) = core.clone() {
-            cx.spawn(async move |view, cx| {
-                let result = settings_core.settings().await;
-                let _ = view.update(cx, |this, cx| {
-                    match result {
-                        Ok(settings) => {
-                            let theme = settings.theme;
-                            this.persisted_settings = Some(settings.clone());
-                            this.settings = Some(settings);
-                            let charts = this
-                                .settings
-                                .as_ref()
-                                .map(|s| s.saved_charts.clone())
-                                .unwrap_or_default();
-                            this.chart_workspace
-                                .update(cx, |workspace, cx| workspace.set_charts(charts, cx));
-                            this.restore_chart_panel(cx);
-                            match theme {
-                                app_core::config::ThemeMode::Light => {
-                                    gpui_kit::component::theme::Theme::change(
-                                        gpui_kit::component::theme::ThemeMode::Light,
-                                        None,
-                                        cx,
-                                    )
-                                }
-                                app_core::config::ThemeMode::Dark => {
-                                    gpui_kit::component::theme::Theme::change(
-                                        gpui_kit::component::theme::ThemeMode::Dark,
-                                        None,
-                                        cx,
-                                    )
-                                }
-                                app_core::config::ThemeMode::System => {
-                                    gpui_kit::component::theme::Theme::sync_system_appearance(
-                                        None, cx,
-                                    )
-                                }
-                            }
-                        }
-                        Err(error) => this.error = Some(error.to_string()),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
         let poll = cx.spawn_in(window, async move |weak, cx| {
             loop {
                 let query = weak.update(cx, |view, _| {
@@ -476,12 +461,21 @@ impl Explorer {
                             view.search.clone(),
                             view.revision,
                             view.tree_revision,
+                            view.preferences_revision,
                             view.snapshot.as_ref().map_or(0, |s| s.topic_start),
                         )
                     })
                 });
-                let Ok(Some((core, connection, topic, search, revision, tree_revision, start))) =
-                    query
+                let Ok(Some((
+                    core,
+                    connection,
+                    topic,
+                    search,
+                    revision,
+                    tree_revision,
+                    preferences_revision,
+                    start,
+                ))) = query
                 else {
                     break;
                 };
@@ -503,7 +497,7 @@ impl Explorer {
                                     snapshot.topics_truncated = current.topics_truncated;
                                     snapshot.searching_values = current.searching_values;
                                 }
-                                view.apply_snapshot(snapshot, window, cx);
+                                view.apply_snapshot(snapshot, preferences_revision, window, cx);
                             }
                             Err(error) => {
                                 view.error = Some(error.to_string());
@@ -539,6 +533,8 @@ impl Explorer {
             subscription_search,
             editing: false,
             edit_id: None,
+            original_profile: None,
+            original_filters: Vec::new(),
             editor_generation: 0,
             editor_page: 0,
             connect_after_save: false,
@@ -626,7 +622,44 @@ impl Explorer {
             _poll: poll,
         }
     }
-    fn apply_snapshot(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_snapshot(
+        &mut self,
+        snapshot: Snapshot,
+        preferences_revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.preferences_pending
+            && preferences_revision == self.preferences_revision
+            && self.persisted_settings.as_ref() != Some(&snapshot.preferences)
+        {
+            let first = self.settings.is_none();
+            if self.settings_open
+                && let Some(old) = &self.settings
+            {
+                for (field, before, after) in [
+                    (
+                        &self.fields.hot_limit,
+                        old.hot_bytes,
+                        snapshot.preferences.hot_bytes,
+                    ),
+                    (
+                        &self.fields.archive_limit,
+                        old.archive_bytes,
+                        snapshot.preferences.archive_bytes,
+                    ),
+                ] {
+                    if before != after {
+                        field.update(cx, |s, cx| s.set_value(after.to_string(), window, cx));
+                        self.notice = "Storage limits were updated in another window".into();
+                    }
+                }
+            }
+            self.accept_preferences((*snapshot.preferences).clone(), cx);
+            if first {
+                self.restore_chart_panel(cx);
+            }
+        }
         if let Some(id) = self.connecting_profile
             && let Some(connection) = snapshot.connections.iter().find(|c| c.id == id)
         {
@@ -667,7 +700,21 @@ impl Explorer {
         // Opening on every disconnected snapshot would prevent offline
         // browsing after Escape. The toolbar handles explicit disconnects.
         if self.open_connections_on_start {
-            self.open_connection_editor(window, cx);
+            let live = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| {
+                    s.connections
+                        .iter()
+                        .find(|session| session.state != session_manager::State::Stopped)
+                })
+                .map(|session| session.id);
+            if let Some(id) = live {
+                self.open_connections_on_start = false;
+                self.select_connection(id, window, cx);
+            } else {
+                self.open_connection_editor(window, cx);
+            }
         }
         cx.notify();
     }
@@ -728,28 +775,56 @@ impl Explorer {
     }
     fn publish_action(
         &mut self,
-        future: impl std::future::Future<Output = Result<(), app_core::CoreError>> + 'static,
+        future: impl std::future::Future<Output = Result<app_core::PublishReceipt, app_core::CoreError>>
+        + 'static,
         entry: PublishedEntry,
         cx: &mut Context<Self>,
     ) {
-        let generation = *self.publish_generation.get(&entry.connection).unwrap_or(&0);
+        let connection = entry.connection;
+        let id = entry.id;
+        let generation = *self.publish_generation.get(&connection).unwrap_or(&0);
         cx.spawn(async move |view, cx| {
             let result = future.await;
-            let _ = view.update(cx, |this, cx| {
+            let Ok(Some(receipt)) = view.update(cx, |this, cx| {
                 // A delete invalidates pending publishes for that profile.
-                if *this.publish_generation.get(&entry.connection).unwrap_or(&0) != generation {
-                    return;
+                if *this.publish_generation.get(&connection).unwrap_or(&0) != generation {
+                    return None;
                 }
-                match result {
-                    Ok(()) => {
-                        // Retain only a small bounded composer history. The
-                        // broker may still reject or drop a queued publish.
+                let receipt = match result {
+                    Ok(receipt) => {
+                        if this.selected_connection == Some(connection) {
+                            this.notice = entry.status();
+                            this.error = None;
+                        }
                         this.published.insert(0, entry);
                         this.published.truncate(MAX_PUBLISH_HISTORY);
-                        this.notice = "Publish queued".into();
-                        this.error = None;
+                        Some(receipt)
                     }
-                    Err(error) => this.error = Some(error.to_string()),
+                    Err(error) => {
+                        if this.selected_connection == Some(connection) {
+                            this.error = Some(error.to_string());
+                        }
+                        None
+                    }
+                };
+                cx.notify();
+                receipt
+            }) else {
+                return;
+            };
+
+            let outcome = receipt.wait().await;
+            let _ = view.update(cx, |this, cx| {
+                let Some(index) = this.published.iter().position(|entry| entry.id == id) else {
+                    return;
+                };
+                let entry = &mut this.published[index];
+                let update_notice = index == 0
+                    && this.selected_connection == Some(connection)
+                    && this.notice == entry.status();
+                entry.outcome = Some(outcome);
+                if update_notice {
+                    this.notice = entry.status();
                 }
                 cx.notify();
             });
@@ -802,6 +877,7 @@ impl Explorer {
                     let qos = self.qos;
                     let retain = self.retain;
                     let entry = PublishedEntry {
+                        id: MessageId::new(),
                         connection: id,
                         topic: topic.as_str().to_owned(),
                         bytes: payload.len(),
@@ -810,13 +886,12 @@ impl Explorer {
                         input: (input.len() <= MAX_HISTORY_INPUT_BYTES).then_some(input),
                         properties: properties_text,
                         mode: self.payload_mode,
+                        outcome: None,
                     };
                     self.publish_action(
                         async move {
-                            core.publish_with_properties(
-                                id, topic, payload, qos, retain, properties,
-                            )
-                            .await
+                            core.publish_tracked(id, topic, payload, qos, retain, properties)
+                                .await
                         },
                         entry,
                         cx,
@@ -1396,33 +1471,64 @@ impl Explorer {
         self.apply_preference_theme(cx);
         self.flush_preferences(cx);
     }
+    fn accept_preferences(&mut self, settings: app_core::AppSettings, cx: &mut Context<Self>) {
+        let theme_changed = self.settings.as_ref().map(|s| s.theme) != Some(settings.theme);
+        self.chart_workspace.update(cx, |workspace, cx| {
+            workspace.set_charts(settings.saved_charts.clone(), cx)
+        });
+        self.persisted_settings = Some(settings.clone());
+        self.settings = Some(settings);
+        if theme_changed {
+            self.apply_preference_theme(cx);
+        }
+    }
     fn flush_preferences(&mut self, cx: &mut Context<Self>) {
         // Only one write may be outstanding. Later changes coalesce into the
         // latest desired settings, so an older async task cannot overwrite them.
         if self.preferences_pending {
             return;
         }
-        let (Some(core), Some(committed)) = (self.core.clone(), self.settings.clone()) else {
+        let (Some(core), Some(edited), Some(base)) = (
+            self.core.clone(),
+            self.settings.clone(),
+            self.persisted_settings.clone(),
+        ) else {
             return;
         };
         self.preferences_pending = true;
         let revision = self.preferences_revision;
         cx.spawn(async move |view, cx| {
-            let result = core.set_settings(committed.clone()).await;
+            let result = core.save_preferences(base, edited.clone()).await;
             let _ = view.update(cx, |this, cx| {
                 this.preferences_pending = false;
                 let superseded = this.preferences_revision != revision;
+                this.preferences_revision = this.preferences_revision.wrapping_add(1);
                 match result {
-                    Ok(()) => {
-                        let mut committed = committed;
+                    Ok(mut committed) => {
                         // Profile deletion also removes its saved charts. A write
                         // that completed just before deletion must not restore them
                         // into the UI's rollback baseline.
                         committed.saved_charts.retain(|chart| {
                             !this.deleted_connections.contains(&chart.connection_id)
                         });
-                        this.persisted_settings = Some(committed);
-                        if !superseded {
+                        if superseded {
+                            // Replay only edits made locally during this write on the new baseline.
+                            if let Some(next) = this
+                                .settings
+                                .as_ref()
+                                .and_then(|next| committed.merge_preferences(&edited, next))
+                            {
+                                this.settings = Some(next);
+                                this.persisted_settings = Some(committed);
+                            } else {
+                                this.accept_preferences(committed, cx);
+                                this.error =
+                                    Some(app_core::CoreError::PreferenceConflict.to_string());
+                                cx.notify();
+                                return;
+                            }
+                        } else {
+                            this.accept_preferences(committed, cx);
                             this.error = None;
                             this.notice = "Preferences saved".into();
                             this.storage_settings_open = false;
@@ -1506,10 +1612,7 @@ impl Explorer {
             }
         };
         let id = self.edit_id.unwrap_or_default();
-        let old = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.profiles.iter().find(|p| p.id == id));
+        let old = self.original_profile.as_ref();
         let path = |state: &Entity<InputState>| {
             let value = state.read(cx).value().trim().to_owned();
             (!value.is_empty()).then(|| std::path::PathBuf::from(value))
@@ -1627,31 +1730,39 @@ impl Explorer {
         self.editor_saving = true;
         self.modal_focus.focus(window, cx);
         let subscriptions = self.editor_subscriptions.clone();
+        let original = self.original_profile.clone();
+        let original_filters = self.original_filters.clone();
         cx.spawn_in(window, async move |view, cx| {
-            let mut result = core
-                .upsert_profile_with_password(profile, (!password.is_empty()).then_some(password))
+            let saved = core
+                .save_profile_edit(
+                    profile,
+                    (!password.is_empty()).then_some(password),
+                    original,
+                    original_filters,
+                    subscriptions.clone(),
+                )
                 .await;
-            if result.is_ok() {
-                result = core.replace_subscriptions(id, subscriptions).await;
-            }
-            if result.is_ok() && connect_after_save {
-                // Reconnect with the saved transport and desired filters even
-                // if an older session for this profile is still running.
-                result = match core.disconnect(id).await {
-                    Err(app_core::CoreError::NotFound) => Ok(()),
-                    other => other,
-                };
-                if result.is_ok() {
-                    result = core.connect(id).await;
-                }
-            }
+            let connect = if saved.is_ok() && connect_after_save {
+                core.connect(id).await
+            } else {
+                Ok(())
+            };
             let _ = view.update_in(cx, |this, window, cx| {
                 if this.editor_generation != editor_generation || this.edit_id != Some(id) {
                     return;
                 }
                 this.editor_saving = false;
-                match result {
-                    Ok(()) => {
+                match saved {
+                    Ok(profile) => {
+                        this.original_profile = Some(profile);
+                        let mut filters = subscriptions;
+                        filters.sort_by(|a, b| a.filter.as_str().cmp(b.filter.as_str()));
+                        this.original_filters = filters;
+                        if let Err(error) = connect {
+                            this.error = Some(error.to_string());
+                            cx.notify();
+                            return;
+                        }
                         if this.selected_connection != Some(id) {
                             this.select_connection(id, window, cx);
                         }
@@ -1726,6 +1837,8 @@ impl Explorer {
                 .cloned()
         });
         self.edit_id = profile.as_ref().map(|p| p.id);
+        self.original_profile = profile.clone();
+        self.original_filters.clear();
         self.editor_subscriptions.clear();
         self.editor_subscriptions_loaded = self.edit_id.is_none();
         if let (Some(core), Some(id)) = (self.core.clone(), self.edit_id) {
@@ -1738,6 +1851,7 @@ impl Explorer {
                     }
                     match result {
                         Ok(filters) => {
+                            this.original_filters = filters.clone();
                             this.editor_subscriptions = filters;
                             this.editor_subscriptions_loaded = true;
                         }
@@ -2049,8 +2163,9 @@ impl Render for Explorer {
                         {
                         let view = cx.entity().clone();
                         move |range, window, cx| {
-                            view.update(cx, |_, cx| {
+                            view.update(cx, |this, cx| {
                             let accessible = window.is_a11y_active();
+                            let tree_focused = this.tree_focus.is_focused(window);
                             let row_height = ui_px(20., cx);
                             let now = std::time::SystemTime::now();
                             range
@@ -2082,7 +2197,13 @@ impl Render for Explorer {
                                         .role(Role::TreeItem)
                                         .aria_selected(active)
                                         .aria_level(topic.depth+2)
-                                        .when(active,|d|d.aria_active_descendant())
+                                        // Only the focused tree owns the active descendant.
+                                        // History has its own list focus, so announcing both
+                                        // selected rows in one frame makes GPUI report a
+                                        // competing active-descendant warning.
+                                        .when(active && tree_focused, |d| {
+                                            d.aria_active_descendant()
+                                        })
                                         .when(topic.has_children,|d|d.aria_expanded(topic.expanded))
                                         .when(accessible, |row| row.aria_label(format!(
                                             "{}: {} messages, {} messages in subtree",
