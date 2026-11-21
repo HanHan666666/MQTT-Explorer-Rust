@@ -316,6 +316,8 @@ pub struct Explorer {
     detail_scroll: ScrollHandle,
     value_comparison: value_diff::ValueComparison,
     list_scroll: UniformListScrollHandle,
+    wheel_motion: Option<topic_viewport::WheelMotion>,
+    wheel_frame_pending: bool,
     history: history_ui::HistoryView,
     fields: Fields,
     _subscriptions: Vec<Subscription>,
@@ -632,6 +634,8 @@ impl Explorer {
             detail_scroll: ScrollHandle::new(),
             value_comparison: value_diff::ValueComparison::new(cx),
             list_scroll: UniformListScrollHandle::new(),
+            wheel_motion: None,
+            wheel_frame_pending: false,
             history,
             fields,
             _subscriptions: subscriptions,
@@ -2184,6 +2188,7 @@ impl Render for Explorer {
             .aria_description("Use Up and Down to select topics, Right to expand or enter a branch, Left to collapse or select its parent, and Home or End to jump. Tab leaves the tree.")
             .aria_keyshortcuts("Control+L")
             .track_focus(&self.tree_focus)
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.wheel_motion = None))
             .tab_stop(true)
             .on_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|{
                 if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt && !event.keystroke.modifiers.platform
@@ -2238,14 +2243,18 @@ impl Render for Explorer {
                         topic_total,
                         {
                         let view = cx.entity().clone();
-                        move |range, _, cx| {
+                        move |range, window, cx| {
                             view.update(cx, |_, cx| {
+                            let accessible = window.is_a11y_active();
+                            let row_height = ui_px(20., cx);
+                            let now = std::time::SystemTime::now();
                             range
                                 .map(|i| {
+                                    let row = div().h(row_height).on_scroll(cx.listener(Self::topic_wheel));
                                     let Some(topic) = i.checked_sub(topic_start).and_then(|i| topics.get(i)) else {
                                         // Preserve geometry during a fast thumb jump. The viewport
                                         // schedules a bounded worker read after this frame.
-                                        return div().h(ui_px(20., cx)).into_any_element();
+                                        return row.into_any_element();
                                     };
                                     let id = topic.id;
                                     let label = if topic.name.is_empty() {
@@ -2257,17 +2266,14 @@ impl Render for Explorer {
                                     };
                                     let has_children=topic.has_children;
                                     let expanded=topic.expanded;
-                                    let focus_view=cx.weak_entity();
-                                    let expand_view=cx.weak_entity();
-                                    let collapse_view=cx.weak_entity();
                                     let active = Some(id) == selected_topic;
                                     let recently_updated = show_activity
                                         && topic.last_received_at.is_some_and(|at| {
-                                            at.elapsed().is_ok_and(|elapsed| {
+                                            now.duration_since(at).is_ok_and(|elapsed| {
                                                 elapsed < Duration::from_millis(600)
                                             })
                                         });
-                                    div()
+                                    row
                                         .id(("topic", id.0))
                                         .font_family(if cfg!(target_os = "windows") {
                                             "Segoe UI"
@@ -2279,7 +2285,7 @@ impl Render for Explorer {
                                         .aria_level(topic.depth+2)
                                         .when(active,|d|d.aria_active_descendant())
                                         .when(topic.has_children,|d|d.aria_expanded(topic.expanded))
-                                        .aria_label(format!(
+                                        .when(accessible, |row| row.aria_label(format!(
                                             "{}: {} messages, {} messages in subtree",
                                             if topic.name.is_empty() {
                                                 "(empty level)"
@@ -2287,8 +2293,7 @@ impl Render for Explorer {
                                                 &topic.name
                                             },
                                             topic.count, topic.subtree_messages
-                                        ))
-                                        .h(ui_px(20., cx))
+                                        )))
                                         .w_full()
                                         .pl(ui_px(4. + (topic.depth.min(32) as f32 * 14.), cx))
                                         .pr_2()
@@ -2307,20 +2312,24 @@ impl Render for Explorer {
                                             // from its entire row, including its inline metadata.
                                             if has_children {this.change_topic_expansion(id,None,cx);}
                                         }))
-                                        .on_a11y_action(AccessibleAction::Focus,move|_,window,cx|{
+                                        .when(accessible, |row| {
+                                            let focus_view=cx.weak_entity();
+                                            let expand_view=cx.weak_entity();
+                                            let collapse_view=cx.weak_entity();
+                                            row.on_a11y_action(AccessibleAction::Focus,move|_,window,cx|{
                                             let _=focus_view.update(cx,|this,cx|{this.tree_focus.focus(window,cx);this.select_topic(id,window,cx);});
                                         })
                                         .when(topic.has_children,|d|d
                                             .on_a11y_action(AccessibleAction::Expand,move|_,_,cx|{let _=expand_view.update(cx,|this,cx|this.set_topic_expanded(id,true,cx));})
                                             .on_a11y_action(AccessibleAction::Collapse,move|_,_,cx|{let _=collapse_view.update(cx,|this,cx|this.set_topic_expanded(id,false,cx));}))
-                                        .on_hover(cx.listener(move |this, hovered, window, cx| {
+                                        })
+                                        .when(quick_preview, |row| row.on_hover(cx.listener(move |this, hovered, window, cx| {
                                             if *hovered
-                                                && quick_preview
                                                 && this.selected_topic != Some(id)
                                             {
                                                 this.select_topic(id, window, cx);
                                             }
-                                        }))
+                                        })))
                                         .child(
                                             div()
                                                 .flex()

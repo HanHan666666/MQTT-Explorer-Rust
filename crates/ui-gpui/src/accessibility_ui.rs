@@ -143,6 +143,7 @@ impl Explorer {
     }
 
     pub(super) fn tree_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.wheel_motion = None;
         if self.tree_collapsed {
             if matches!(key, "right" | "enter" | "space" | "down" | "home" | "end") {
                 self.tree_collapsed = false;

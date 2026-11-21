@@ -1,13 +1,49 @@
 //! Viewport-sized topic reads keep scrolling independent of the live poll.
-use std::ops::Range;
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use app_core::{TOPIC_WINDOW_SIZE, TopicRows};
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, IntoElement as _, Pixels, Point, ScrollStrategy,
-    UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div,
+    AnyElement, App, Bounds, Context, IntoElement as _, Pixels, Point, ScrollDelta, ScrollEvent,
+    ScrollStrategy, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div, px,
 };
 
 use super::Explorer;
+
+#[derive(Clone, Copy)]
+pub(super) struct WheelMotion {
+    start: f32,
+    target: f32,
+    last: f32,
+    since: Instant,
+}
+
+impl WheelMotion {
+    fn retarget(
+        previous: Option<Self>,
+        current: f32,
+        delta: f32,
+        limit: f32,
+        now: Instant,
+    ) -> Self {
+        let base = previous
+            .filter(|motion| motion.last == current && (motion.target - current) * delta > 0.)
+            .map_or(current, |motion| motion.target);
+        Self {
+            start: current,
+            target: (base + delta).clamp(-limit, 0.),
+            last: current,
+            since: now,
+        }
+    }
+
+    fn sample(&self, now: Instant) -> f32 {
+        let remaining = (1. - now.duration_since(self.since).as_secs_f32() / 0.10).clamp(0., 1.);
+        self.target + (self.start - self.target) * remaining.powi(3)
+    }
+}
 
 pub(super) struct TopicViewport(pub(super) WeakEntity<Explorer>);
 
@@ -52,6 +88,67 @@ fn window_start(visible: &Range<usize>, total: usize) -> usize {
 }
 
 impl Explorer {
+    pub(super) fn topic_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(event.delta, ScrollDelta::Lines(lines) if lines.y != 0. && lines.x == 0.)
+            || cx.reduce_motion()
+        {
+            self.wheel_motion = None;
+            return;
+        }
+        let handle = &self.list_scroll.0.borrow().base_handle;
+        let current = f32::from(handle.offset().y);
+        let motion = WheelMotion::retarget(
+            self.wheel_motion,
+            current,
+            f32::from(event.delta.pixel_delta(window.line_height()).y),
+            f32::from(handle.max_offset().y),
+            Instant::now(),
+        );
+        self.wheel_motion = (motion.target != current).then_some(motion);
+        if self.wheel_motion.is_some() {
+            cx.stop_propagation();
+            if !self.wheel_frame_pending {
+                self.wheel_frame_pending = true;
+                cx.on_next_frame(window, Self::advance_topic_wheel);
+            }
+        }
+    }
+
+    fn advance_topic_wheel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wheel_frame_pending = false;
+        let Some(mut motion) = self.wheel_motion.take() else {
+            return;
+        };
+        let scroll = self.list_scroll.0.borrow();
+        let handle = &scroll.base_handle;
+        let mut offset = handle.offset();
+        if f32::from(offset.y) != motion.last
+            || scroll.deferred_scroll_to_item.is_some()
+            || self.tree_collapsed
+            || self.editing
+        {
+            return;
+        }
+        motion.target = motion.target.clamp(-f32::from(handle.max_offset().y), 0.);
+        motion.last = if cx.reduce_motion() {
+            motion.target
+        } else {
+            motion.sample(Instant::now())
+        };
+        offset.y = px(motion.last);
+        handle.set_offset(offset);
+        cx.notify();
+        if motion.last != motion.target {
+            self.wheel_motion = Some(motion);
+            self.wheel_frame_pending = true;
+            cx.on_next_frame(window, Self::advance_topic_wheel);
+        }
+    }
     fn topic_window_needed(&self, visible: &Range<usize>) -> Option<usize> {
         const PREFETCH: usize = 32;
         let snapshot = self.snapshot.as_ref()?;
@@ -71,6 +168,7 @@ impl Explorer {
     }
 
     pub(super) fn reset_topic_viewport(&mut self) {
+        self.wheel_motion = None;
         self.tree_generation = self.tree_generation.wrapping_add(1);
         self.tree_expanding = false;
         self.tree_window_pending = false;
@@ -190,5 +288,42 @@ impl Explorer {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_distance_is_preserved_independently_of_frame_rate() {
+        let now = Instant::now();
+        let motion = WheelMotion::retarget(None, -10., -60., 1000., now);
+        for step in [8, 16, 25] {
+            let mut previous = motion.start;
+            for ms in (step..=125).step_by(step as usize) {
+                let next = motion.sample(now + Duration::from_millis(ms));
+                assert!(next <= previous && next >= -70.);
+                if ms < 100 {
+                    assert!(next < previous);
+                }
+                previous = next;
+            }
+            assert_eq!(previous, -70.);
+        }
+    }
+
+    #[test]
+    fn wheel_coalesces_bursts_but_reverses_from_the_visible_offset() {
+        let now = Instant::now();
+        let mut first = WheelMotion::retarget(None, 0., -60., 100., now);
+        first.last = -20.;
+        let next =
+            |offset, delta| WheelMotion::retarget(Some(first), offset, delta, 100., now).target;
+        assert_eq!(next(-20., -10.), -70.);
+        assert_eq!(next(-20., -60.), -100.);
+        assert_eq!(next(-20., 10.), -10.);
+        assert_eq!(next(-20., 60.), 0.);
+        assert_eq!(next(-5., -10.), -15.);
     }
 }
