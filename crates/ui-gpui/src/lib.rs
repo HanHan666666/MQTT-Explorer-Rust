@@ -314,6 +314,7 @@ pub struct Explorer {
     detail_scroll: ScrollHandle,
     value_comparison: value_diff::ValueComparison,
     list_scroll: UniformListScrollHandle,
+    topic_widths: topic_viewport::TopicWidths,
     wheel_motion: Option<topic_viewport::WheelMotion>,
     wheel_frame_pending: bool,
     history: history_ui::HistoryView,
@@ -600,6 +601,7 @@ impl Explorer {
             detail_scroll: ScrollHandle::new(),
             value_comparison: value_diff::ValueComparison::new(cx),
             list_scroll: UniformListScrollHandle::new(),
+            topic_widths: Default::default(),
             wheel_motion: None,
             wheel_frame_pending: false,
             history,
@@ -2034,6 +2036,8 @@ impl Render for Explorer {
             .snapshot
             .as_ref()
             .map_or((0, 0), |s| (s.topic_start, s.topic_total));
+        let widest_topic = (!self.tree_collapsed && !topics.is_empty())
+            .then(|| topic_start + self.topic_widths.widest(&topics, window, cx));
         let connection_state = self.selected_session_state();
         let stats = self
             .snapshot
@@ -2158,7 +2162,7 @@ impl Render for Explorer {
                                         return row.into_any_element();
                                     };
                                     let id = topic.id;
-                                    let label = topic.name.rsplit('/').next().filter(|level| !level.is_empty()).unwrap_or("(empty level)");
+                                    let label = topic_viewport::topic_label(&topic.name);
                                     let has_children=topic.has_children;
                                     let expanded=topic.expanded;
                                     let active = Some(id) == selected_topic;
@@ -2170,11 +2174,7 @@ impl Render for Explorer {
                                         });
                                     row
                                         .id(("topic", id.0))
-                                        .font_family(if cfg!(target_os = "windows") {
-                                            "Segoe UI"
-                                        } else {
-                                            "DejaVu Sans"
-                                        })
+                                        .font_family(topic_viewport::TOPIC_FONT_FAMILY)
                                         .role(Role::TreeItem)
                                         .aria_selected(active)
                                         .aria_level(topic.depth+2)
@@ -2196,7 +2196,7 @@ impl Render for Explorer {
                                             topic.count, topic.subtree_messages
                                         )))
                                         .w_full()
-                                        .pl(ui_px(4. + (topic.depth.min(32) as f32 * 14.), cx))
+                                        .pl(topic_viewport::topic_indent(topic.depth, cx))
                                         .pr_2()
                                         .flex()
                                         .items_center()
@@ -2235,7 +2235,7 @@ impl Render for Explorer {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .min_w_0()
+                                                .flex_shrink_0()
                                                 .gap_1()
                                                 .when(topic.has_children, |row| {
                                                     row.child(
@@ -2255,35 +2255,14 @@ impl Render for Explorer {
                                                 .child(
                                                     div()
                                                         .text_sm()
-                                                        .font_weight(
-                                                            if cfg!(target_os = "windows") {
-                                                                FontWeight::BOLD
-                                                            } else {
-                                                                FontWeight::NORMAL
-                                                            },
-                                                        )
-                                                        .truncate()
-                                                        .child(label.to_owned()),
+                                                        .font_weight(topic_viewport::TOPIC_FONT_WEIGHT)
+                                                        .whitespace_nowrap()
+                                                        .child(label.into_owned()),
                                                 ),
                                         )
-                                        .when(topic.has_children && !expanded, |d| {
-                                            d.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(format!(
-                                                        "  ({} {}, {} {})",
-                                                        topic.subtopics,
-                                                        if topic.subtopics == 1 { "topic" } else { "topics" },
-                                                        topic.subtree_messages,
-                                                        if topic.subtree_messages == 1 { "message" } else { "messages" },
-                                                    )),
-                                            )
-                                        })
-                                        .when_some(topic.preview.clone(), |d, preview| {
-                                            d.child(div().min_w_0().truncate().text_size(ui_px(14.,cx)).child(format!(" = {preview}")))
-                                        })
+                                        .child(topic_viewport::topic_row_metadata(
+                                            topic, topic.preview.as_deref(), muted, cx,
+                                        ))
                                         .into_any_element()
                                 })
                                 .collect()
@@ -2292,9 +2271,12 @@ impl Render for Explorer {
                     )
                     .size_full()
                     .pr(Scrollbar::width())
+                    .pb(Scrollbar::width())
+                    .with_width_from_item(widest_topic)
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                     .with_decoration(topic_viewport::TopicViewport(cx.weak_entity()))
                     .track_scroll(&self.list_scroll),
-                ).child(Scrollbar::vertical(&self.list_scroll).mode(ScrollbarMode::Always)),
+                ).child(Scrollbar::new(&self.list_scroll).mode(ScrollbarMode::Always)),
             ))
             .when(!self.tree_collapsed && topics_truncated, |d| {
                 d.child(div().flex_shrink_0().px_4().text_xs().text_color(muted)

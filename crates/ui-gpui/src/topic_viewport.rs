@@ -1,16 +1,178 @@
 //! Viewport-sized topic reads keep scrolling independent of the live poll.
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     ops::Range,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use app_core::{TOPIC_WINDOW_SIZE, TopicRows};
+use app_core::{TOPIC_WINDOW_SIZE, TopicRow, TopicRows};
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, IntoElement as _, Pixels, Point, ScrollDelta, ScrollEvent,
-    ScrollStrategy, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div, px,
+    AnyElement, App, Bounds, Context, Div, Font, FontWeight, Hsla, IntoElement as _,
+    ParentElement as _, Pixels, Point, ScrollDelta, ScrollEvent, ScrollStrategy, Styled as _,
+    TextRun, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
-use super::Explorer;
+use super::{Explorer, ui_px};
+
+pub(super) const TOPIC_FONT_FAMILY: &str = if cfg!(target_os = "windows") {
+    "Segoe UI"
+} else {
+    "DejaVu Sans"
+};
+
+pub(super) const TOPIC_FONT_WEIGHT: FontWeight = if cfg!(target_os = "windows") {
+    FontWeight::BOLD
+} else {
+    FontWeight::NORMAL
+};
+
+pub(super) fn topic_label(path: &str) -> Cow<'_, str> {
+    let label = path
+        .rsplit('/')
+        .next()
+        .filter(|level| !level.is_empty())
+        .unwrap_or("(empty level)");
+    if label.contains(['\r', '\n']) {
+        // Keep legal MQTT line breaks readable within a fixed-height tree row.
+        return Cow::Owned(label.replace('\r', "\\r").replace('\n', "\\n"));
+    }
+    Cow::Borrowed(label)
+}
+
+pub(super) fn topic_indent(depth: usize, cx: &App) -> Pixels {
+    ui_px(4. + depth.min(32) as f32 * 14., cx)
+}
+
+pub(super) fn topic_row_metadata(
+    row: &TopicRow,
+    preview: Option<&str>,
+    muted: Hsla,
+    cx: &App,
+) -> Div {
+    // Start with zero width so metadata uses only spare space and never
+    // contributes to the virtual list's intrinsic horizontal scroll range.
+    div()
+        .w(px(0.))
+        .min_w_0()
+        .flex_grow(1.)
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .when(row.has_children && !row.expanded, |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!(
+                        "  ({} {}, {} {})",
+                        row.subtopics,
+                        if row.subtopics == 1 {
+                            "topic"
+                        } else {
+                            "topics"
+                        },
+                        row.subtree_messages,
+                        if row.subtree_messages == 1 {
+                            "message"
+                        } else {
+                            "messages"
+                        },
+                    )),
+            )
+        })
+        .when_some(preview, |d, preview| {
+            d.child(
+                div()
+                    .ml_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .text_size(ui_px(14., cx))
+                    // Keep the separator out of the ellipsis so the preview
+                    // never looks like a clipped topic name.
+                    .child(div().flex_shrink_0().mr_1().child("="))
+                    .child(div().min_w_0().truncate().child(preview.to_owned())),
+            )
+        })
+}
+
+#[derive(Default)]
+pub(super) struct TopicWidths {
+    last_rows: Option<Arc<[TopicRow]>>,
+    font: Option<Font>,
+    scale: (Pixels, Pixels),
+    widths: HashMap<String, Pixels>,
+    widest: usize,
+}
+
+impl TopicWidths {
+    pub(super) fn widest(&mut self, rows: &Arc<[TopicRow]>, window: &Window, cx: &App) -> usize {
+        let mut font = window.text_style().font();
+        font.family = TOPIC_FONT_FAMILY.into();
+        font.weight = TOPIC_FONT_WEIGHT;
+        let scale = (window.rem_size() * 0.875, ui_px(1., cx));
+        if self.font.as_ref() != Some(&font) || self.scale != scale {
+            self.font = Some(font.clone());
+            self.scale = scale;
+            self.widths.clear();
+            self.last_rows = None;
+        }
+        if self
+            .last_rows
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, rows))
+        {
+            return self.widest;
+        }
+        if self.widths.len() > TOPIC_WINDOW_SIZE * 2 {
+            self.widths.clear();
+        }
+        // UniformList measures one representative row for its scroll width.
+        // Pick the widest name in the bounded working set, ignoring inline
+        // previews. Cache shaping across live snapshots and divider drags.
+        self.widest = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let label = topic_label(&row.name);
+                let text = if let Some(&width) = self.widths.get(label.as_ref()) {
+                    width
+                } else {
+                    let run = TextRun {
+                        len: label.len(),
+                        font: font.clone(),
+                        ..Default::default()
+                    };
+                    let width = window
+                        .text_system()
+                        .layout_line(&label, scale.0, &[run], None)
+                        .width;
+                    // A broker can send very long levels. Don't hold a second
+                    // copy of those strings in the reusable width cache.
+                    if label.len() <= 256 {
+                        self.widths.insert(label.into_owned(), width);
+                    }
+                    width
+                };
+                let indent = topic_indent(row.depth, cx);
+                let expander = if row.has_children {
+                    ui_px(12., cx) + window.rem_size() * 0.25
+                } else {
+                    px(0.)
+                };
+                (index, text + indent + expander)
+            })
+            .max_by_key(|(_, width)| *width)
+            .map_or(0, |(index, _)| index);
+        self.last_rows = Some(rows.clone());
+        self.widest
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct WheelMotion {
@@ -172,6 +334,7 @@ impl Explorer {
         self.tree_expanding = false;
         self.tree_window_pending = false;
         self.tree_jump = None;
+        self.topic_widths = TopicWidths::default();
         self.list_scroll = UniformListScrollHandle::new();
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.topics = Default::default();
@@ -326,6 +489,14 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topic_labels_keep_the_whole_level_and_render_line_breaks_inline() {
+        let name = "用户设备-12345678901234567890".repeat(15);
+        assert_eq!(topic_label(&format!("root/sub/{name}")), name);
+        assert_eq!(topic_label("root/"), "(empty level)");
+        assert_eq!(topic_label("root/first\r\nsecond"), "first\\r\\nsecond");
+    }
 
     #[test]
     fn wheel_distance_is_preserved_independently_of_frame_rate() {
