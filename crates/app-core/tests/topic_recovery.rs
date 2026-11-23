@@ -133,6 +133,79 @@ async fn jsonl_export_preserves_readable_text_and_binary_in_the_same_file() {
 }
 
 #[tokio::test]
+async fn archived_lz4_preview_does_not_change_exported_bytes() {
+    use app_core::{Codec, Compression, Content, ExportFormat, Format, ValueSource};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let path = temp_path();
+    std::fs::create_dir(&path).unwrap();
+    let connection = profile();
+    let topic = TopicName::new("test/lz4").unwrap();
+    let id = MessageId::new();
+    let payload = b"\x80{\"x\":1}\0";
+    Repository::open(path.join("history.sqlite"))
+        .unwrap()
+        .append_batch(&[ArchiveRecord {
+            topic: topic.clone(),
+            payload: Bytes::from_static(payload),
+            meta: MessageMeta {
+                id,
+                connection_id: connection.id,
+                topic_id: TopicId(1),
+                received_at: SystemTime::now(),
+                qos: QoS::AtMostOnce,
+                retain: false,
+                duplicate: false,
+                payload_len: payload.len() as u64,
+                properties: None,
+                payload_state: PayloadState::PendingArchive,
+            },
+        }])
+        .unwrap();
+
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let value = core
+        .preview_value(id, Format::Utf8, Compression::Auto)
+        .await
+        .unwrap();
+    assert_eq!(
+        value.source,
+        ValueSource::Decompressed {
+            codec: Codec::Lz4Block,
+            bytes: 8
+        }
+    );
+    assert_eq!(value.preview.content, Content::Text("{\"x\":1}".into()));
+    let original = core
+        .preview_value(id, Format::Raw, Compression::Original)
+        .await
+        .unwrap();
+    assert_eq!(original.preview.content, Content::Bytes(payload.to_vec()));
+    let topic_id = core.topic_id(connection.id, topic).await.unwrap();
+    let destination = path.join("messages.jsonl");
+    core.export_messages(
+        connection.id,
+        Some(topic_id),
+        destination.clone(),
+        ExportFormat::Jsonl,
+    )
+    .await
+    .unwrap();
+    let row: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(destination).unwrap()).unwrap();
+    assert_eq!(row["payload_encoding"], "base64");
+    assert_eq!(
+        STANDARD
+            .decode(row["payload_base64"].as_str().unwrap())
+            .unwrap(),
+        payload
+    );
+
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn windows_merge_disjoint_edits_and_reject_stale_writes_after_reopen() {
     use app_core::{CoreError, ThemeMode};
     let path = temp_path();

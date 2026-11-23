@@ -881,6 +881,46 @@ impl CoreHandle {
                 .map_err(|_| CoreError::Stopped)?
         }
     }
+    /// Prepare a selected Value view without changing the archived MQTT bytes.
+    pub async fn preview_value(
+        &self,
+        id: MessageId,
+        format: decoder::Format,
+        compression: decoder::Compression,
+    ) -> Result<decoder::ValuePreview, CoreError> {
+        let slot = self
+            .decode_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CoreError::Busy)?;
+        let payload = match self.payload(id).await? {
+            PayloadLookup::Present(bytes) => bytes,
+            PayloadLookup::Expired => return Err(CoreError::PayloadExpired),
+            PayloadLookup::Unknown => return Err(CoreError::NotFound),
+        };
+        let pool = self.decoder.clone();
+        self.runtime
+            .spawn(async move {
+                let _slot = slot;
+                pool.preview_value(
+                    payload,
+                    format,
+                    compression,
+                    decoder::Limits {
+                        max_input_bytes: 16 * 1024 * 1024,
+                        max_output_bytes: 1024 * 1024,
+                    },
+                )
+                .await
+                .map_err(|error| match error {
+                    decoder::DecodeError::Busy => CoreError::Busy,
+                    _ => CoreError::Decode,
+                })
+            })
+            .await
+            .map_err(|_| CoreError::Stopped)?
+    }
+
     /// Exports full payloads to a newly created file; errors may leave a partial file.
     pub async fn export_messages(
         &self,

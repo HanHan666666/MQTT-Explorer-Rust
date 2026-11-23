@@ -28,7 +28,7 @@ The current core includes a bounded session actor and protocol-neutral domain ty
 | topic-engine | Trie, interner, filters and visible row index | No GPUI or SQLite |
 | message-store | Hot payloads, indexes, budget and eviction | No GPUI |
 | archive-sqlite | Schema, migrations, batch archive, paged reads | No GPUI |
-| decoder | On-demand UTF-8, JSON, Hex and Base64 | No GPUI |
+| decoder | On-demand UTF-8, JSON, Hex and Base64; bounded Value decompression | No GPUI |
 | app-core | Facade, commands, queries, events | No GPUI components |
 | ui-gpui | Views, layout, themes and UI state | No concrete MQTT client types |
 | testkit | Mock broker, generators and fixtures | No production UI |

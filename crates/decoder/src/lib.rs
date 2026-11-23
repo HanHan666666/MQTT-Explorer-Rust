@@ -4,6 +4,11 @@
 //! even if its caller is cancelled. Returned previews belong to the caller,
 //! which must separately bound retained results.
 
+mod compression;
+pub use compression::{
+    Codec, Compression, CompressionError, ValueFallback, ValuePreview, ValueSource, codecs,
+};
+
 use std::{
     io::{self, Write},
     sync::Arc,
@@ -223,6 +228,22 @@ impl DecoderPool {
             .ok_or(DecodeError::InvalidBudget)?;
         self.run(reserve, move || decode(&payload, format, limits))
             .await?
+    }
+
+    /// Decode a selected message under the same admission budget as ordinary previews.
+    /// Keeping the shared bytes also keeps the archive read permit until the job exits.
+    pub async fn preview_value(
+        &self,
+        payload: bytes::Bytes,
+        format: Format,
+        compression: Compression,
+        limits: Limits,
+    ) -> Result<ValuePreview, DecodeError> {
+        let reserve = compression::reserve(&payload, format, compression, limits)?;
+        self.run(reserve, move || {
+            compression::preview_value(&payload, format, compression, limits)
+        })
+        .await?
     }
 
     async fn run<T: Send + 'static>(

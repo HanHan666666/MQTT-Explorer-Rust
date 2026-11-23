@@ -1,9 +1,11 @@
 //! A bounded message comparison for the Value panel.
 
-use std::{rc::Rc, time::Duration};
+use std::{collections::VecDeque, rc::Rc, time::Duration};
 
-use app_core::{Content, CoreHandle, Format};
-use domain::{MessageId, MessageMeta, TopicId};
+use app_core::{
+    Compression, Content, CoreHandle, Format, ValueFallback, ValuePreview, ValueSource,
+};
+use domain::{ConnectionId, MessageId, MessageMeta, TopicId};
 use gpui_kit::{
     AppContext as _, BackgroundExecutor, Context, Entity, SharedString, Task, Window,
     component::{
@@ -23,6 +25,7 @@ use super::{
 const MAX_INPUT_BYTES: u64 = 32 * 1024;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_LINES: usize = 512;
+const MAX_OVERRIDES: usize = 32;
 pub(super) const VALUE_DIFF_PATH: &str = "payload";
 
 /// Diff always runs from an older value to the latest value. Selecting an old
@@ -94,6 +97,9 @@ pub(super) struct ValueComparison {
     /// One-based source positions on the modified side (the latest message).
     pub(super) chart_fields: Rc<[ChartField]>,
     pub(super) json_lines: Option<usize>,
+    pub(super) source: ValueSource,
+    pub(super) fallback: Option<ValueFallback>,
+    overrides: VecDeque<((ConnectionId, String), Compression)>,
     highlight_theme: Option<SharedString>,
     task: Option<Task<()>>,
 }
@@ -112,6 +118,9 @@ impl ValueComparison {
             }),
             chart_fields: Rc::default(),
             json_lines: None,
+            source: ValueSource::Original,
+            fallback: None,
+            overrides: VecDeque::new(),
             highlight_theme: None,
             task: None,
         }
@@ -123,6 +132,8 @@ impl ValueComparison {
         self.status = Comparison::None;
         self.chart_fields = Rc::default();
         self.json_lines = None;
+        self.source = ValueSource::Original;
+        self.fallback = None;
     }
 
     pub(super) fn set_json(
@@ -172,6 +183,54 @@ impl ValueComparison {
 }
 
 impl Explorer {
+    pub(super) fn value_compression(&self) -> Compression {
+        self.value_comparison
+            .overrides
+            .iter()
+            .find_map(|((connection, topic), mode)| {
+                (self.selected_connection == Some(*connection)
+                    && self.selected_topic_name == *topic)
+                    .then_some(*mode)
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_value_compression(
+        &mut self,
+        mode: Compression,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(connection), Some(_)) = (self.selected_connection, self.selected_topic) else {
+            return;
+        };
+        if self.value_compression() != mode {
+            let overrides = &mut self.value_comparison.overrides;
+            let topic = &self.selected_topic_name;
+            overrides.retain(|((id, path), _)| *id != connection || path != topic);
+            if mode != Compression::Auto {
+                if overrides.len() >= MAX_OVERRIDES {
+                    overrides.pop_front();
+                }
+                overrides.push_back(((connection, topic.clone()), mode));
+            }
+        } else if self.value_comparison.fallback.is_none() {
+            return;
+        }
+        self.reload_message_value(window, cx);
+    }
+
+    pub(super) fn reload_message_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_message {
+            let paused = self.paused;
+            self.select_message(id, window, cx);
+            self.paused = paused;
+        } else {
+            self.value_comparison.reset();
+        }
+        cx.notify();
+    }
+
     pub(super) fn set_value_comparison(
         &mut self,
         enabled: bool,
@@ -182,14 +241,7 @@ impl Explorer {
             return;
         }
         self.value_comparison.enabled = enabled;
-        if let Some(id) = self.selected_message {
-            let paused = self.paused;
-            self.select_message(id, window, cx);
-            self.paused = paused;
-        } else {
-            self.value_comparison.reset();
-        }
-        cx.notify();
+        self.reload_message_value(window, cx);
     }
 
     pub(super) fn load_message_value(
@@ -230,11 +282,19 @@ impl Explorer {
             self.format
         };
         let revision = self.decode_revision;
+        let compression = self.value_compression();
         // Keep the last complete value on screen until its replacement (including
         // its diff, markers and caption) can be installed in one GPUI update.
         self.value_comparison.task = Some(cx.spawn_in(window, async move |view, cx| {
-            let ready =
-                PreparedValue::load(core, id, format, target, cx.background_executor()).await;
+            let ready = PreparedValue::load(
+                core,
+                id,
+                format,
+                compression,
+                target,
+                cx.background_executor(),
+            )
+            .await;
             let _ = view.update_in(cx, |this, window, cx| {
                 if this.decode_revision != revision || this.selected_message != Some(id) {
                     return;
@@ -246,6 +306,8 @@ impl Explorer {
                 comparison.selected_is_latest = ready.selected_is_latest;
                 comparison.json_lines = None;
                 comparison.chart_fields = Rc::default();
+                comparison.source = ready.source;
+                comparison.fallback = ready.fallback;
                 let scalar = matches!(ready.plain, ChartablePayload::Scalar);
                 if matches!(comparison.status, Comparison::Changes { .. }) {
                     comparison.chart_fields = ready.fields.into();
@@ -258,10 +320,12 @@ impl Explorer {
                 this.scalar_chart.eligible = scalar;
                 this.sync_scalar_chart(cx);
                 this.preview_lines = ready.text.lines().take(8).count().max(1);
-                this.syntax_preview_revision = u64::MAX;
-                this.fields
-                    .preview
-                    .update(cx, |state, cx| state.set_value(ready.text, window, cx));
+                this.fields.preview.update(cx, |state, cx| {
+                    if state.language_name() != ready.language {
+                        state.set_highlighter(ready.language, cx);
+                    }
+                    state.set_value(ready.text, window, cx);
+                });
                 this.fields
                     .properties_preview
                     .update(cx, |state, cx| state.set_value(properties, window, cx));
@@ -278,6 +342,9 @@ struct PreparedValue {
     selected_is_latest: bool,
     files: Vec<DiffFile>,
     fields: Vec<ChartField>,
+    language: &'static str,
+    source: ValueSource,
+    fallback: Option<ValueFallback>,
 }
 
 impl PreparedValue {
@@ -285,21 +352,20 @@ impl PreparedValue {
         core: CoreHandle,
         id: MessageId,
         format: Format,
+        compression: Compression,
         target: Option<Result<DiffTarget, Comparison>>,
         executor: &BackgroundExecutor,
     ) -> Self {
-        let result = core.decode(id, format).await;
-        let binary = result.is_err() && format == Format::Utf8;
-        let result = if binary {
-            core.decode(id, Format::Hex).await
-        } else {
-            result
-        };
+        let result = core.preview_value(id, format, compression).await;
         let reference = if let Some(Ok(target)) = &target
-            && !binary
-            && result.as_ref().is_ok_and(|preview| !preview.truncated)
-        {
-            core.decode(target.reference, format).await.ok()
+            && result.as_ref().is_ok_and(|value| {
+                value.fallback.is_none()
+                    && !value.preview.truncated
+                    && value_size(value) <= MAX_INPUT_BYTES as usize
+            }) {
+            core.preview_value(target.reference, format, compression)
+                .await
+                .ok()
         } else {
             None
         };
@@ -312,11 +378,27 @@ impl PreparedValue {
                     selected_is_latest: true,
                     files: Vec::new(),
                     fields: Vec::new(),
+                    language: "text",
+                    source: ValueSource::Original,
+                    fallback: None,
                 };
                 let mut chartable = false;
+                let mut selected_size = 0;
+                let mut selected_truncated = false;
                 match result {
-                    Ok(preview) => {
-                        chartable = !binary
+                    Ok(value) => {
+                        selected_size = value_size(&value);
+                        let ValuePreview {
+                            preview,
+                            source,
+                            format,
+                            fallback,
+                        } = value;
+                        selected_truncated = preview.truncated;
+                        // Chart history reads original bytes. Do not advertise a
+                        // chart it cannot populate from compressed samples yet.
+                        chartable = fallback.is_none()
+                            && source == ValueSource::Original
                             && !preview.truncated
                             && matches!(format, Format::Utf8 | Format::Json)
                             && preview.total_input_bytes <= MAX_NUMERIC_PAYLOAD_BYTES;
@@ -328,13 +410,19 @@ impl PreparedValue {
                                 .collect::<Vec<_>>()
                                 .join(" "),
                         };
-                        if binary {
-                            ready.text = format!("[Binary payload shown as Hex]\n{}", ready.text);
+                        ready.source = source;
+                        ready.fallback = fallback;
+                        if !selected_truncated {
+                            ready.language = syntax_ui::language_for_preview(format, &ready.text);
                         }
                         if preview.truncated {
+                            let kind = if source == ValueSource::Original {
+                                "original"
+                            } else {
+                                "decoded"
+                            };
                             ready.text.push_str(&format!(
-                                "\n\n[Preview truncated; original {} bytes]",
-                                preview.total_input_bytes
+                                "\n\n[Preview truncated; {kind} {selected_size} bytes]"
                             ));
                         }
                     }
@@ -342,12 +430,32 @@ impl PreparedValue {
                 }
                 if let Some(target) = target {
                     match (target, reference) {
+                        (Err(status), _) => ready.status = status,
+                        (Ok(_), _)
+                            if ready.fallback.is_none()
+                                && (selected_truncated
+                                    || selected_size > MAX_INPUT_BYTES as usize) =>
+                        {
+                            ready.status = Comparison::TooLarge;
+                        }
+                        (Ok(_), Some(ref value))
+                            if value_size(value) > MAX_INPUT_BYTES as usize
+                                || value.preview.truncated =>
+                        {
+                            ready.status = Comparison::TooLarge;
+                        }
                         (
                             Ok(target),
-                            Some(app_core::Preview {
-                                content: Content::Text(reference),
-                                truncated: false,
-                                total_input_bytes,
+                            Some(ValuePreview {
+                                preview:
+                                    app_core::Preview {
+                                        content: Content::Text(reference),
+                                        total_input_bytes,
+                                        ..
+                                    },
+                                fallback: None,
+                                source,
+                                ..
                             }),
                         ) => {
                             ready.selected_is_latest = target.selected_is_latest;
@@ -357,13 +465,14 @@ impl PreparedValue {
                                 (
                                     ready.text.as_str(),
                                     reference.as_str(),
-                                    total_input_bytes <= MAX_NUMERIC_PAYLOAD_BYTES,
+                                    source == ValueSource::Original
+                                        && matches!(format, Format::Utf8 | Format::Json)
+                                        && total_input_bytes <= MAX_NUMERIC_PAYLOAD_BYTES,
                                 )
                             };
                             (ready.status, ready.files, ready.fields) =
                                 compare_values(older, newer, format, markers);
                         }
-                        (Err(status), _) => ready.status = status,
                         _ => ready.status = Comparison::Unavailable,
                     }
                 }
@@ -373,6 +482,13 @@ impl PreparedValue {
                 ready
             })
             .await
+    }
+}
+
+fn value_size(value: &ValuePreview) -> usize {
+    match value.source {
+        ValueSource::Original => value.preview.total_input_bytes,
+        ValueSource::Decompressed { bytes, .. } => bytes,
     }
 }
 

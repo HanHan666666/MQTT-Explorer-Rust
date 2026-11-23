@@ -1,17 +1,45 @@
 //! The stacked Topic, Value, Publish and Stats workspace.
 
 use super::*;
+use app_core::{Compression, ValueFallback, ValueSource, codecs};
 use button_ui::{ButtonPalette, TEAL};
 use gpui_kit::component::{
     Icon, Sizable as _,
     button::ButtonRounded,
     diff::{Diff, DiffHunkSeparator},
+    menu::PopupMenu,
     theme::Theme,
 };
 use value_diff::Comparison;
 
 pub(super) const VALUE_CARD_INDEX: usize = 1;
 pub(super) const PUBLISH_CARD_INDEX: usize = 2;
+
+fn decode_menu(
+    menu: PopupMenu,
+    view: WeakEntity<Explorer>,
+    current: Compression,
+    selection: Option<(ConnectionId, TopicId)>,
+) -> PopupMenu {
+    [
+        ("Auto", Compression::Auto),
+        ("Original", Compression::Original),
+    ]
+    .into_iter()
+    .chain(codecs().map(|codec| (codec.label(), Compression::Codec(codec))))
+    .fold(menu, |menu, (label, mode)| {
+        let view = view.clone();
+        menu.item(PopupMenuItem::new(label).checked(mode == current).on_click(
+            move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if this.selected_connection.zip(this.selected_topic) == selection {
+                        this.set_value_compression(mode, window, cx);
+                    }
+                });
+            },
+        ))
+    })
+}
 
 fn card(id: &'static str, label: &'static str, cx: &App) -> Stateful<Div> {
     div()
@@ -456,9 +484,12 @@ impl Explorer {
         );
         let format = self.format;
         let view = cx.weak_entity();
+        let compression = self.value_compression();
+        let selection = self.selected_connection.zip(self.selected_topic);
+        let decode_view = view.clone();
         let format_menu = icon_button("value-format", IconName::Ellipsis, "Value format", cx)
             .h(ui_px(36., cx))
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 [
                     ("Text (UTF-8)", Format::Utf8),
                     ("Formatted JSON", Format::Json),
@@ -475,16 +506,39 @@ impl Explorer {
                                     return;
                                 }
                                 this.format = mode;
-                                if let Some(id) = this.selected_message {
-                                    let paused = this.paused;
-                                    this.select_message(id, window, cx);
-                                    this.paused = paused;
-                                }
-                                cx.notify();
+                                this.reload_message_value(window, cx);
                             });
                         },
                     ))
                 })
+                .separator()
+                .submenu("Decode as…", window, cx, {
+                    let view = view.clone();
+                    move |menu, _, _| decode_menu(menu, view.clone(), compression, selection)
+                })
+            });
+        let source = self.value_comparison.source;
+        let decoded = match source {
+            ValueSource::Original => None,
+            ValueSource::Decompressed { codec, bytes } => Some(format!(
+                "{} · {} B → {bytes} B",
+                codec.label(),
+                meta.payload_len
+            )),
+        };
+        let fallback = self
+            .value_comparison
+            .fallback
+            .as_ref()
+            .map(|fallback| match fallback {
+                ValueFallback::Binary if source == ValueSource::Original => {
+                    "Binary payload shown as Hex".into()
+                }
+                ValueFallback::Binary => "Decoded binary shown as Hex".into(),
+                ValueFallback::InvalidJson => "Invalid JSON; showing text".into(),
+                ValueFallback::Compression { codec, error } => {
+                    format!("{}: {error}; showing original Hex", codec.label())
+                }
             });
         let dark = cx.theme().is_dark();
         let mode_controls = div()
@@ -567,7 +621,7 @@ impl Explorer {
                 .min_w_0()
                 .child(self.diff_chart_markers(changes, cx))
                 .into_any_element()
-        } else if meta.payload_len == 0 {
+        } else if meta.payload_len == 0 && fallback.is_none() {
             div()
                 .px(ui_px(6., cx))
                 .py(ui_px(3., cx))
@@ -631,6 +685,38 @@ impl Explorer {
                     })
                     .child(details),
             )
+            .when_some(decoded, |d, label| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                )
+            })
+            .when_some(fallback, |d, label| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(ui_px(6., cx))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label),
+                        )
+                        .child(
+                            Button::new("value-decode-fallback")
+                                .ghost()
+                                .compact()
+                                .label("Decode as…")
+                                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                    decode_menu(menu, decode_view.clone(), compression, selection)
+                                }),
+                        ),
+                )
+            })
             .child(value)
             .when_some(summary, |d, summary| {
                 d.child(

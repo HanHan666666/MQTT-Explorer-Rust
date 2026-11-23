@@ -321,8 +321,6 @@ pub struct Explorer {
     search_debounce: Option<Task<()>>,
     revision: u64,
     decode_revision: u64,
-    syntax_preview_revision: u64,
-    syntax_preview_format: Format,
     preview_lines: usize,
     detail_scroll: ScrollHandle,
     value_comparison: value_diff::ValueComparison,
@@ -438,11 +436,12 @@ impl Explorer {
             }));
         }
         for state in [&fields.payload, &fields.preview] {
-            subscriptions.push(cx.subscribe(state, |this, state, event, cx| {
+            let is_composer = state == &fields.payload;
+            subscriptions.push(cx.subscribe(state, move |this, state, event, cx| {
                 if matches!(event, InputEvent::Focus) {
                     this.last_edit_focus = Some(state.focus_handle(cx));
                 }
-                if matches!(event, InputEvent::Change) {
+                if is_composer && matches!(event, InputEvent::Change) {
                     this.sync_syntax(cx);
                 }
                 cx.notify();
@@ -608,8 +607,6 @@ impl Explorer {
             search_debounce: None,
             revision: 0,
             decode_revision: 0,
-            syntax_preview_revision: u64::MAX,
-            syntax_preview_format: Format::Raw,
             preview_lines: 1,
             detail_scroll: ScrollHandle::new(),
             value_comparison: value_diff::ValueComparison::new(cx),
@@ -728,19 +725,6 @@ impl Explorer {
                 state.set_highlighter(language, cx);
             }
         });
-        if self.syntax_preview_revision != self.decode_revision
-            || self.syntax_preview_format != self.format
-        {
-            let language =
-                syntax_ui::language_for_preview(self.format, &self.fields.preview.read(cx).value());
-            self.fields.preview.update(cx, |state, cx| {
-                if state.language_name() != language {
-                    state.set_highlighter(language, cx);
-                }
-            });
-            self.syntax_preview_revision = self.decode_revision;
-            self.syntax_preview_format = self.format;
-        }
     }
     fn select_message(&mut self, id: MessageId, window: &mut Window, cx: &mut Context<Self>) {
         // Freeze the displayed page while inspecting a message so arrivals do
