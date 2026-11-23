@@ -13,6 +13,7 @@ mod publish_payload;
 mod settings_ui;
 mod sidebar_ui;
 mod syntax_ui;
+mod time_ui;
 mod toolbar_ui;
 mod topic_viewport;
 mod value_chart;
@@ -42,6 +43,7 @@ use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
+use time_ui::display_time;
 
 const MAX_PROPERTIES_INPUT: usize = 16 * 1024;
 const MAX_PROPERTIES_PREVIEW: usize = 64 * 1024;
@@ -60,19 +62,6 @@ fn qos_number(qos: QoS) -> u8 {
         QoS::ExactlyOnce => 2,
     }
 }
-fn display_time(value: std::time::SystemTime, format: app_core::config::TimeFormat) -> String {
-    let date: chrono::DateTime<chrono::Utc> = value.into();
-    match format {
-        app_core::config::TimeFormat::English => date.format("%Y/%m/%d %H:%M:%S UTC").to_string(),
-        app_core::config::TimeFormat::ISO8601 => {
-            date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        }
-        app_core::config::TimeFormat::UtcEpoch => {
-            format!("{}.{:03}", date.timestamp(), date.timestamp_subsec_millis())
-        }
-    }
-}
-
 #[derive(Clone)]
 struct PublishedEntry {
     id: MessageId,
@@ -1458,7 +1447,8 @@ impl Explorer {
     fn accept_preferences(&mut self, settings: app_core::AppSettings, cx: &mut Context<Self>) {
         let theme_changed = self.settings.as_ref().map(|s| s.theme) != Some(settings.theme);
         self.chart_workspace.update(cx, |workspace, cx| {
-            workspace.set_charts(settings.saved_charts.clone(), cx)
+            workspace.set_charts(settings.saved_charts.clone(), cx);
+            workspace.set_time_format(settings.time_format, cx);
         });
         self.persisted_settings = Some(settings.clone());
         self.settings = Some(settings);
@@ -1526,8 +1516,15 @@ impl Explorer {
                                 .as_ref()
                                 .map(|s| s.saved_charts.clone())
                                 .unwrap_or_default();
-                            this.chart_workspace
-                                .update(cx, |workspace, cx| workspace.set_charts(charts, cx));
+                            let time_format = this
+                                .settings
+                                .as_ref()
+                                .map(|s| s.time_format)
+                                .unwrap_or_default();
+                            this.chart_workspace.update(cx, |workspace, cx| {
+                                workspace.set_charts(charts, cx);
+                                workspace.set_time_format(time_format, cx);
+                            });
                             this.apply_preference_theme(cx);
                         }
                         this.error = Some(error.to_string());

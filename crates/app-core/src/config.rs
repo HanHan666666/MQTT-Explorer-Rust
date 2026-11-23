@@ -89,7 +89,16 @@ pub enum TopicOrder {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TimeFormat {
     #[default]
+    System,
     English,
+    EnglishUk,
+    Chinese,
+    French,
+    German,
+    Japanese,
+    Korean,
+    PortugueseBrazil,
+    Spanish,
     ISO8601,
     UtcEpoch,
 }
@@ -649,9 +658,25 @@ mod tests {
             store.settings().unwrap(),
             AppSettings {
                 theme: ThemeMode::Dark,
+                time_format: TimeFormat::System,
                 ..Default::default()
             }
         );
+    }
+    #[test]
+    fn saved_time_format_names_remain_compatible() {
+        for (stored, format) in [
+            ("English", TimeFormat::English),
+            ("ISO8601", TimeFormat::ISO8601),
+            ("UtcEpoch", TimeFormat::UtcEpoch),
+        ] {
+            let stored = serde_json::Value::String(stored.into());
+            assert_eq!(
+                serde_json::from_value::<TimeFormat>(stored.clone()).unwrap(),
+                format
+            );
+            assert_eq!(serde_json::to_value(format).unwrap(), stored);
+        }
     }
     #[test]
     fn ui_settings_round_trip_and_expand_limit_is_validated() {
@@ -660,7 +685,7 @@ mod tests {
             (TopicOrder::Default, TimeFormat::English),
             (TopicOrder::Alphabetical, TimeFormat::ISO8601),
             (TopicOrder::Messages, TimeFormat::UtcEpoch),
-            (TopicOrder::Topics, TimeFormat::English),
+            (TopicOrder::Topics, TimeFormat::Chinese),
         ] {
             let settings = AppSettings {
                 auto_expand_limit: 1_000_000,

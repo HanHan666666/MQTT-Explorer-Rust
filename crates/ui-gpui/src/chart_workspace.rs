@@ -7,7 +7,9 @@ use crate::{
 };
 use app_core::{
     CoreHandle,
-    config::{ChartInterpolation, ChartWidth, MAX_CHART_TIME_RANGE_SECONDS, SavedChart},
+    config::{
+        ChartInterpolation, ChartWidth, MAX_CHART_TIME_RANGE_SECONDS, SavedChart, TimeFormat,
+    },
 };
 use domain::{ConnectionId, MessageId, TopicName};
 use gpui_kit::{
@@ -56,6 +58,7 @@ pub(super) struct ChartWorkspace {
     charts: Vec<SavedChart>,
     connection: Option<ConnectionId>,
     cards: Vec<Entity<ChartCard>>,
+    time_format: TimeFormat,
     subscriptions: Vec<Subscription>,
     needs_rebuild: bool,
     visible: bool,
@@ -86,6 +89,7 @@ impl ChartWorkspace {
             charts: Vec::new(),
             connection: None,
             cards: Vec::new(),
+            time_format: TimeFormat::default(),
             subscriptions: Vec::new(),
             needs_rebuild: false,
             visible: false,
@@ -117,6 +121,20 @@ impl ChartWorkspace {
             self.charts = charts;
             self.needs_rebuild = true;
             cx.notify();
+        }
+    }
+
+    pub(super) fn set_time_format(&mut self, time_format: TimeFormat, cx: &mut Context<Self>) {
+        if self.time_format == time_format {
+            return;
+        }
+        self.time_format = time_format;
+        // A display change must leave the card's sample data and pause state intact.
+        for card in &self.cards {
+            card.update(cx, |card, cx| {
+                card.time_format = time_format;
+                cx.notify();
+            });
         }
     }
 
@@ -173,7 +191,7 @@ impl ChartWorkspace {
             {
                 previous.remove(position)
             } else {
-                cx.new(|_| ChartCard::new(config, core))
+                cx.new(|_| ChartCard::new(config, core, self.time_format))
             };
             self.subscriptions
                 .push(cx.subscribe(&card, move |this, _, event, cx| {
@@ -282,6 +300,7 @@ impl Render for ChartWorkspace {
 struct ChartCard {
     config: SavedChart,
     core: Option<CoreHandle>,
+    time_format: TimeFormat,
     data: Option<ChartData>,
     loading: bool,
     revision: u64,
@@ -309,10 +328,11 @@ impl ChartInteraction for ChartCard {
 }
 
 impl ChartCard {
-    fn new(config: SavedChart, core: Option<CoreHandle>) -> Self {
+    fn new(config: SavedChart, core: Option<CoreHandle>, time_format: TimeFormat) -> Self {
         Self {
             config,
             core,
+            time_format,
             data: None,
             loading: false,
             revision: 0,
@@ -395,8 +415,11 @@ impl ChartCard {
 impl Render for ChartCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Freeze the time window as well as the samples when this card is paused.
-        let options =
-            ChartOptions::for_card(&self.config, self.paused_at.unwrap_or_else(SystemTime::now));
+        let options = ChartOptions::for_card(
+            &self.config,
+            self.paused_at.unwrap_or_else(SystemTime::now),
+            self.time_format,
+        );
         let data = self
             .data
             .as_ref()

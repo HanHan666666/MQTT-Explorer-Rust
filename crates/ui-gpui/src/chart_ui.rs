@@ -3,9 +3,10 @@
 use crate::{
     button_ui::ButtonPalette,
     chart_data::{ChartPoint, ChartSeries, bounds, normalized_in_domain, value_fraction},
+    time_ui::{chart_tick, display_chart_time},
     ui_px,
 };
-use app_core::config::ChartInterpolation;
+use app_core::config::{ChartInterpolation, TimeFormat};
 use domain::MessageId;
 use gpui_kit::{
     assets::IconName,
@@ -24,9 +25,14 @@ pub struct ChartOptions {
     pub y_min: Option<f64>,
     pub y_max: Option<f64>,
     pub time_start: Option<SystemTime>,
+    pub time_format: TimeFormat,
 }
 impl ChartOptions {
-    pub(super) fn for_card(config: &app_core::config::SavedChart, now: SystemTime) -> Self {
+    pub(super) fn for_card(
+        config: &app_core::config::SavedChart,
+        now: SystemTime,
+        time_format: TimeFormat,
+    ) -> Self {
         Self {
             interpolation: config.interpolation,
             color: config.color.map(|color| rgb(color).into()),
@@ -35,6 +41,7 @@ impl ChartOptions {
             time_start: config
                 .time_range_seconds
                 .and_then(|seconds| now.checked_sub(std::time::Duration::from_secs(seconds))),
+            time_format,
         }
     }
 }
@@ -231,11 +238,6 @@ fn short_value(value: f64) -> String {
         }
     }
     unreachable!("the unscaled branch handles all remaining finite values")
-}
-
-fn time_label(at: SystemTime, pattern: &str) -> String {
-    let utc: chrono::DateTime<chrono::Utc> = at.into();
-    utc.format(pattern).to_string()
 }
 
 struct Plot {
@@ -470,7 +472,7 @@ fn paint_plot(
             let Some(at) = plot.start.checked_add(duration.mul_f64(ratio)) else {
                 continue;
             };
-            let text = time_label(at, "%H:%M:%S");
+            let text = chart_tick(at);
             if text == previous_text {
                 continue;
             }
@@ -559,20 +561,17 @@ pub(super) fn preview_plot(data: &ChartSeries<'_>, cx: &App) -> Option<AnyElemen
     Some(plot_canvas(plot, options, true, None, None, cx).into_any_element())
 }
 
-fn sample_label(sample: &ChartPoint) -> String {
+fn sample_label(sample: &ChartPoint, time_format: TimeFormat) -> String {
     format!(
         "{}: {}",
-        time_label(sample.received_at, "%Y/%m/%d %H:%M:%S UTC"),
+        display_chart_time(sample.received_at, time_format),
         sample.value
     )
 }
 
-fn sample_tooltip(sample: &ChartPoint, cx: &App) -> impl IntoElement {
+fn sample_tooltip(sample: &ChartPoint, time_format: TimeFormat, cx: &App) -> impl IntoElement {
     let rows = [
-        (
-            "Time",
-            time_label(sample.received_at, "%H:%M:%S · %Y/%m/%d UTC"),
-        ),
+        ("Time", display_chart_time(sample.received_at, time_format)),
         ("Value", short_value(sample.value)),
         ("Raw", sample.value.to_string()),
     ];
@@ -589,7 +588,7 @@ fn sample_tooltip(sample: &ChartPoint, cx: &App) -> impl IntoElement {
                     .offset(point(px(0.), -ui_px(4., cx)))
                     .child(
                         chart_paper(cx)
-                            .max_w(ui_px(255., cx))
+                            .max_w(ui_px(320., cx))
                             .text_size(ui_px(11., cx))
                             .px_2()
                             .py_1()
@@ -641,12 +640,13 @@ pub fn render_chart<V: ChartInteraction>(
             .child(label)
             .into_any_element();
     };
+    let time_format = options.time_format;
     let count = data.points.len();
     let summary = format!(
         "Numeric chart. {count} samples. Y axis from {} to {}. Latest {}. {} messages omitted.{}",
         plot.min,
         plot.max,
-        sample_label(last),
+        sample_label(last, time_format),
         data.skipped,
         if data.truncated {
             " Showing the most recent 500 messages."
@@ -676,11 +676,11 @@ pub fn render_chart<V: ChartInteraction>(
     div().id("numeric-chart").role(Role::GraphicsObject)
         .aria_label(summary)
         .aria_description("Use Left and Right to inspect samples, Home for the first sample and End for the latest. Tab leaves the chart.")
-        .when_some(selected, |d, ix| d.aria_value(sample_label(&data.points[ix])))
+        .when_some(selected, |d, ix| d.aria_value(sample_label(&data.points[ix], time_format)))
         .a11y_synthetic_children({
             // Supply semantic children for canvas points without re-creating a
             // control for every archived point in the card.
-            let samples: Vec<_> = data.points.iter().rev().take(50).map(|p| (p.id, sample_label(p))).collect();
+            let samples: Vec<_> = data.points.iter().rev().take(50).map(|p| (p.id, sample_label(p, time_format))).collect();
             move |builder| for (id, label) in samples {
                 let mut node = gpui_kit::accesskit::Node::new(Role::Label);
                 node.set_label(label);
@@ -720,7 +720,7 @@ pub fn render_chart<V: ChartInteraction>(
         .on_scroll(cx.listener(move |this, _, _, cx| clear_sample(this, cx)))
         .on_mouse_down_out(cx.listener(move |this, _, _, cx| clear_sample(this, cx)))
         .child(plot)
-        .when_some(selected, |d, ix| d.child(sample_tooltip(&data.points[ix], cx)))
+        .when_some(selected, |d, ix| d.child(sample_tooltip(&data.points[ix], time_format, cx)))
         .into_any_element()
 }
 

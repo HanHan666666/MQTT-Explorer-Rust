@@ -1,4 +1,5 @@
 use super::*;
+use crate::time_ui::{TIME_FORMATS, format_name};
 use gpui_kit::component::{
     button::ButtonVariants as _,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -7,7 +8,7 @@ use gpui_kit::component::{
 
 impl Explorer {
     pub(super) fn settings_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
-        use app_core::config::{ThemeMode, TimeFormat, TopicOrder};
+        use app_core::config::{ThemeMode, TopicOrder};
 
         let settings = self.settings.clone().unwrap_or_default();
         let border = cx.theme().border;
@@ -25,11 +26,7 @@ impl Explorer {
             TopicOrder::Messages => "messages",
             TopicOrder::Topics => "topics",
         };
-        let time_format = match settings.time_format {
-            TimeFormat::English => "English",
-            TimeFormat::ISO8601 => "ISO 8601",
-            TimeFormat::UtcEpoch => "UTC epoch",
-        };
+        let time_format = format_name(settings.time_format);
         let auto_view = cx.weak_entity();
         let order_view = cx.weak_entity();
         let time_view = cx.weak_entity();
@@ -182,10 +179,13 @@ impl Explorer {
                                             .child("▾"))
                                         .accessibility_label(format!("Time Locale: {time_format}"))
                                         .dropdown_menu(move |menu, _, cx| {
-                                            [("English", TimeFormat::English), ("ISO 8601", TimeFormat::ISO8601),
-                                             ("UTC epoch", TimeFormat::UtcEpoch)]
-                                                .into_iter().fold(menu.min_w(ui_px(150., cx)), |menu, (label, value)| {
+                                            // Use the same instant in every example so the formats are easy to compare.
+                                            let now = std::time::SystemTime::now();
+                                            TIME_FORMATS.into_iter().fold(
+                                                menu.min_w(ui_px(150., cx)).scrollable(true),
+                                                |menu, (value, label)| {
                                                     let view = time_view.clone();
+                                                    let label = format!("{label}  ·  {}", display_time(now, value));
                                                     menu.item(PopupMenuItem::new(label).checked(selected_time == value)
                                                         .on_click(move |_, _, cx| {
                                                             let _ = view.update(cx, |this, cx| {

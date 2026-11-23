@@ -135,7 +135,14 @@ impl Explorer {
                 data,
                 chart.hover,
                 chart.bounds.clone(),
-                ChartOptions::default(),
+                ChartOptions {
+                    time_format: self
+                        .settings
+                        .as_ref()
+                        .map(|s| s.time_format)
+                        .unwrap_or_default(),
+                    ..ChartOptions::default()
+                },
                 chart.task.is_some() || (chart.data.is_none() && chart.error.is_none()),
                 cx,
             ))
