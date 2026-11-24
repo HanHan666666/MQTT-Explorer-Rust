@@ -301,7 +301,12 @@ impl Explorer {
                 "Clear retained topic",
                 cx,
             )
-            .disabled(path.is_empty() || !connected)
+            .disabled(
+                path.is_empty()
+                    || !connected
+                    || self.retained_clear_pending()
+                    || self.clearing_all_history,
+            )
             .on_click(cx.listener(|this, _, window, cx| this.confirm_clear_retained(window, cx)))
             .into_any_element(),
         ];
@@ -314,6 +319,29 @@ impl Explorer {
                 tools,
                 cx,
             ))
+            .when_some(
+                self.retained_clear.as_ref().filter(|clear| {
+                    Some(clear.connection) == self.selected_connection
+                        && clear.topic.as_str() == path
+                }),
+                |card, clear| {
+                    card.child(
+                        div()
+                            .id("retained-clear-status")
+                            .role(Role::Status)
+                            .a11y_synthetic_children(|builder| {
+                                builder
+                                    .parent_node()
+                                    .set_live(gpui_kit::accesskit::Live::Polite);
+                            })
+                            .px(ui_px(24., cx))
+                            .py_2()
+                            .bg(cx.theme().muted)
+                            .text_sm()
+                            .child(clear.status()),
+                    )
+                },
+            )
             .when(self.topic_open, |d| {
                 let chunks = breadcrumb_parts(path);
                 d.child(
@@ -676,8 +704,8 @@ impl Explorer {
                                 .px(ui_px(6., cx))
                                 .label(if connected { "RETAINED ×" } else { "RETAINED" })
                                 .accessibility_label("Clear retained value on broker")
-                                .tooltip("Clear this topic's retained payload")
-                                .disabled(!connected)
+                                .tooltip("This message arrived with the retained flag. Click to clear the broker's retained value for this topic.")
+                                .disabled(!connected || self.retained_clear_pending() || self.clearing_all_history)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.confirm_clear_retained(window, cx)
                                 })),

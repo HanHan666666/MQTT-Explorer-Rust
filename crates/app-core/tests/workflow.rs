@@ -52,6 +52,86 @@ fn temp_path() -> PathBuf {
 }
 
 #[tokio::test]
+async fn retained_clear_sends_an_empty_qos1_publish_and_reports_the_broker_result() {
+    timeout(Duration::from_secs(10), async {
+        for (protocol, response, expected) in [
+            (ProtocolVersion::V311, None, PublishOutcome::Acknowledged),
+            (
+                ProtocolVersion::V5,
+                Some(0x87), // Not authorized.
+                PublishOutcome::BrokerRejected(0x87),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (release_ack, wait_for_release) = tokio::sync::oneshot::channel();
+            let (disconnected, finish_broker) = tokio::sync::oneshot::channel();
+            let broker = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(packet(&mut stream).await.0, 0x10);
+                let connack: &[u8] = if protocol == ProtocolVersion::V5 {
+                    &[0x20, 3, 0, 0, 0]
+                } else {
+                    &[0x20, 2, 0, 0]
+                };
+                stream.write_all(connack).await.unwrap();
+
+                let (header, data) = packet(&mut stream).await;
+                assert_eq!(header, 0x33); // PUBLISH, QoS 1, RETAIN.
+                let topic = b"clear/exact";
+                let end = 2 + topic.len();
+                assert_eq!(&data[..2], &(topic.len() as u16).to_be_bytes());
+                assert_eq!(&data[2..end], topic);
+                let [hi, lo] = [data[end], data[end + 1]];
+                assert_eq!(
+                    &data[end + 2..],
+                    if response.is_some() { &[0][..] } else { &[] }
+                );
+                wait_for_release.await.unwrap();
+                let ack = if let Some(reason) = response {
+                    vec![0x40, 4, hi, lo, reason, 0]
+                } else {
+                    vec![0x40, 2, hi, lo]
+                };
+                stream.write_all(&ack).await.unwrap();
+                assert_eq!(packet(&mut stream).await.0, 0xe0);
+                finish_broker.await.unwrap();
+            });
+
+            let path = temp_path();
+            let core = CoreHandle::open(path.clone()).unwrap();
+            let mut connection = profile(port);
+            connection.protocol = protocol;
+            let id = connection.id;
+            core.upsert_profile_with_password(connection, None)
+                .await
+                .unwrap();
+            core.connect(id).await.unwrap();
+            let receipt = core
+                .clear_retained(id, TopicName::new("clear/exact").unwrap())
+                .await
+                .unwrap();
+            let mut outcome = std::pin::pin!(receipt.wait());
+            assert!(
+                futures_lite::future::poll_once(outcome.as_mut())
+                    .await
+                    .is_none()
+            );
+            release_ack.send(()).unwrap();
+            assert_eq!(outcome.await, expected);
+            let result = core.disconnect(id).await;
+            disconnected.send(()).unwrap();
+            broker.await.unwrap();
+            result.unwrap();
+            core.shutdown().await.unwrap();
+            let _ = std::fs::remove_dir_all(path);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn tracked_publish_reports_wire_outcomes_instead_of_queue_admission() {
     timeout(Duration::from_secs(20), async {
         for protocol in [ProtocolVersion::V311, ProtocolVersion::V5] {

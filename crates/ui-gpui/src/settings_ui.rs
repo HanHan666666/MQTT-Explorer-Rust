@@ -282,7 +282,11 @@ impl Explorer {
                                 Button::new("clear-all-history")
                                     .ghost()
                                     .icon(IconName::Trash)
-                                    .label("Clear all history")
+                                    .label(if self.clearing_all_history {
+                                        "Clearing local history…"
+                                    } else {
+                                        "Clear all history"
+                                    })
                                     .disabled(self.core.is_none() || self.clearing_all_history)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.confirm_clear_all_history(window, cx);
@@ -345,7 +349,7 @@ impl Explorer {
             let view = view.clone();
             alert
                 .title("Clear all local message history?")
-                .description("This permanently removes local messages for every connection in this workspace. Connection settings, subscriptions, saved charts, and broker data are kept. Connected brokers can still deliver messages after the clear.")
+                .description("This permanently removes local messages for every connection in this workspace. Large archives may take a while. Connection settings, subscriptions, saved charts, and broker data are kept. Connected brokers can still deliver messages after the clear.")
                 .confirm()
                 .ok_text("Clear all history")
                 .ok_variant(ButtonVariant::Danger)
@@ -355,7 +359,7 @@ impl Explorer {
                     let _ = view.update(cx, |this, cx| {
                         this.clearing_all_history = true;
                         this.error = None;
-                        this.notice = "Clearing local history…".into();
+                        this.notice.clear();
                         cx.notify();
                     });
                     cx.spawn(async move |cx| {

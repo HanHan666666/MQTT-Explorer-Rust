@@ -49,6 +49,7 @@ const MAX_PROPERTIES_INPUT: usize = 16 * 1024;
 const MAX_PROPERTIES_PREVIEW: usize = 64 * 1024;
 const MAX_PUBLISH_HISTORY: usize = 20;
 const MAX_HISTORY_INPUT_BYTES: usize = 64 * 1024;
+const HISTORY_CLEAR_IN_PROGRESS: &str = "Clearing local history. Large archives may take a while, and topic browsing may pause until the clear finishes.";
 
 /// Scale design pixels with rem units so zoom applies to controls and hit areas.
 pub(crate) fn ui_px(value: f32, cx: &App) -> Pixels {
@@ -92,6 +93,36 @@ impl PublishedEntry {
             }
             Some(PublishOutcome::Unconfirmed) => "Publish outcome unknown".into(),
             Some(PublishOutcome::TimedOut) => "Confirmation timed out (outcome unknown)".into(),
+        }
+    }
+}
+
+struct RetainedClear {
+    connection: ConnectionId,
+    topic: TopicName,
+    // Pending has no result. Keep the last result beside the selected topic
+    // even when History is paused or another action uses the status bar.
+    result: Option<Result<app_core::PublishOutcome, app_core::CoreError>>,
+}
+
+impl RetainedClear {
+    fn status(&self) -> String {
+        use app_core::PublishOutcome;
+        match &self.result {
+            None => "Clearing retained value… Waiting for broker acknowledgement.".into(),
+            Some(Ok(PublishOutcome::Acknowledged | PublishOutcome::NoMatchingSubscribers)) => {
+                "Broker acknowledged the retained clear request. Local history was kept.".into()
+            }
+            Some(Ok(PublishOutcome::BrokerRejected(reason))) => {
+                format!("Broker rejected the retained clear request (MQTT 5 code 0x{reason:02X}).")
+            }
+            Some(Ok(
+                PublishOutcome::TimedOut | PublishOutcome::Unconfirmed | PublishOutcome::Sent,
+            )) => {
+                "Broker acknowledgement was not received. The retained value may still be present."
+                    .into()
+            }
+            Some(Err(error)) => format!("Could not send the retained clear request: {error}."),
         }
     }
 }
@@ -225,6 +256,7 @@ pub struct Explorer {
     snapshot: Option<Snapshot>,
     history_generation: u64,
     clearing_all_history: bool,
+    retained_clear: Option<RetainedClear>,
     selected_connection: Option<ConnectionId>,
     selected_topic: Option<TopicId>,
     selected_topic_name: String,
@@ -516,6 +548,7 @@ impl Explorer {
             snapshot: None,
             history_generation: 0,
             clearing_all_history: false,
+            retained_clear: None,
             selected_connection: None,
             selected_topic: None,
             selected_topic_name: String::new(),
@@ -1355,6 +1388,9 @@ impl Explorer {
         });
     }
     fn confirm_clear_retained(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.retained_clear_pending() || self.clearing_all_history {
+            return;
+        }
         let (Some(core), Some(id), Ok(topic)) = (
             self.core.clone(),
             self.selected_connection,
@@ -1368,17 +1404,43 @@ impl Explorer {
             let topic = topic.clone();
             let weak = weak.clone();
             alert.title("Clear retained topic?")
-                .description(format!("Send an empty retained message to {} on the selected broker. This clears that topic's retained payload and keeps local history.", topic.as_str()))
+                .description(format!("Send an empty retained message to {} on the selected broker and wait for acknowledgement. Local history is kept.", topic.as_str()))
                 .confirm().ok_text("Clear retained")
                 .on_ok(move |_, _, cx| {
                     let core = core.clone();
                     let topic = topic.clone();
                     let _ = weak.update(cx, |this, cx| {
-                        this.action(async move { core.publish(id, topic, bytes::Bytes::new(), QoS::AtMostOnce, true).await }, "Retained clear queued", cx);
+                        if this.retained_clear_pending() || this.clearing_all_history {
+                            return;
+                        }
+                        this.retained_clear = Some(RetainedClear {
+                            connection: id,
+                            topic: topic.clone(),
+                            result: None,
+                        });
+                        cx.spawn(async move |view, cx| {
+                            let result = match core.clear_retained(id, topic).await {
+                                Ok(receipt) => Ok(receipt.wait().await),
+                                Err(error) => Err(error),
+                            };
+                            let _ = view.update(cx, |this, cx| {
+                                if let Some(clear) = &mut this.retained_clear {
+                                    clear.result = Some(result);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                        cx.notify();
                     });
                     true
                 })
         });
+    }
+    fn retained_clear_pending(&self) -> bool {
+        self.retained_clear
+            .as_ref()
+            .is_some_and(|clear| clear.result.is_none())
     }
     fn load_older(&mut self, cx: &mut Context<Self>) {
         let (Some(core), Some(connection), Some(topic)) = (
@@ -2334,7 +2396,9 @@ impl Render for Explorer {
             .error
             .as_deref()
             .unwrap_or_else(|| {
-                if self.paused {
+                if self.clearing_all_history {
+                    "Clearing local history…"
+                } else if self.paused {
                     "Live view paused; use Resume live updates to follow new messages"
                 } else if self.notice.is_empty() {
                     "Ready"
@@ -2523,6 +2587,24 @@ impl Render for Explorer {
                             .min_w_0()
                             .h_full()
                             .child(toolbar)
+                            .when(self.clearing_all_history, |workspace| {
+                                workspace.child(
+                                    div()
+                                        .id("clear-history-progress")
+                                        .role(Role::Status)
+                                        .a11y_synthetic_children(|builder| {
+                                            builder.parent_node().set_live(gpui_kit::accesskit::Live::Polite);
+                                        })
+                                        .flex_shrink_0()
+                                        .px_4()
+                                        .py_2()
+                                        .bg(cx.theme().muted)
+                                        .border_b_1()
+                                        .border_color(border)
+                                        .text_sm()
+                                        .child(HISTORY_CLEAR_IN_PROGRESS),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()

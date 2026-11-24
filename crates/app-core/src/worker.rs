@@ -612,6 +612,17 @@ impl CoreHandle {
             .map(|_| ())
     }
 
+    /// Request removal of the retained payload on one exact broker topic.
+    /// A receipt distinguishes queue admission from a QoS 1 PUBACK.
+    pub async fn clear_retained(
+        &self,
+        id: ConnectionId,
+        topic: TopicName,
+    ) -> Result<PublishReceipt, CoreError> {
+        self.publish_tracked(id, topic, Bytes::new(), QoS::AtLeastOnce, true, None)
+            .await
+    }
+
     pub async fn publish_tracked(
         &self,
         id: ConnectionId,
