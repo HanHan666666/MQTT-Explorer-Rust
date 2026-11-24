@@ -185,6 +185,8 @@ pub struct ArchiveMetrics {
 }
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    /// Changes only after a committed workspace-wide history clear.
+    pub history_generation: u64,
     pub preferences: Arc<AppSettings>,
     pub profiles: Vec<ConnectionProfile>,
     pub connections: Vec<ConnectionSummary>,
@@ -309,6 +311,7 @@ enum Request {
         oneshot::Sender<(bool, session_manager::ReceivedEnvelope)>,
     ),
     Clear(ConnectionId, Reply<()>),
+    ClearAllHistory(Reply<u64>),
     Flush(Reply<()>),
     Shutdown(Reply<()>),
 }
@@ -954,6 +957,14 @@ impl CoreHandle {
         self.send(Request::Clear(id, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
+    /// Clears all processed local history and returns the new history generation.
+    /// Queued and newly received messages can still arrive on active sessions.
+    pub async fn clear_all_history(&self) -> Result<u64, CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::ClearAllHistory(tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
     pub async fn flush(&self) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
@@ -1011,6 +1022,7 @@ struct Worker {
     config: ConfigStore,
     archive: Repository,
     hot: HotStore,
+    history_generation: u64,
     settings: AppSettings,
     tries: HashMap<ConnectionId, TopicTrie>,
     visible: HashMap<(uuid::Uuid, ConnectionId), BrowseView>,
@@ -1188,6 +1200,7 @@ impl Worker {
             config,
             archive,
             hot,
+            history_generation: 0,
             preferences: Arc::new(settings.clone()),
             settings,
             _directory_lock: lock,
@@ -1224,6 +1237,31 @@ impl Worker {
             archive_batch_bytes: 4 * 1024 * 1024,
         })
         .map_err(|_| CoreError::Configuration)
+    }
+    fn clear_all_history(&mut self) -> Result<u64, CoreError> {
+        // Exclude an export for the whole operation: it reads multiple pages
+        // and must not see a partially cleared history or recycled topic IDs.
+        let _slot = self
+            .export_slot
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CoreError::Busy)?;
+        let replacement = Self::hot_store(&self.settings)?;
+        self.archive.clear_all().map_err(|_| CoreError::Storage)?;
+
+        // Leave pending messages and caches intact if the archive rejects the
+        // write. Once committed, drop all processed messages, including ones
+        // that were still hot. Session actors and preferences stay in place.
+        self.hot = replacement;
+        self.tries.clear();
+        self.visible.clear();
+        self.searches.clear();
+        self.topic_previews = TopicPreviews::default();
+        self.tree_revisions.clear();
+        self.pending_hydration.clear();
+        self.degraded = false;
+        self.history_generation = self.history_generation.wrapping_add(1);
+        Ok(self.history_generation)
     }
     fn trie(&mut self, id: ConnectionId) -> Result<&mut TopicTrie, CoreError> {
         if !self.tries.contains_key(&id) && self.tries.len() >= 10 {
@@ -1568,7 +1606,13 @@ impl Worker {
                 topics_with_payload: meta.subtree_topics_with_payload,
                 subtree_messages: meta.subtree_message_count,
             });
-        let (messages, messages_truncated) = self.snapshot_messages(id, topic)?;
+        // An old window selection can refer to a topic removed by a clear.
+        // Still deliver the snapshot so the window can see the new generation.
+        let (messages, messages_truncated) = if topic.is_some() && selected_topic_stats.is_none() {
+            (Vec::new(), false)
+        } else {
+            self.snapshot_messages(id, topic)?
+        };
         let message_topics = messages
             .iter()
             .filter_map(|message| {
@@ -1584,6 +1628,7 @@ impl Worker {
             .saturating_add(sizes.wal)
             .saturating_add(sizes.shm);
         Ok(Snapshot {
+            history_generation: self.history_generation,
             preferences: self.preferences.clone(),
             profiles,
             connections,
@@ -2512,6 +2557,9 @@ impl Worker {
                         self.pending_hydration.remove(&id);
                     }
                     let _ = tx.send(result);
+                }
+                Request::ClearAllHistory(tx) => {
+                    let _ = tx.send(self.clear_all_history());
                 }
                 Request::Flush(tx) => {
                     let result = self.flush_all();

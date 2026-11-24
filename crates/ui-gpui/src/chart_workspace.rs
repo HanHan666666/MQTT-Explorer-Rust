@@ -124,6 +124,25 @@ impl ChartWorkspace {
         }
     }
 
+    pub(super) fn invalidate_history(&mut self, cx: &mut Context<Self>) {
+        let visible = self.visible;
+        for card in &self.cards {
+            card.update(cx, |card, cx| {
+                // Paused cards must release old samples as well. Keep the pause
+                // and all chart settings, but reject any in-flight old read.
+                card.cancel();
+                card.data = None;
+                card.hover = None;
+                card.error = None;
+                card.cleared_at = None;
+                if visible {
+                    card.refresh(cx);
+                }
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn set_time_format(&mut self, time_format: TimeFormat, cx: &mut Context<Self>) {
         if self.time_format == time_format {
             return;
@@ -388,6 +407,7 @@ impl ChartCard {
                     )
                     .await
                 }
+                Err(app_core::CoreError::NotFound) => Ok(ChartData::default()),
                 Err(error) => Err(error),
             };
             let _ = weak.update(cx, |this, cx| {

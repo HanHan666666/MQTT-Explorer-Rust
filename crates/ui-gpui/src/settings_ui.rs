@@ -1,7 +1,7 @@
 use super::*;
 use crate::time_ui::{TIME_FORMATS, format_name};
 use gpui_kit::component::{
-    button::ButtonVariants as _,
+    button::{ButtonVariant, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
 };
@@ -278,6 +278,16 @@ impl Explorer {
                             .child(Button::new("reset-pane-sizes").ghost().label("Reset pane sizes").on_click(cx.listener(|this,_,_,cx|{this.split_fraction=0.6;this.chart_fraction=0.42;cx.notify();})))
                             .child(Button::new("settings-charts-toggle").ghost().label(self.charts_toggle_label()).on_click(cx.listener(|this, _, _, cx| this.toggle_charts(cx))))
                             .child(Button::new("clear-local-history").ghost().label("Clear connection history").disabled(self.selected_connection.is_none()).on_click(cx.listener(|this,_,window,cx|this.confirm_clear(false,window,cx))))
+                            .child(
+                                Button::new("clear-all-history")
+                                    .ghost()
+                                    .icon(IconName::Trash)
+                                    .label("Clear all history")
+                                    .disabled(self.core.is_none() || self.clearing_all_history)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_clear_all_history(window, cx);
+                                    })),
+                            )
                     )
                     .child(
                         div().border_t_1().border_color(border).px_2().pt_2().child(
@@ -323,5 +333,55 @@ impl Explorer {
                     }),
             )
             .into_any_element()
+    }
+
+    fn confirm_clear_all_history(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let view = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let core = core.clone();
+            let view = view.clone();
+            alert
+                .title("Clear all local message history?")
+                .description("This permanently removes local messages for every connection in this workspace. Connection settings, subscriptions, saved charts, and broker data are kept. Connected brokers can still deliver messages after the clear.")
+                .confirm()
+                .ok_text("Clear all history")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let core = core.clone();
+                    let view = view.clone();
+                    let _ = view.update(cx, |this, cx| {
+                        this.clearing_all_history = true;
+                        this.error = None;
+                        this.notice = "Clearing local history…".into();
+                        cx.notify();
+                    });
+                    cx.spawn(async move |cx| {
+                        let result = core.clear_all_history().await;
+                        let _ = view.update_in(cx, |this, window, cx| {
+                            this.clearing_all_history = false;
+                            this.notice.clear();
+                            match result {
+                                Ok(generation) => {
+                                    this.accept_history_clear(generation, window, cx);
+                                    this.error = None;
+                                    this.notice = "All local message history cleared".into();
+                                }
+                                Err(app_core::CoreError::Busy) => {
+                                    this.error = Some("Unable to clear history while the application is busy. Finish any export and try again.".into());
+                                }
+                                Err(error) => {
+                                    this.error = Some(format!("Unable to clear history: {error}"));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    true
+                })
+        });
     }
 }

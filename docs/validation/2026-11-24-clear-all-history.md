@@ -1,0 +1,7 @@
+# Clear all local history
+
+On Windows and Docker Linux, the working tree passed formatting, the locked workspace check, all 152 workspace tests, strict all-target Clippy, and desktop startup with a disposable data directory. The Windows release executable also passed startup and exit. Native Windows input, macOS, and Wayland were not tested.
+
+The core tests injected a SQLite delete refusal and reopened the database. Both profiles' original payload bytes and the retention tombstone survived. After removing the refusal, a successful clear removed both archives and the tombstone, and a second reopen confirmed that the profiles, subscription, and saved chart remained. A separate loopback test cleared an unarchived message, confirmed that the session stayed connected, and reopened the database to verify that only the new message survived.
+
+In Docker Linux with Xvfb/Openbox and software OpenGL, two windows shared a connection to a disposable local broker. Choosing Cancel in the [confirmation dialog](../../dist/windows-clear-all-history-verified/confirm.png) left the selected message available. Confirming [cleared the tree and Value in the initiating window](../../dist/windows-clear-all-history-verified/cleared.png), and the same selection disappeared in the other window. A [newly delivered message](../../dist/windows-clear-all-history-verified/observer-new.png) appeared without reconnecting. No user data or public broker was used.

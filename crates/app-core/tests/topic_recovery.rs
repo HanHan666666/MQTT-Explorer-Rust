@@ -1209,6 +1209,155 @@ async fn failed_profile_deletion_preserves_config_and_history_after_reopen() {
 }
 
 #[tokio::test]
+async fn clearing_all_history_rolls_back_on_refusal_and_keeps_profile_settings() {
+    use app_core::{CoreError, PayloadLookup, config::SavedChart};
+    use archive_sqlite::repository::RetentionPolicy;
+    use domain::{Subscription, TopicFilter};
+
+    let path = temp_path();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let a = profile();
+    let mut b = profile();
+    b.name = "other broker".into();
+    for profile in [&a, &b] {
+        core.upsert_profile_with_password(profile.clone(), None)
+            .await
+            .unwrap();
+    }
+    let filters = vec![Subscription {
+        filter: TopicFilter::new("sensor/#").unwrap(),
+        qos: QoS::AtLeastOnce,
+    }];
+    core.replace_subscriptions(b.id, filters.clone())
+        .await
+        .unwrap();
+    let mut settings = core.settings().await.unwrap();
+    // Use the saved chart format so the fixture exercises the profile settings
+    // that a user already has on disk when clearing history.
+    let chart: SavedChart = serde_json::from_value(serde_json::json!({
+        "connection_id": a.id,
+        "topic": "sensor/value",
+        "interpolation": app_core::config::ChartInterpolation::default(),
+        "width": app_core::config::ChartWidth::default(),
+    }))
+    .unwrap();
+    settings.saved_charts.push(chart);
+    core.set_settings(settings.clone()).await.unwrap();
+    core.shutdown().await.unwrap();
+
+    let archive_path = path.join("history.sqlite");
+    let record = |connection_id, payload: &'static [u8]| ArchiveRecord {
+        topic: TopicName::new("sensor/value").unwrap(),
+        meta: MessageMeta {
+            id: MessageId::new(),
+            connection_id,
+            topic_id: TopicId(1),
+            received_at: SystemTime::now(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            duplicate: false,
+            payload_len: payload.len() as u64,
+            properties: None,
+            payload_state: PayloadState::PendingArchive,
+        },
+        payload: Bytes::from_static(payload),
+    };
+    let expired = record(a.id, b"expired");
+    let archived = [record(a.id, b"123"), record(b.id, &[0, 255, 1])];
+    {
+        let mut archive = Repository::open(&archive_path).unwrap();
+        archive
+            .append_batch(std::slice::from_ref(&expired))
+            .unwrap();
+        archive
+            .prune(RetentionPolicy {
+                max_logical_bytes: None,
+                max_messages: Some(0),
+                before: None,
+                max_tombstones: 10,
+            })
+            .unwrap();
+        archive.append_batch(&archived).unwrap();
+    }
+    // Refuse deleting one profile after the transaction has already deleted the
+    // tombstones. Both profiles and the separately deleted tombstones must survive.
+    rusqlite::Connection::open(&archive_path).unwrap().execute_batch(&format!(
+        "CREATE TRIGGER refuse_clear BEFORE DELETE ON profiles WHEN OLD.id = '{}'\n         BEGIN SELECT RAISE(ABORT, 'test refusal'); END;", b.id.0
+    )).unwrap();
+
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let window = core.for_window();
+    let selected = window
+        .topic_id(a.id, archived[0].topic.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        core.clear_all_history().await,
+        Err(CoreError::Storage)
+    ));
+    let snapshot = window
+        .snapshot(Some(a.id), Some(selected), String::new())
+        .await
+        .unwrap();
+    assert_eq!(snapshot.history_generation, 0);
+    assert_eq!(snapshot.messages[0].id, archived[0].meta.id);
+    drop(window);
+    core.shutdown().await.unwrap();
+
+    let core = CoreHandle::open(path.clone()).unwrap();
+    for item in &archived {
+        assert_eq!(
+            core.payload(item.meta.id).await.unwrap(),
+            PayloadLookup::Present(item.payload.clone())
+        );
+    }
+    assert_eq!(
+        core.payload(expired.meta.id).await.unwrap(),
+        PayloadLookup::Expired
+    );
+    assert!(core.profiles().await.unwrap().contains(&b));
+    rusqlite::Connection::open(&archive_path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_clear;")
+        .unwrap();
+    let window = core.for_window();
+    let selected = window
+        .topic_id(a.id, archived[0].topic.clone())
+        .await
+        .unwrap();
+    let generation = core.clear_all_history().await.unwrap();
+    let snapshot = window
+        .snapshot(Some(a.id), Some(selected), String::new())
+        .await
+        .unwrap();
+    assert_eq!(snapshot.history_generation, generation);
+    assert!(snapshot.topics.is_empty() && snapshot.messages.is_empty());
+    assert!(snapshot.selected_topic_stats.is_none());
+    drop(window);
+    core.shutdown().await.unwrap();
+
+    let reopened = CoreHandle::open(path.clone()).unwrap();
+    let saved = reopened.profiles().await.unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(saved.contains(&a) && saved.contains(&b));
+    assert_eq!(reopened.subscriptions(b.id).await.unwrap(), filters);
+    assert_eq!(reopened.settings().await.unwrap(), settings);
+    for item in archived.iter().chain([&expired]) {
+        assert_eq!(
+            reopened.payload(item.meta.id).await.unwrap(),
+            PayloadLookup::Unknown
+        );
+        let snapshot = reopened
+            .snapshot(Some(item.meta.connection_id), None, String::new())
+            .await
+            .unwrap();
+        assert!(snapshot.topics.is_empty() && snapshot.messages.is_empty());
+    }
+    reopened.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn decoding_retained_tombstone_reports_expired_payload() {
     let path = temp_path();
     std::fs::create_dir_all(&path).unwrap();

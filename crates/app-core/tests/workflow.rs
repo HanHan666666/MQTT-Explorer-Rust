@@ -325,6 +325,87 @@ fn core_futures_work_without_a_tokio_runtime_on_caller_thread() {
     worker.join().unwrap();
 }
 
+#[tokio::test]
+async fn clearing_all_history_discards_hot_messages_and_keeps_ingesting() {
+    timeout(Duration::from_secs(15), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send_next, wait_for_clear) = tokio::sync::oneshot::channel();
+        let (disconnected, finish_broker) = tokio::sync::oneshot::channel();
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0x10);
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            stream.write_all(b"\x30\x06\x00\x01told").await.unwrap();
+            wait_for_clear.await.unwrap();
+            stream.write_all(b"\x30\x06\x00\x01tnew").await.unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0xe0);
+            finish_broker.await.unwrap();
+        });
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        let profile = profile(port);
+        let id = profile.id;
+        let observer = core.for_window();
+        core.upsert_profile_with_password(profile, None)
+            .await
+            .unwrap();
+        core.connect(id).await.unwrap();
+        let wait_for_message = || async {
+            loop {
+                let snapshot = observer
+                    .snapshot(Some(id), None, String::new())
+                    .await
+                    .unwrap();
+                if let Some(message) = snapshot.messages.first() {
+                    return (message.id, snapshot.hot_bytes);
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let (old, hot_bytes) = wait_for_message().await;
+        assert_eq!(hot_bytes, 3);
+        let generation = core.clear_all_history().await.unwrap();
+        let cleared = observer
+            .snapshot(Some(id), None, String::new())
+            .await
+            .unwrap();
+        assert_eq!(cleared.history_generation, generation);
+        assert!(cleared.messages.is_empty() && cleared.topics.is_empty());
+        assert_eq!(cleared.hot_bytes, 0);
+        assert!(
+            cleared
+                .connections
+                .iter()
+                .any(|c| c.id == id && c.state == ConnectionState::Connected)
+        );
+        send_next.send(()).unwrap();
+        let (new, _) = wait_for_message().await;
+        assert_ne!(old, new);
+        assert_eq!(
+            core.payload(new).await.unwrap(),
+            PayloadLookup::Present(Bytes::from_static(b"new"))
+        );
+        assert_eq!(core.payload(old).await.unwrap(), PayloadLookup::Unknown);
+        let result = core.disconnect(id).await;
+        disconnected.send(()).unwrap();
+        broker.await.unwrap();
+        result.unwrap();
+        drop(observer);
+        core.shutdown().await.unwrap();
+        let reopened = CoreHandle::open(path.clone()).unwrap();
+        assert_eq!(
+            reopened.payload(new).await.unwrap(),
+            PayloadLookup::Present(Bytes::from_static(b"new"))
+        );
+        assert_eq!(reopened.payload(old).await.unwrap(), PayloadLookup::Unknown);
+        reopened.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(path);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn small_hot_budget_archives_messages_without_truncating() {
     timeout(Duration::from_secs(20), async {

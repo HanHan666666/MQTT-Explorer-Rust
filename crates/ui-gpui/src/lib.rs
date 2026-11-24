@@ -223,6 +223,8 @@ pub struct Explorer {
     error: Option<String>,
     notice: String,
     snapshot: Option<Snapshot>,
+    history_generation: u64,
+    clearing_all_history: bool,
     selected_connection: Option<ConnectionId>,
     selected_topic: Option<TopicId>,
     selected_topic_name: String,
@@ -477,7 +479,8 @@ impl Explorer {
                         match result {
                             Ok(mut snapshot) => {
                                 // A poll queued before a click must not restore its older rows.
-                                if tree_revision != view.tree_revision
+                                if snapshot.history_generation == view.history_generation
+                                    && tree_revision != view.tree_revision
                                     && let Some(current) = &view.snapshot
                                 {
                                     snapshot.topics = current.topics.clone();
@@ -511,6 +514,8 @@ impl Explorer {
             error,
             notice: String::new(),
             snapshot: None,
+            history_generation: 0,
+            clearing_all_history: false,
             selected_connection: None,
             selected_topic: None,
             selected_topic_name: String::new(),
@@ -612,11 +617,19 @@ impl Explorer {
     }
     fn apply_snapshot(
         &mut self,
-        snapshot: Snapshot,
+        mut snapshot: Snapshot,
         preferences_revision: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if snapshot.history_generation != self.history_generation {
+            self.accept_history_clear(snapshot.history_generation, window, cx);
+            // The request may have used a TopicId from before the clear.
+            snapshot.selected_topic_stats = None;
+            snapshot.messages.clear();
+            snapshot.messages_truncated = false;
+            snapshot.message_topics.clear();
+        }
         if !self.preferences_pending
             && preferences_revision == self.preferences_revision
             && self.persisted_settings.as_ref() != Some(&snapshot.preferences)
@@ -1142,6 +1155,29 @@ impl Explorer {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.history.clear();
         cx.notify();
+    }
+    fn accept_history_clear(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if generation <= self.history_generation {
+            return;
+        }
+        self.history_generation = generation;
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.messages.clear();
+            snapshot.messages_truncated = false;
+            snapshot.message_topics.clear();
+        }
+        self.reset_topic_viewport();
+        self.selected_topic = None;
+        self.selected_topic_stats = None;
+        self.selected_topic_name.clear();
+        self.reset_selection(window, cx);
+        self.chart_workspace
+            .update(cx, |charts, cx| charts.invalidate_history(cx));
     }
     fn export(
         &mut self,

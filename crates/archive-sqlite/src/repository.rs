@@ -632,6 +632,15 @@ impl Repository {
         tx.commit()?;
         Ok(())
     }
+    /// Clear the entire local archive in one transaction. These profile rows
+    /// own archived topics and messages; connection settings are stored separately.
+    pub fn clear_all(&mut self) -> Result<(), Error> {
+        let tx = self.connection.transaction()?;
+        tx.execute("DELETE FROM tombstones", [])?;
+        tx.execute("DELETE FROM profiles", [])?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn file_sizes(&self) -> Result<FileSizes, Error> {
         fn len(path: &Path, suffix: &str) -> Result<u64, std::io::Error> {
             let mut p = path.as_os_str().to_os_string();
