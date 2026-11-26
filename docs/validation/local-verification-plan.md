@@ -8,8 +8,8 @@ Mark each result as it is verified. `Pass` applies only to the conditions record
 
 | Task | Status | Observed result and remaining conditions |
 | --- | --- | --- |
-| E0 | In progress | Both disposable containers started; reference-client and Next workflows pending. |
-| E1 | — | |
+| E0 | Pass | EMQX 6.2.0 and Mosquitto 2.0.22 each delivered the exact QoS 1 sequence to Mosquitto CLI subscribers in MQTT 3.1.1 and 5. The Windows Next core workflow received and reopened three messages on each broker and protocol, publishing at QoS 0, 1 and 2. |
+| E1 | In progress | Broker trace and desktop playback pending. |
 | E2 | — | |
 | E3 | — | |
 | E4 | — | |
@@ -22,6 +22,11 @@ Mark each result as it is verified. `Pass` applies only to the conditions record
 
 - **Deferred:** macOS signing, notarization, and sleep/wake. These require an appropriate native macOS environment and release artifact.
 - **Out of scope for this round:** physical Raspberry Pi validation and AWS/Azure managed broker validation. No equivalent local run will be recorded as a result for these environments.
+
+### E0 fixture record
+
+- Docker Desktop `desktop-linux`, Linux/amd64, dedicated network `mqtt-next-local-qa-1126`. EMQX reported `6.2.0` through `emqx ctl status`, image `emqx/emqx@sha256:da01e1b51c2b60fa735a32922c697bcaa5bcf45c4c76b6ca8214111da752ff25`, with Windows loopback port `62770` mapped to TCP `1883`. The Mosquitto fixture reported `2.0.22`, image ID `sha256:c67558c60ca2993766c102601bdf94346fc2b2bc60f0281d30b410c013289176`, with loopback port `62771` mapped to TCP `1883`.
+- Mosquitto CLI `mosquitto_sub -C 1 -W 8 -q 1 -F '%t %q %p'` and `mosquitto_pub -q 1` used distinct client IDs and a unique topic per broker and protocol. Requested and delivered QoS were both 1. Next ran `cargo run --locked -p app-core --example workflow_probe -- <fresh-data-dir> 311|5 127.0.0.1 <port>` on Windows against source `0711057` (no Rust changes in the run checklist). All four runs read the three archived payload records after normal shutdown and reopen. This probe uses a manual subscription and is separate from E1's saved filter check.
 
 ## First batch: EMQX 6.2.0
 
