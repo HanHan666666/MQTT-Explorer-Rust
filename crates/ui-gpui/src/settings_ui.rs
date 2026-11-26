@@ -315,6 +315,15 @@ impl Explorer {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
+                                .when(self.snapshot.as_ref().is_some_and(|s| s.memory_profile == app_core::MemoryProfile::Compact), |d| {
+                                    let bytes = app_core::MemoryProfile::Compact.hot_bytes(&settings);
+                                    let limit = if bytes.is_multiple_of(1024 * 1024) {
+                                        format!("{} MiB", bytes / (1024 * 1024))
+                                    } else {
+                                        format!("{bytes} bytes")
+                                    };
+                                    d.child(div().text_sm().text_color(muted).child(format!("Compact mode · Hot cache limit {limit}")))
+                                })
                                 .child(div().text_sm().child("Hot payload budget (bytes)"))
                                 .child(
                                     Input::new(&self.fields.hot_limit)

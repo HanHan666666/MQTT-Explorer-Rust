@@ -6,6 +6,7 @@ use domain::{
 use rusqlite::{Connection, MAIN_DB, OptionalExtension, params};
 use std::{
     collections::HashMap,
+    num::NonZeroU16,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -153,6 +154,18 @@ fn parse_qos(value: i64) -> Result<QoS, Error> {
 
 impl Repository {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_with_cache_mib(
+            path,
+            NonZeroU16::new(64).expect("standard page cache is nonzero"),
+        )
+    }
+
+    /// SQLite interprets a negative cache size in KiB. This target applies
+    /// to this writer connection and is allocated as archive pages are used.
+    pub fn open_with_cache_mib(
+        path: impl AsRef<Path>,
+        cache_mib: NonZeroU16,
+    ) -> Result<Self, Error> {
         let path = path.as_ref().to_path_buf();
         let mut connection = Connection::open(&path)?;
         connection.pragma_update(None, "foreign_keys", true)?;
@@ -161,9 +174,7 @@ impl Repository {
             return Err(Error::InvalidData("WAL unavailable"));
         }
         connection.pragma_update(None, "synchronous", "NORMAL")?;
-        // Reuse index pages across archive batches. This is a per-connection
-        // target, and SQLite allocates pages as needed rather than up front.
-        connection.pragma_update(None, "cache_size", -65_536)?;
+        connection.pragma_update(None, "cache_size", -i64::from(cache_mib.get()) * 1024)?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > 2 {
             return Err(Error::SchemaVersion(version));

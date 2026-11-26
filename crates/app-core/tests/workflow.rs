@@ -535,6 +535,66 @@ async fn small_hot_budget_archives_messages_without_truncating() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_size_payload_can_displace_more_than_one_archive_batch() {
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = profile(listener.local_addr().unwrap().port());
+        let connection = profile.id;
+        let (ack, acknowledged) = tokio::sync::oneshot::channel();
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0x10);
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            let mut frames = Vec::new();
+            for seq in 0..501u16 {
+                frames.extend_from_slice(&[0x30, 5, 0, 1, b't']);
+                frames.extend_from_slice(&seq.to_be_bytes());
+            }
+            // The 2,048-byte QoS 1 publish needs all 501 small records to
+            // leave hot storage. One archive transaction holds at most 500.
+            frames.extend_from_slice(&[0x32, 0x85, 0x10, 0, 1, b't', 0, 7]);
+            frames.resize(frames.len() + 2048, 0xa5);
+            stream.write_all(&frames).await.unwrap();
+            assert_eq!(packet(&mut stream).await, (0x40, vec![0, 7]));
+            ack.send(()).unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0xe0);
+        });
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        core.set_settings(app_core::AppSettings {
+            hot_bytes: 2048,
+            max_payload_bytes: 2048,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        core.upsert_profile_with_password(profile, None)
+            .await
+            .unwrap();
+        core.connect(connection).await.unwrap();
+        acknowledged.await.unwrap();
+        core.disconnect(connection).await.unwrap();
+        broker.await.unwrap();
+        core.shutdown().await.unwrap();
+        {
+            let db = rusqlite::Connection::open(path.join("history.sqlite")).unwrap();
+            let mut query = db
+                .prepare("SELECT payload FROM archived_messages ORDER BY rowid")
+                .unwrap();
+            let mut saved = query.query_map([], |row| row.get::<_, Vec<u8>>(0)).unwrap();
+            for seq in 0..501u16 {
+                assert_eq!(saved.next().unwrap().unwrap(), seq.to_be_bytes());
+            }
+            assert_eq!(saved.next().unwrap().unwrap(), vec![0xa5; 2048]);
+            assert!(saved.next().is_none());
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_metadata_cache_reclaims_committed_entries_before_flushing() {
     timeout(Duration::from_secs(20), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

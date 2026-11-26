@@ -94,6 +94,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 "{}",
                 serde_json::json!({
                     "elapsed_s": start.elapsed().as_secs_f64(), "state": format!("{:?}", s.state),
+                    "memory_profile": format!("{:?}", snapshot.memory_profile),
                     "received": s.received_messages, "received_bytes": s.received_bytes,
                     "dropped": s.qos0_dropped, "rejected": s.unacknowledged_rejected,
                     "reconnects": s.reconnects, "invalid": s.invalid_messages, "oversized": s.oversized,

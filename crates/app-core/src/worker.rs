@@ -1,3 +1,4 @@
+use crate::MemoryProfile;
 use crate::config::{AppSettings, ConfigStore, CredentialVault, OsCredentialVault, TopicOrder};
 use archive_sqlite::repository::{ArchiveRecord, PayloadLookup, Repository};
 use bytes::Bytes;
@@ -34,6 +35,8 @@ type ListPreviewInput = Option<(Bytes, u64)>;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
+    #[error("MQTT_EXPLORER_MEMORY_MODE must be auto, standard or compact")]
+    InvalidMemoryMode,
     #[error("this data directory is already open in another process")]
     DirectoryInUse,
     #[error("another window changed the same preference; review its latest value and retry")]
@@ -244,6 +247,7 @@ pub struct Snapshot {
     /// Changes only after a committed workspace-wide history clear.
     pub history_generation: u64,
     pub preferences: Arc<AppSettings>,
+    pub memory_profile: MemoryProfile,
     pub profiles: Vec<ConnectionProfile>,
     pub connections: Vec<ConnectionSummary>,
     pub topics: Arc<[TopicRow]>,
@@ -1327,6 +1331,7 @@ struct Worker {
     config: ConfigStore,
     archive: Repository,
     hot: HotStore,
+    memory_profile: MemoryProfile,
     history_generation: u64,
     settings: AppSettings,
     tries: HashMap<ConnectionId, TopicTrie>,
@@ -1475,6 +1480,7 @@ impl Worker {
         runtime: tokio::runtime::Runtime,
         export_slot: Arc<Semaphore>,
     ) -> Result<Self, CoreError> {
+        let memory_profile = MemoryProfile::startup()?;
         std::fs::create_dir_all(&dir).map_err(|_| CoreError::Storage)?;
         let lock = std::fs::File::options()
             .read(true)
@@ -1490,9 +1496,16 @@ impl Worker {
         let config =
             ConfigStore::open(dir.join("config.sqlite")).map_err(|_| CoreError::Configuration)?;
         let settings = config.settings().map_err(|_| CoreError::Configuration)?;
-        let hot = Self::hot_store(&settings)?;
+        let hot = Self::hot_store(memory_profile, &settings)?;
         let history_path = dir.join("history.sqlite");
-        let archive = Repository::open(&history_path).map_err(|_| CoreError::Storage)?;
+        let archive = match memory_profile {
+            MemoryProfile::Standard => Repository::open(&history_path),
+            MemoryProfile::Compact => Repository::open_with_cache_mib(
+                &history_path,
+                std::num::NonZeroU16::new(8).expect("compact page cache is nonzero"),
+            ),
+        }
+        .map_err(|_| CoreError::Storage)?;
         config
             .attach_history(&history_path)
             .map_err(|_| CoreError::Storage)?;
@@ -1500,6 +1513,7 @@ impl Worker {
             config,
             archive,
             hot,
+            memory_profile,
             history_generation: 0,
             preferences: Arc::new(settings.clone()),
             settings,
@@ -1523,14 +1537,15 @@ impl Worker {
             pending_hydration: std::collections::HashSet::new(),
         })
     }
-    fn hot_store(settings: &AppSettings) -> Result<HotStore, CoreError> {
+    fn hot_store(profile: MemoryProfile, settings: &AppSettings) -> Result<HotStore, CoreError> {
         HotStore::new(StoragePolicy {
-            hot_bytes: usize::try_from(settings.hot_bytes).map_err(|_| CoreError::Configuration)?,
+            hot_bytes: usize::try_from(profile.hot_bytes(settings))
+                .map_err(|_| CoreError::Configuration)?,
             hard_payload_bytes: usize::try_from(settings.max_payload_bytes)
                 .map_err(|_| CoreError::Configuration)?,
-            metadata_count: usize::try_from(settings.metadata_count)
+            metadata_count: usize::try_from(profile.metadata_count(settings))
                 .map_err(|_| CoreError::Configuration)?,
-            read_cache_bytes: usize::try_from(settings.read_cache_bytes)
+            read_cache_bytes: usize::try_from(profile.read_cache_bytes(settings))
                 .map_err(|_| CoreError::Configuration)?,
             // Match the archive repository's bounded transaction row limit.
             archive_batch_count: 500,
@@ -1546,7 +1561,7 @@ impl Worker {
             .clone()
             .try_acquire_owned()
             .map_err(|_| CoreError::Busy)?;
-        let replacement = Self::hot_store(&self.settings)?;
+        let replacement = Self::hot_store(self.memory_profile, &self.settings)?;
         self.archive.clear_all().map_err(|_| CoreError::Storage)?;
 
         // Leave pending messages and caches intact if the archive rejects the
@@ -1802,24 +1817,18 @@ impl Worker {
         if self.hot.metadata_len() >= metadata_limit {
             self.hot.forget_archived(100);
         }
-        // Capacity checks and archive failure happen before acknowledging this envelope.
-        if self.hot.hot_bytes().saturating_add(message.payload.len()) > self.hot.policy().hot_bytes
+        // One legal maximum-sized message can need more than one transaction's
+        // worth of room in a compact store. Every successful flush makes progress.
+        while self.hot.hot_bytes().saturating_add(message.payload.len())
+            > self.hot.policy().hot_bytes
             || self.hot.metadata_len() >= metadata_limit
         {
-            // At hard capacity, a full batch may be needed to make enough
-            // room for the complete incoming payload.
-            if self.flush_one(false).is_err() {
+            if !matches!(self.flush_one(false), Ok(true)) {
                 return (false, envelope);
             }
             if self.hot.metadata_len() >= metadata_limit {
                 self.hot.forget_archived(100);
             }
-        }
-        if self.hot.metadata_len() >= self.hot.policy().metadata_count
-            || self.hot.hot_bytes().saturating_add(message.payload.len())
-                > self.hot.policy().hot_bytes
-        {
-            return (false, envelope);
         }
         let topic = message.topic.clone();
         let payload = message.payload.clone();
@@ -1879,7 +1888,10 @@ impl Worker {
         counters.1 = counters
             .1
             .saturating_add(envelope.message.payload.len() as u64);
-        if self.hot.hot_bytes() >= self.hot.policy().hot_bytes.saturating_mul(4) / 5
+        if (self.hot.hot_bytes() >= self.hot.policy().hot_bytes.saturating_mul(4) / 5
+            || self
+                .memory_profile
+                .should_archive(self.hot.unarchived_count()))
             && self.flush_one(true).is_err()
         {
             self.degraded = true;
@@ -1980,6 +1992,7 @@ impl Worker {
         Ok(Snapshot {
             history_generation: self.history_generation,
             preferences: self.preferences.clone(),
+            memory_profile: self.memory_profile,
             profiles,
             connections,
             topics,
@@ -2700,7 +2713,7 @@ impl Worker {
                             self.apply_tree_settings(&previous);
                             return Ok(());
                         }
-                        let replacement = Self::hot_store(&s)?;
+                        let replacement = Self::hot_store(self.memory_profile, &s)?;
                         // Signal all sessions before waiting for each one, and
                         // reject any relays queued by those generations.
                         self.generations.clear();

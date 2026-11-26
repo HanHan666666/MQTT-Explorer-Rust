@@ -8,11 +8,11 @@ import socket
 import sqlite3
 import struct
 import subprocess
+import sys
 import threading
 import time
 
 
-RATE = 8000
 BURSTS_PER_SECOND = 500
 TOPIC_COUNT = 128
 
@@ -35,7 +35,7 @@ def topic(seq):
     return f"archive-qa/topic-{seq % TOPIC_COUNT:03d}"
 
 
-def publish(port, seconds, payload_bytes, qos):
+def publish(port, seconds, payload_bytes, qos, rate):
     padding = b"x" * (payload_bytes - 8)
     with socket.create_connection(("127.0.0.1", port), timeout=5) as peer:
         peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -43,11 +43,11 @@ def publish(port, seconds, payload_bytes, qos):
         with peer.makefile("rb") as reader:
             if reader.read(4) != b"\x20\x02\x00\x00":
                 raise ValueError("publisher did not receive successful CONNACK")
-            return paced_send(peer, reader, seconds, padding, qos)
+            return paced_send(peer, reader, seconds, padding, qos, rate)
 
 
-def paced_send(peer, reader, seconds, padding, qos):
-    count = RATE * seconds
+def paced_send(peer, reader, seconds, padding, qos, rate):
+    count = rate * seconds
     # Read PUBACKs concurrently. Waiting once per 2 ms burst can turn ACK
     # coalescing or TCP delayed ACKs into a publisher-side rate limit.
     condition = threading.Condition()
@@ -75,7 +75,7 @@ def paced_send(peer, reader, seconds, padding, qos):
     try:
         # Prebuild the stable topic prefixes outside the timed loop.
         topics = [mqtt_string(topic(i).encode()) for i in range(TOPIC_COUNT)]
-        burst_size = RATE // BURSTS_PER_SECOND
+        burst_size = rate // BURSTS_PER_SECOND
         start = time.monotonic()
         max_late = 0.0
         for batch in range(seconds * BURSTS_PER_SECOND):
@@ -158,7 +158,7 @@ def run(args):
                 # Give the subscriber time to install its saved subscriptions.
                 # Sequence verification catches any missed startup publishes.
                 time.sleep(1)
-                traffic = publish(args.port, args.seconds, args.payload_bytes, args.qos)
+                traffic = publish(args.port, args.seconds, args.payload_bytes, args.qos, args.rate)
                 before_drain = samples(log)[-1]
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline and samples(log)[-1]["received"] < traffic["sent"]:
@@ -179,9 +179,13 @@ def run(args):
               "hot_mib": args.hot_mib, "archive_mib": args.archive_mib, "last_during_send": before_drain,
               "before_explicit_flush": final, "after_flush": history[-1], "peak_pending": peak_pending,
               "reopened_archive": files, "archive_file_bytes": os.path.getsize(path / "history.sqlite")}
+    if sys.platform.startswith("linux"):
+        # In this standalone harness the Rust receiver is the only child process.
+        import resource
+        result["receiver_peak_rss_kib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, indent=2), flush=True)
-    if code or traffic["rate"] < RATE * 0.999 or peak_pending > 2 * RATE or files["missing"] or files["duplicates"] or files["invalid"] or final["evicted"] or any(
+    if code or traffic["rate"] < args.rate * 0.999 or peak_pending > 2 * args.rate or files["missing"] or files["duplicates"] or files["invalid"] or final["evicted"] or any(
             final[key] for key in ("dropped", "rejected", "reconnects", "invalid", "oversized", "archive_failures")):
         raise SystemExit(1)
 
@@ -191,6 +195,7 @@ if __name__ == "__main__":
     parser.add_argument("probe", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--port", type=int, default=18884)
+    parser.add_argument("--rate", type=int, default=8000, choices=range(500, 8001, 500), metavar="500..8000 (steps of 500)")
     parser.add_argument("--seconds", type=int, default=180, choices=range(1, 901), metavar="1..900")
     parser.add_argument("--payload-bytes", type=int, default=64, choices=range(8, 513), metavar="8..512")
     parser.add_argument("--archive-mib", type=int, default=4096)

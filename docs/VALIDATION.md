@@ -4,6 +4,8 @@ Status as of 2026-11-20: functional alpha, with full v1 acceptance still open. T
 
 ## Current application and core
 
+- The [compact memory study](benchmarks/2026-11-26-compact-memory.md) records 120,000 exact messages at 1,000/s in both profiles, receiver RSS and desktop RSS, and the missing deliveries at higher QoS 0 rates in a 512 MiB Linux container. Raspberry Pi hardware validation remains open.
+
 - The [complete classic issue review](validation/2026-11-25-upstream-complete-review.md) gives all 568 workbook entries a disposition, verifies the MQTT 3.1.1 subscription reconciliation and MQTT 5 resume error, and records 184 tests each on Windows and Docker Linux. It links the earlier desktop regressions and lists limits of the external verification cases.
 - The [8,000 messages/s archive validation](benchmarks/2026-11-25-archive-8000-per-second.md) ran for 180 seconds per QoS level against a Docker Linux loopback broker. QoS 0 and QoS 1 each produced 1,440,000 verified archive rows with zero missing, duplicate or invalid records after explicit flush and reopening. Windows and Docker Linux passed 162 tests each. This is a controlled release-core result, not a desktop quit, quota-pressure or power-loss test.
 - The [million-message Topic Tree benchmark](benchmarks/2026-11-25-million-message-topic-tree.md) used a million-row archive and continuous loopback traffic. In the heavy live trial, expansion p95 went from 289 to 154 ms and collapse p95 from 313 to 121 ms. The lighter default trial showed no consistent click-to-paint gain. Windows and Docker Linux passed 161 tests and startup checks. The live test also reproduced the outstanding shutdown flush deadline; successful reception is not evidence of durable archive writes.

@@ -9,3 +9,5 @@ Use the SPEC matrix of topic counts, message rates, payload sizes, broker counts
 The [SQLite spike](../spikes/sqlite.md) has a simplified schema and measures only isolated batch throughput and file snapshots. Its output is useful for feasibility but cannot establish production performance, peak WAL usage or physical write amplification. Reports must identify such limitations and avoid treating a single measurement as a release guarantee.
 
 The [integrated app-core loopback probe](core-probe.md) exercises ingestion and archive writes with a bounded local fixture. It documents the counters it can and cannot observe.
+
+The [compact memory study](2026-11-26-compact-memory.md) compares peak receiver RSS and byte-exact archive readback under constrained Linux memory, and measures an idle GPUI window separately.
