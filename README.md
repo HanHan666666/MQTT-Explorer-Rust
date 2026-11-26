@@ -6,6 +6,16 @@ A native desktop MQTT explorer for Windows, macOS and Linux, built in Rust. This
 
 On 2026-11-16, the Windows workspace passed 65 tests and Clippy on the feature snapshot. Formatting and native startup checks, a Windows release build and Linux checks, linking and headless startup passed on earlier snapshots. An experimental [Windows portable archive](dist/mqtt-explorer-next-0.1.0-windows-portable.zip) was assembled for local evaluation; it predates Will, publish properties and binary input support. An updated release build and archive, installer and upgrade tests, and full platform acceptance remain open.
 
+## Screenshots
+
+[![Topic tree, pinned sensor charts, and a color-coded diff of a Gzip-compressed JSON payload](docs/design/images/readme-workspace.png)](docs/design/images/readme-workspace.png)
+
+| Connection setup | Message history |
+| :---: | :---: |
+| <a href="docs/design/images/readme-connection.png"><img src="docs/design/images/readme-connection.png" width="360" alt="Broker profile editor with protocol, TLS, and authentication settings"></a> | <a href="docs/design/images/readme-history.png"><img src="docs/design/images/readme-history.png" width="260" alt="Decoded message history with an older message selected and CSV and JSONL export buttons"></a> |
+
+Captured in the desktop app with sample telemetry. Select any screenshot to view it at full size.
+
 ## Prerequisites
 
 - Rust 1.98.1, pinned in `rust-toolchain.toml`.
