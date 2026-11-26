@@ -18,7 +18,7 @@ Mark each result as it is verified. `Pass` applies only to the conditions record
 | N1 | Partial | Private Docker bridge, dual-address DNS, single-family listeners, prompt refusal and fallback with a stalled IPv6 address verified. Physical LAN, connect-only latency and SNI routing were not exercised. |
 | B1 | Partial | Next passed MQTT 3.1.1 on ActiveMQ Classic 6.1.7 and archived all ten test messages across a Mosquitto bridge restart. Reference clients verified exact retained clear during interleaved traffic. The original deployments and sustained simultaneous load were unavailable. |
 | U1 | In progress | Linux Xvfb confirmed correct Topic, Value and Publish fields for text, empty and binary payloads and an explicit empty topic level. Live insert and selection trials in progress. |
-| L1 | In progress | The short desktop run reopened 389 of 400 reference-observed QoS 1 sequences; only the 11 during the controlled outage/reconnect were absent. A one-hour run is in progress. |
+| L1 | Partial | The 40-second and one-hour desktop runs had no unexplained gaps or duplicates after archive reopen. Each intentionally interrupted clean session missed 11 messages. Software-rendered Linux CPU was high; queue counters, high-rate desktop bursts and overnight behavior remain open. |
 
 - **Deferred:** macOS signing, notarization, and sleep/wake. These require an appropriate native macOS environment and release artifact.
 - **Out of scope for this round:** physical Raspberry Pi validation and AWS/Azure managed broker validation. No equivalent local run will be recorded as a result for these environments.
@@ -64,6 +64,17 @@ Mark each result as it is verified. `Pass` applies only to the conditions record
 
 - Apache ActiveMQ Classic reported 6.1.7 (`apache/activemq-classic:6.1.7`, manifest digest `sha256:b2727c008ccc51fd45a8011fa1b2f1666bcc031766f0a9e6f3598bc7fdf3cb5e`). The Linux Next `transport_probe` over TCP with MQTT 3.1.1 passed QoS 0/1/2, retained replay and exact-topic cleanup. A Mosquitto CLI QoS 1 publisher and fresh subscriber checked that a non-retained publication was not replayed after a successful SUBACK and a three-second observation. Separate retained topics were created; a zero-byte retained publish cleared one while the unrelated retained topic still replayed. A live subscriber saw all ten QoS 1 sequences in order across the interleaved set/clear. This was a short, sequential fixture, not sustained load or Red Hat AMQ.
 - Two local Mosquitto 2.0.22 brokers bridged an isolated namespace at QoS 1. A reference subscriber received sequences 1–5 before restarting the source broker and 6–10 after the bridge's successful CONNACK. A separate run used Next's `archive_endurance` core probe as the downstream subscriber and recorded exactly ten messages with no drops, rejections or archive failures; all ten exact payloads and MQTT flags matched after flush, normal shutdown and SQLite reopen. Next remained connected to the destination broker. Nothing was published during the source outage. HiveMQ policy and the Home Assistant bridge were not exercised.
+
+### L1 desktop soak
+
+- Linux debug desktop under Xvfb/Openbox with software OpenGL, a fresh archive and one MQTT 3.1.1 clean session to EMQX 6.2.0. A reference publisher sent one numbered QoS 1 message every 100 ms, and a separate subscriber stayed connected during an interruption of the desktop's loopback relay. The relay observed two desktop connections in each run. The desktop closed normally before independent SQLite readback.
+
+| Duration | Offered / publisher PUBACKs | Reference unique | Reopened archive unique | Missing from archive | Duplicates / extra |
+| --- | ---: | ---: | ---: | --- | --- |
+| 40 seconds | 400 / 400 | 400 | 389 | 201–211 during interruption and resubscription | 0 / 0 |
+| 60 minutes | 36,000 / 36,000 | 36,000 | 35,989 | 18,001–18,011 during interruption and resubscription | 0 / 0 |
+
+- In the hour run, the final database was 15,183,872 bytes. App process RSS ranged from 231,520 to 258,616 KiB. At 10-second intervals, process CPU averaged 6.45 logical cores (range 2.38–8.15) under software rendering; no matched native or accelerated comparison was part of this run. A late capture at about 58 minutes showed the connected desktop with sequence 34,920. The 360 sampled input commands completed at p95 132.7 ms, measured at the `xdotool` process boundary rather than at paint. The harness did not expose the application's queue, admission or drop counters. It did not include high-rate desktop bursts, a foreground/background comparison, a 24-hour run, or a crash/reopen test. The separate [8,000 messages/s release-core result](../benchmarks/2026-11-25-archive-8000-per-second.md) measures a different workload.
 
 ## First batch: EMQX 6.2.0
 
