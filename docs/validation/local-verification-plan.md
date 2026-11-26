@@ -9,16 +9,16 @@ Mark each result as it is verified. `Pass` applies only to the conditions record
 | Task | Status | Observed result and remaining conditions |
 | --- | --- | --- |
 | E0 | Pass | EMQX 6.2.0 and Mosquitto 2.0.22 each delivered the exact QoS 1 sequence to Mosquitto CLI subscribers in MQTT 3.1.1 and 5. The Windows Next core workflow received and reopened three messages on each broker and protocol, publishing at QoS 0, 1 and 2. |
-| E1 | In progress | Linux Xvfb passed on EMQX 6.2.0 for MQTT 3.1.1 and 5 with broker-observed SUBSCRIBE/SUBACK and exact Tree, Value and History playback. Native Windows follow-up pending. |
+| E1 | Pass | Native Windows and Docker Linux Xvfb passed on EMQX 6.2.0 for MQTT 3.1.1 and 5. Clicking Connect alone produced a successful QoS 1 SUBACK. Both sequences appeared in the desktop and were read back from the reopened local archive. |
 | E2 | Pass | EMQX 6.2.0: both protocols stayed connected through four keepalive exchanges, recovered from a controlled interruption, and stopped retrying after user disconnect. MQTT 3.1.1 filter reconciliation and MQTT 5 same-process resume and new-process guidance passed. |
 | E3 | Pass | Next core and the reference client agreed on wildcard scope, ACL outcomes and rejected SUBACKs. An exact retained clear preserved unrelated retained data and local history in both protocols. The desktop presentation of the diagnostics was not tested. |
 | E4 | Partial | Windows and Docker Linux passed all four transports, certificate rejection, and Ed25519 against Mosquitto in both MQTT versions. Windows platform roots correctly rejected the uninstalled CA; a positive OS trust-store case and the original Let's Encrypt chain remain unverified. |
-| W1 | In progress | Native Windows pointer and window inspection available. |
+| W1 | In progress | Native Windows wheel and scrollbar drag moved only the Topic Tree; splitter resize, focused Value Select All and clipboard paste into Publish worked. Checking window size and display conditions. |
 | W2 | In progress | Portable build opened five fresh data directories without elevation; warm-cache first window handle in 325–373 ms. A non-directory data path was refused with exit 1; marker hash unchanged. Explorer launch and profile persistence pending. |
-| N1 | Partial | Private Docker bridge, dual-address DNS, single-family listeners and prompt refusal verified. A stalled address, physical LAN, connect-only latency and SNI routing were not exercised. |
-| B1 | Partial | Next passed MQTT 3.1.1 on ActiveMQ Classic 6.1.7. Reference clients verified retained clear during interleaved traffic and delivery on both sides of a Mosquitto bridge restart. Next was not the bridge subscriber, and the original deployments were unavailable. |
-| U1 | — | |
-| L1 | — | |
+| N1 | Partial | Private Docker bridge, dual-address DNS, single-family listeners, prompt refusal and fallback with a stalled IPv6 address verified. Physical LAN, connect-only latency and SNI routing were not exercised. |
+| B1 | Partial | Next passed MQTT 3.1.1 on ActiveMQ Classic 6.1.7 and archived all ten test messages across a Mosquitto bridge restart. Reference clients verified exact retained clear during interleaved traffic. The original deployments and sustained simultaneous load were unavailable. |
+| U1 | In progress | Linux Xvfb confirmed correct Topic, Value and Publish fields for text, empty and binary payloads and an explicit empty topic level. Live insert and selection trials in progress. |
+| L1 | In progress | The short desktop run reopened 389 of 400 reference-observed QoS 1 sequences; only the 11 during the controlled outage/reconnect were absent. A one-hour run is in progress. |
 
 - **Deferred:** macOS signing, notarization, and sleep/wake. These require an appropriate native macOS environment and release artifact.
 - **Out of scope for this round:** physical Raspberry Pi validation and AWS/Azure managed broker validation. No equivalent local run will be recorded as a result for these environments.
@@ -31,6 +31,7 @@ Mark each result as it is verified. `Pass` applies only to the conditions record
 ### E1 saved subscription
 
 - On Docker Linux, `cargo build --locked -p desktop` and `--smoke-test` passed. A fresh profile and one exact QoS 1 filter were preloaded per protocol. On Xvfb/Openbox, clicking only **Connect** triggered EMQX's client trace `SUBSCRIBE` and matching `SUBACK` with reason code `1` (granted QoS 1) for MQTT 3.1.1 and 5. After the SUBACK, a separate publisher received both QoS 1 PUBACKs. The Topic Tree showed sequence `0002`; Value and expanded History showed `0001` and `0002`. An orderly exit and independent SQLite reopen confirmed both payloads in order for each protocol. This covers a generated profile on EMQX 6.2.0; the upstream reporter's private broker configuration was unavailable.
+- The native Windows portable build (SHA-256 `E400B7C7B8E0F17F22C800D5F2AB6AAB23404E3FA8EC9ACEAC52776F1CF61FD9`) repeated the same exercise for both protocols through the isolated Windows loopback port. EMQX traced the matching QoS 1 SUBACKs, and the reference Mosquitto CLI received two positive PUBACKs per protocol. Both pairs were visible in Value and expanded History; the two exact payloads and their QoS were verified by SQLite readback after closing each app normally.
 
 ### E2 reconnect and session state
 
@@ -50,12 +51,13 @@ Mark each result as it is verified. `Pass` applies only to the conditions record
 
 ### N1 private network and DNS
 
-- A Mosquitto CLI publisher received CONNACK/PUBACK on the private Docker bridge. `transport_probe 311 tcp <address-or-hostname> 1883 - - - - - -` exchanged exact QoS 0/1/2 payloads and verified retained replay/clear on Mosquitto 2.0.22. The numeric IPv4 run completed in 1.099 s. On a dedicated IPv6-enabled Docker bridge, `getent ahosts` returned AAAA before A. Broker logs confirmed IPv6 with both listeners (0.805 s) and with the IPv6-only listener (1.086 s), and IPv4 with the IPv4-only listener after the IPv6 address refused the connection (0.975 s). The dual-address name at an unbound port returned `Connection refused` in 291 ms. Times include Docker invocation and, for success, the entire exchange; they are not connection-only latency. This did not exercise a stalled first address, physical LAN or SNI destination routing.
+- A Mosquitto CLI publisher received CONNACK/PUBACK on the private Docker bridge. `transport_probe 311 tcp <address-or-hostname> 1883 - - - - - -` exchanged exact QoS 0/1/2 payloads and verified retained replay/clear on Mosquitto 2.0.22. The numeric IPv4 run completed in 1.099 s. On a dedicated IPv6-enabled Docker bridge, `getent ahosts` returned AAAA before A. Broker logs confirmed IPv6 with both listeners (0.805 s) and with the IPv6-only listener (1.086 s), and IPv4 with the IPv4-only listener after the IPv6 address refused the connection (0.975 s). The dual-address name at an unbound port returned `Connection refused` in 291 ms. Times include Docker invocation and, for success, the entire exchange; they are not connection-only latency.
+- A separate dual-address fixture silently dropped outbound IPv6 SYNs only in its disposable client container. The DROP counter increased, while Next connected from IPv4 and completed the MQTT 3.1.1 probe in 395 ms including Docker invocation. Mosquitto CLI 2.0.11 on the same hostname timed out at 15 s; the IPv4 literal received CONNACK and PUBACK. No host firewall settings changed. Physical LAN and SNI destination routing remain untested.
 
 ### B1 ActiveMQ and bridge
 
 - Apache ActiveMQ Classic reported 6.1.7 (`apache/activemq-classic:6.1.7`, manifest digest `sha256:b2727c008ccc51fd45a8011fa1b2f1666bcc031766f0a9e6f3598bc7fdf3cb5e`). The Linux Next `transport_probe` over TCP with MQTT 3.1.1 passed QoS 0/1/2, retained replay and exact-topic cleanup. A Mosquitto CLI QoS 1 publisher and fresh subscriber checked that a non-retained publication was not replayed after a successful SUBACK and a three-second observation. Separate retained topics were created; a zero-byte retained publish cleared one while the unrelated retained topic still replayed. A live subscriber saw all ten QoS 1 sequences in order across the interleaved set/clear. This was a short, sequential fixture, not sustained load or Red Hat AMQ.
-- Two local Mosquitto 2.0.22 brokers bridged an isolated namespace at QoS 1. A reference subscriber received sequences 1–5 before restarting the source broker and 6–10 after the bridge's successful CONNACK, with no gaps or duplicates among those messages. Nothing was published during the outage. This was not a test of Next as a downstream subscriber, HiveMQ policy, or a Home Assistant bridge.
+- Two local Mosquitto 2.0.22 brokers bridged an isolated namespace at QoS 1. A reference subscriber received sequences 1–5 before restarting the source broker and 6–10 after the bridge's successful CONNACK. A separate run used Next's `archive_endurance` core probe as the downstream subscriber and recorded exactly ten messages with no drops, rejections or archive failures; all ten exact payloads and MQTT flags matched after flush, normal shutdown and SQLite reopen. Next remained connected to the destination broker. Nothing was published during the source outage. HiveMQ policy and the Home Assistant bridge were not exercised.
 
 ## First batch: EMQX 6.2.0
 
