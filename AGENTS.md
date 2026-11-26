@@ -5,6 +5,7 @@ These instructions apply to the whole Rust workspace. Start with the [developmen
 ## Working agreements
 
 - Fix one observable problem at a time. For a bug, add a test that fails on the old behavior when practical. Avoid unrelated renames, formatting churn, and abstractions with no concrete caller.
+- After verifying a completed change, make a focused local Git commit before moving on or handing off. Keep unrelated work out of the commit.
 - Keep changes with their owner: `apps/desktop` handles process and window lifetime; `ui-gpui` presents state; `app-core` coordinates storage and sessions. Keep SQL in the persistence layer, wire-version differences in `mqtt-adapter`, and connection state transitions in `session-manager`. Keep `domain` independent of GPUI and I/O.
 - Preserve public APIs, stored profiles and history, MQTT behavior, and user interactions unless the task explicitly changes them. Before making a breaking change, describe who is affected and agree on a migration or compatibility plan. For a new production dependency or an upgrade to GPUI, explain why the existing code and pinned dependencies are insufficient.
 - Use the toolchain in `rust-toolchain.toml` and APIs from the versions in `Cargo.lock`. Prefer a borrowed slice or shared `Bytes` over copying payloads on hot paths; keep a clone when it makes ownership clearer and its cost is small. Do not introduce first-party `unsafe` code.
