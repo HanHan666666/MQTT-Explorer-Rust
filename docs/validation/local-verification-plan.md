@@ -10,9 +10,9 @@ Mark each result as it is verified. `Pass` applies only to the conditions record
 | --- | --- | --- |
 | E0 | Pass | EMQX 6.2.0 and Mosquitto 2.0.22 each delivered the exact QoS 1 sequence to Mosquitto CLI subscribers in MQTT 3.1.1 and 5. The Windows Next core workflow received and reopened three messages on each broker and protocol, publishing at QoS 0, 1 and 2. |
 | E1 | In progress | Linux Xvfb passed on EMQX 6.2.0 for MQTT 3.1.1 and 5 with broker-observed SUBSCRIBE/SUBACK and exact Tree, Value and History playback. Native Windows follow-up pending. |
-| E2 | — | |
-| E3 | In progress | Reference subscribers confirmed wildcard scope, explicit dollar filter and exact retained clear on Mosquitto. Next diagnostics and archive checks pending. |
-| E4 | In progress | Both MQTT versions passed all four transports, three certificate rejection cases on TLS and WSS, and both secure transports with an Ed25519 identity on Linux/Mosquitto. Native platform-root check pending. |
+| E2 | Pass | EMQX 6.2.0: both protocols stayed connected through four keepalive exchanges, recovered from a controlled interruption, and stopped retrying after user disconnect. MQTT 3.1.1 filter reconciliation and MQTT 5 same-process resume and new-process guidance passed. |
+| E3 | Pass | Next core and the reference client agreed on wildcard scope, ACL outcomes and rejected SUBACKs. An exact retained clear preserved unrelated retained data and local history in both protocols. The desktop presentation of the diagnostics was not tested. |
+| E4 | Partial | Windows and Docker Linux passed all four transports, certificate rejection, and Ed25519 against Mosquitto in both MQTT versions. Windows platform roots correctly rejected the uninstalled CA; a positive OS trust-store case and the original Let's Encrypt chain remain unverified. |
 | W1 | In progress | Native Windows pointer and window inspection available. |
 | W2 | In progress | Portable build opened five fresh data directories without elevation; warm-cache first window handle in 325–373 ms. A non-directory data path was refused with exit 1; marker hash unchanged. Explorer launch and profile persistence pending. |
 | N1 | Partial | Private Docker bridge, dual-address DNS, single-family listeners and prompt refusal verified. A stalled address, physical LAN, connect-only latency and SNI routing were not exercised. |
@@ -31,6 +31,22 @@ Mark each result as it is verified. `Pass` applies only to the conditions record
 ### E1 saved subscription
 
 - On Docker Linux, `cargo build --locked -p desktop` and `--smoke-test` passed. A fresh profile and one exact QoS 1 filter were preloaded per protocol. On Xvfb/Openbox, clicking only **Connect** triggered EMQX's client trace `SUBSCRIBE` and matching `SUBACK` with reason code `1` (granted QoS 1) for MQTT 3.1.1 and 5. After the SUBACK, a separate publisher received both QoS 1 PUBACKs. The Topic Tree showed sequence `0002`; Value and expanded History showed `0001` and `0002`. An orderly exit and independent SQLite reopen confirmed both payloads in order for each protocol. This covers a generated profile on EMQX 6.2.0; the upstream reporter's private broker configuration was unavailable.
+
+### E2 reconnect and session state
+
+- A temporary Linux app-core probe used a loopback relay to EMQX 6.2.0. With 2 s keepalive, both fresh-session protocols stayed on one connection through four PINGREQ/PINGRESP exchanges over 8 s. An interrupted socket recovered once, resubscribed, and delivered exactly one expected QoS 1 payload. User disconnect sent DISCONNECT; the relay saw no further connection for 5 s.
+- With MQTT 3.1.1, a reference client created an unrelated unmanaged subscription on the same persistent Client ID. A first Next process resumed and recorded the original saved filter. A second process edited the filters offline and resumed with session present. Wire capture showed the old UNSUBSCRIBE/UNSUBACK and the new SUBSCRIBE/SUBACK. Fresh publications matched the new and unmanaged filters; the old filter no longer delivered.
+- With MQTT 5 and 120 s session expiry, the same process received session present on reconnect, did not send a second SUBSCRIBE, and received the exact payload. A fresh process reopening a profile with an existing broker session stopped with `persistent_session_unavailable` and did not retry. The Linux Xvfb desktop also reported that a different Client ID or **Clean start** is needed, and the relay observed only one connection over 7 s. These are controlled local results, not a test of the network or settings from the classic reports.
+
+### E3 filters, permissions and retain
+
+- In both protocols, the Linux Next core and Mosquitto 2.0.22 reference subscribers received the two ordinary retained topics with `#`, excluded the dollar namespace, and received its retained value with the explicit filter. Next acknowledged the exact QoS 1 retained clear. Fresh subscriptions confirmed the target was absent while both unrelated ordinary and dollar-prefixed values replayed. After flush, shutdown and reopening, every original message ID and payload remained in the local archive.
+- On default EMQX 6.2.0, the reference client observed denied `#` subscriptions from the non-loopback Docker network (SUBACK 128 in MQTT 3.1.1, 135 in MQTT 5). Next stayed connected and recorded one subscription error and zero messages in each case. On a separate Mosquitto ACL fixture, Next's tracked QoS 1 publish reported MQTT 5 `BrokerRejected(135)` when denied. The equivalent MQTT 3.1.1 PUBACK reports protocol acknowledgement even when the broker log records denial; it does not establish delivery. That Mosquitto configuration granted SUBACKs and applied its ACL on publish/delivery. The temporary Linux project used the current workspace source and resolved dependencies offline outside the workspace lockfile; these diagnostics were observed at the app-core layer.
+
+### E4 transports and certificates
+
+- The locked adapter `transport_probe` on native Windows and Docker Linux exercised MQTT 3.1.1 and 5 over TCP, TLS, WS and WSS on Mosquitto 2.0.22. It waited for the SUBACK, checked exact payloads and QoS 0/1/2, observed the retained QoS 2 replay, and cleared the test value. The TLS and WSS listeners required client authentication and accepted the fixture CA with a valid client key/certificate. Windows used loopback-only relay ports for the additional listeners.
+- Each platform and protocol rejected a mismatched hostname, unknown CA, and missing required client identity over TLS and WSS (12 negative cases per platform). An OpenSSL 3.0.22 Ed25519 client identity signed by the fixture CA passed both secure transports in both MQTT versions on both platforms. A native Windows platform-roots probe rejected the private CA with `UnknownIssuer`; the trust store was not changed. A positively trusted native chain and the historical Let's Encrypt chain were unavailable.
 
 ### N1 private network and DNS
 
