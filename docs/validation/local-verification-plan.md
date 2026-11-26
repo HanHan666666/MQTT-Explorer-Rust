@@ -1,6 +1,27 @@
 # Local verification plan for outstanding MQTT Explorer issues
 
-This plan follows the [upstream issue review](2026-11-25-upstream-complete-review.md). It groups entries marked `External verification` in the [issue matrix](2026-11-25-upstream-issue-matrix.md) by what can be checked on a Windows desktop or with local Docker fixtures. All checks below are planned. The existing [validation record](../VALIDATION.md) and [archive endurance report](../benchmarks/2026-11-25-archive-8000-per-second.md) remain the evidence for earlier runs.
+This plan follows the [upstream issue review](2026-11-25-upstream-complete-review.md). It groups entries marked `External verification` in the [issue matrix](2026-11-25-upstream-issue-matrix.md) by what can be checked on a Windows desktop or with local Docker fixtures. The existing [validation record](../VALIDATION.md) and [archive endurance report](../benchmarks/2026-11-25-archive-8000-per-second.md) remain the evidence for earlier runs.
+
+## Run checklist: 2026-11-26
+
+Mark each result as it is verified. `Pass` applies only to the conditions recorded here. `Partial` means some checks ran and the remainder is listed. `Blocked` identifies a missing environment or fixture. A dash means the check has no result yet.
+
+| Task | Status | Observed result and remaining conditions |
+| --- | --- | --- |
+| E0 | In progress | Both disposable containers started; reference-client and Next workflows pending. |
+| E1 | — | |
+| E2 | — | |
+| E3 | — | |
+| E4 | — | |
+| W1 | — | |
+| W2 | — | |
+| N1 | — | |
+| B1 | — | |
+| U1 | — | |
+| L1 | — | |
+
+- **Deferred:** macOS signing, notarization, and sleep/wake. These require an appropriate native macOS environment and release artifact.
+- **Out of scope for this round:** physical Raspberry Pi validation and AWS/Azure managed broker validation. No equivalent local run will be recorded as a result for these environments.
 
 ## First batch: EMQX 6.2.0
 
@@ -27,4 +48,4 @@ This plan follows the [upstream issue review](2026-11-25-upstream-complete-revie
 
 - Use synthetic messages and credentials, new data directories and named test containers. Publish or clear retained values only on the dedicated test brokers. Reuse the [Mosquitto fixture](../../scripts/mqtt-fixture/README.md), [core workflow probe](../../crates/app-core/examples/workflow_probe.rs) and [archive endurance fixture](../benchmarks/2026-11-25-archive-8000-per-second.md) where they fit. Use broker-observed acknowledgements or a second client when a probe only reports local queue admission.
 - Record the broker image digest, client build, protocol, listener and configuration, requested and granted QoS, and exact result per case. Store disposable data outside Git. If an open report lacks the payload or deployment details, record what the equivalent test established and keep the original scenario open. A reproduced Next defect gets a focused test and fix; update the issue matrix after verification.
-- Keep native macOS packaging, local network permissions and sleep, Linux/ARM64 hardware, physical Wayland/hibernation, real ESP32 and Zigbee gateways, and AWS/Azure service-specific authentication separate where suitable environments are unavailable. Historical issues that refer to legacy platforms or packages do not establish support obligations for current builds.
+- Keep native macOS packaging, local network permissions and sleep, physical Wayland/hibernation, real ESP32 and Zigbee gateways separate where suitable environments are unavailable. Historical issues that refer to legacy platforms or packages do not establish support obligations for current builds.
