@@ -28,7 +28,7 @@ impl fmt::Display for PayloadParseError {
             Self::TooLarge { max_bytes } => write!(f, "Payload exceeds the {max_bytes}-byte limit"),
             Self::InvalidHex => write!(
                 f,
-                "Hex payload must contain complete pairs of hexadecimal digits"
+                "Enter complete hex bytes, for example 00125a, 00 12 5a or 0x00 0x12 0x5a"
             ),
             Self::InvalidBase64 => write!(
                 f,
@@ -52,7 +52,18 @@ pub fn parse_payload(
             Ok(Bytes::copy_from_slice(text.as_bytes()))
         }
         PayloadInputMode::Hex => {
-            let digits = text.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+            let mut digits = 0;
+            for token in text.split_ascii_whitespace() {
+                if let Some(byte) = hex_byte_literal(token) {
+                    // An explicit byte cannot complete a preceding half-byte.
+                    if digits % 2 != 0 || byte.len() != 2 {
+                        return Err(PayloadParseError::InvalidHex);
+                    }
+                    digits += 2;
+                } else {
+                    digits += token.len();
+                }
+            }
             if digits % 2 != 0 {
                 return Err(PayloadParseError::InvalidHex);
             }
@@ -61,7 +72,10 @@ pub fn parse_payload(
             }
             let mut result = Vec::with_capacity(digits / 2);
             let mut high = None;
-            for byte in text.bytes().filter(|b| !b.is_ascii_whitespace()) {
+            for byte in text
+                .split_ascii_whitespace()
+                .flat_map(|token| hex_byte_literal(token).unwrap_or(token).bytes())
+            {
                 let digit = match byte {
                     b'0'..=b'9' => byte - b'0',
                     b'a'..=b'f' => byte - b'a' + 10,
@@ -106,6 +120,12 @@ pub fn parse_payload(
     }
 }
 
+fn hex_byte_literal(token: &str) -> Option<&str> {
+    token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +140,26 @@ mod tests {
             parse_payload(PayloadInputMode::Base64, "AP\n8=", 2).unwrap(),
             &[0, 255][..]
         );
+    }
+
+    #[test]
+    fn accepts_each_prefixed_hex_byte_without_changing_existing_pairs() {
+        for text in ["0x00 0x12 0x5a", "00\t0X12\n5 A", "00125a"] {
+            assert_eq!(
+                parse_payload(PayloadInputMode::Hex, text, 3).unwrap(),
+                &[0x00, 0x12, 0x5a][..]
+            );
+            assert_eq!(
+                parse_payload(PayloadInputMode::Hex, text, 2),
+                Err(PayloadParseError::TooLarge { max_bytes: 2 })
+            );
+        }
+        for text in ["0x", "0x1", "0x1234", "1 0x12 3", "0xgg"] {
+            assert_eq!(
+                parse_payload(PayloadInputMode::Hex, text, 16),
+                Err(PayloadParseError::InvalidHex)
+            );
+        }
     }
 
     #[test]
