@@ -1,17 +1,17 @@
 # Complete review of the classic MQTT Explorer issue inventory
 
-All 568 workbook entries have a disposition in the [issue matrix](2026-11-25-upstream-issue-matrix.md). This pass reviewed all 188 entries previously labeled for more evidence or scope work. It used captured issue descriptions where available, current source, and previous tests. It did not require a fresh reproduction for every issue. In particular, 116 entries identify the missing external verification rather than claiming a pass.
+All 568 workbook entries have a disposition in the [issue matrix](2026-11-25-upstream-issue-matrix.md). The November 25 pass reviewed the 188 entries previously labeled for more evidence or scope work, using captured issue descriptions, source and prior tests. The [local Windows and Docker verification](local-verification-plan.md) then moved seven entries to **Tested case** and one to **Fixed**. The remaining external entries include partly tested, deferred and excluded environments; the count is not the number of known Next bugs.
 
-| Disposition | Entries |
-| --- | ---: |
-| Fixed | 16 |
-| Tested case | 116 |
-| Source finding | 35 |
-| External verification | 116 |
-| Feature gap | 104 |
-| Different behavior | 47 |
-| Out of scope | 134 |
-| Total | 568 |
+| Disposition | November 25 review | After local verification |
+| --- | ---: | ---: |
+| Fixed | 16 | 17 |
+| Tested case | 116 | 123 |
+| Source finding | 35 | 35 |
+| External verification | 116 | 108 |
+| Feature gap | 104 | 104 |
+| Different behavior | 47 | 47 |
+| Out of scope | 134 | 134 |
+| Total | 568 | 568 |
 
 ## Persistent subscriptions and chart parsing
 

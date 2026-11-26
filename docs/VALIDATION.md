@@ -4,6 +4,7 @@ Status as of 2026-11-20: functional alpha, with full v1 acceptance still open. T
 
 ## Current application and core
 
+- The [Windows and Docker local verification checklist](validation/local-verification-plan.md) records tests with EMQX 6.2.0, Mosquitto 2.0.22 and ActiveMQ Classic 6.1.7, native Windows input and portable profile persistence, and a one-hour desktop run. The Linux replay reproduced a lost Topic Tree click during live reordering; the corrected desktop passed the same replay. The checklist lists the remaining certificate trust, platform and endurance conditions.
 - The [compact memory study](benchmarks/2026-11-26-compact-memory.md) records 120,000 exact messages at 1,000/s in both profiles, receiver RSS and desktop RSS, and the missing deliveries at higher QoS 0 rates in a 512 MiB Linux container. Raspberry Pi hardware validation remains open.
 
 - The [complete classic issue review](validation/2026-11-25-upstream-complete-review.md) gives all 568 workbook entries a disposition, verifies the MQTT 3.1.1 subscription reconciliation and MQTT 5 resume error, and records 184 tests each on Windows and Docker Linux. It links the earlier desktop regressions and lists limits of the external verification cases.
