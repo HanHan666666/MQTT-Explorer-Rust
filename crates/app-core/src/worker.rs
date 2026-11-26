@@ -18,6 +18,20 @@ use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use topic_engine::{Limits as TopicLimits, RowOrder, TopicTrie};
 
+pub const MAX_CHART_SAMPLE_BYTES: usize = 4 * 1024;
+pub const LIST_PREVIEW_BATCH: usize = 32;
+const LIST_PREVIEW_INPUT: usize = 16 * 1024;
+const LIST_PREVIEW_EXPANDED: usize = 64 * 1024;
+const PREVIEW_PREFIX: usize = 129;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ListPreviewKey {
+    pub message: MessageId,
+    pub compression: decoder::Compression,
+}
+
+type ListPreviewInput = Option<(Bytes, u64)>;
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("this data directory is already open in another process")]
@@ -38,6 +52,8 @@ pub enum CoreError {
     Storage,
     #[error("connection operation failed")]
     Connection,
+    #[error("the filter was saved locally, but the broker update failed: {0}")]
+    FilterUpdate(#[source] session_manager::Error),
     #[error("publish could not be queued; check the connection and try again")]
     PublishQueue,
     #[error("credential operation failed")]
@@ -48,7 +64,7 @@ pub enum CoreError {
     PayloadExpired,
     #[error("decoder operation failed")]
     Decode,
-    #[error("export failed; a partial file may remain")]
+    #[error("choose a new file in a writable folder and retry; a partial file may remain")]
     Export,
     #[error("unable to read publish file; select a regular file no larger than 16 MiB")]
     Import,
@@ -77,6 +93,8 @@ impl PublishReceipt {
 pub struct ConnectionSummary {
     pub id: ConnectionId,
     pub state: State,
+    pub authentication_rejected: bool,
+    pub persistent_session_unavailable: bool,
     pub qos0_dropped: u64,
     pub unacknowledged_rejected: u64,
     pub oversized: u64,
@@ -104,6 +122,9 @@ pub struct TopicRow {
     pub last_received_at: Option<SystemTime>,
     /// Bounded, single-line preview of the latest direct message payload.
     pub preview: Option<String>,
+    /// Latest direct value if it fits the list decoder's input budget.
+    /// Identify it by message so a delayed result cannot replace a newer value.
+    pub preview_message: Option<MessageId>,
     pub depth: usize,
     pub has_children: bool,
     pub expanded: bool,
@@ -124,6 +145,11 @@ impl From<&TopicRow> for TopicStats {
     }
 }
 fn topic_payload_preview(prefix: &[u8], payload_len: u64) -> String {
+    printable_payload_preview(prefix, payload_len)
+        .unwrap_or_else(|| format!("[binary: {payload_len} B]"))
+}
+
+fn printable_payload_preview(prefix: &[u8], payload_len: u64) -> Option<String> {
     const MAX_BYTES: usize = 128;
     const MAX_CHARS: usize = 96;
     let available = prefix.len().min(MAX_BYTES);
@@ -133,13 +159,13 @@ fn topic_payload_preview(prefix: &[u8], payload_len: u64) -> String {
         Err(error) if error.error_len().is_none() && payload_len > available as u64 => {
             std::str::from_utf8(&visible[..error.valid_up_to()]).unwrap_or_default()
         }
-        Err(_) => return format!("[binary: {payload_len} B]"),
+        Err(_) => return None,
     };
     if text
         .chars()
         .any(|ch| ch.is_control() && !ch.is_whitespace())
     {
-        return format!("[binary: {payload_len} B]");
+        return None;
     }
     let mut result = String::new();
     let mut chars = text.chars();
@@ -149,7 +175,37 @@ fn topic_payload_preview(prefix: &[u8], payload_len: u64) -> String {
     if chars.next().is_some() || payload_len > available as u64 {
         result.push('…');
     }
-    result
+    Some(result)
+}
+
+fn eligible_list_message(id: MessageId, len: u64) -> Option<MessageId> {
+    (len > 0 && len <= LIST_PREVIEW_INPUT as u64).then_some(id)
+}
+
+fn list_payload_preview(payload: &[u8], len: u64, mode: decoder::Compression) -> String {
+    // The archive may return only a prefix. Never feed a partial stream into a codec.
+    if mode != decoder::Compression::Original
+        && len == payload.len() as u64
+        && payload.len() <= LIST_PREVIEW_INPUT
+        && let Ok(value) = decoder::preview_bounded_value(
+            payload,
+            decoder::Format::Utf8,
+            mode,
+            decoder::Limits {
+                max_input_bytes: LIST_PREVIEW_INPUT,
+                max_output_bytes: PREVIEW_PREFIX,
+            },
+            LIST_PREVIEW_EXPANDED,
+        )
+        && matches!(value.source, decoder::ValueSource::Decompressed { .. })
+        && value.format == decoder::Format::Utf8
+        && let decoder::Content::Text(text) = value.preview.content
+        && let Some(summary) =
+            printable_payload_preview(text.as_bytes(), value.preview.total_input_bytes as u64)
+    {
+        return summary;
+    }
+    topic_payload_preview(payload, len)
 }
 fn row_order(order: TopicOrder) -> RowOrder {
     match order {
@@ -217,6 +273,14 @@ pub struct TopicRows {
     pub searching_values: bool,
 }
 pub const TOPIC_WINDOW_SIZE: usize = 500;
+const LIVE_ARCHIVE_ROWS: usize = 500;
+const LIVE_ARCHIVE_BYTES: usize = 1024 * 1024;
+
+// Opt-in diagnostics for local performance probes. No topic names or payloads.
+fn topic_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MQTT_NEXT_TOPIC_TIMING").is_some())
+}
 #[derive(Clone, Copy, Debug)]
 pub enum ExportFormat {
     Jsonl,
@@ -228,11 +292,19 @@ pub struct ExportStats {
     pub bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryExportStats {
+    pub export: ExportStats,
+    /// Recognized or explicitly selected codec attempts that kept the wire bytes.
+    pub decode_fallbacks: u64,
+}
+
 type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
 struct ProfileEdit {
     original: Option<ConnectionProfile>,
     original_filters: Vec<Subscription>,
     filters: Vec<Subscription>,
+    clear_password: bool,
 }
 enum Request {
     Profiles(Reply<Vec<ConnectionProfile>>),
@@ -268,6 +340,7 @@ enum Request {
         Option<TopicId>,
         String,
         usize,
+        bool,
         Reply<Snapshot>,
     ),
     TopicWindow(
@@ -277,6 +350,12 @@ enum Request {
         usize,
         Reply<TopicRows>,
     ),
+    RevealTopic(
+        Arc<uuid::Uuid>,
+        ConnectionId,
+        TopicId,
+        Reply<(usize, TopicRows)>,
+    ),
     Expand(Arc<uuid::Uuid>, ConnectionId, TopicId, bool, Reply<()>),
     ExpandAndRead(
         Arc<uuid::Uuid>,
@@ -285,6 +364,7 @@ enum Request {
         Option<bool>,
         usize,
         String,
+        Option<Instant>,
         Reply<TopicRows>,
     ),
     TopicId(ConnectionId, TopicName, Reply<TopicId>),
@@ -296,8 +376,10 @@ enum Request {
         usize,
         Reply<HistoryPage>,
     ),
+    TopicHead(ConnectionId, TopicId, u64, Reply<HistoryPage>),
     Payload(MessageId, Reply<PayloadLookup>),
     MessagePreviews(Vec<MessageId>, Reply<Vec<Option<String>>>),
+    ListPreviewInputs(Vec<ListPreviewKey>, Reply<Vec<ListPreviewInput>>),
     ExportPage(
         ConnectionId,
         Option<TopicId>,
@@ -342,6 +424,8 @@ pub struct CoreHandle {
     _owner: Arc<Owner>,
     requests: Arc<Semaphore>,
     decode_slots: Arc<Semaphore>,
+    chart_sample_slot: Arc<Semaphore>,
+    list_preview_slot: Arc<Semaphore>,
     read_budget: Arc<Semaphore>,
     export_slot: Arc<Semaphore>,
 }
@@ -409,6 +493,8 @@ impl CoreHandle {
             _owner: Arc::new(Owner { stop }),
             requests: Arc::new(Semaphore::new(128)),
             decode_slots: Arc::new(Semaphore::new(2)),
+            chart_sample_slot: Arc::new(Semaphore::new(1)),
+            list_preview_slot: Arc::new(Semaphore::new(1)),
             read_budget: Arc::new(Semaphore::new(32 * 1024 * 1024)),
             export_slot,
         })
@@ -450,7 +536,30 @@ impl CoreHandle {
         original_filters: Vec<Subscription>,
         filters: Vec<Subscription>,
     ) -> Result<ConnectionProfile, CoreError> {
+        self.save_profile_edit_with_password_clear(
+            profile,
+            password,
+            original,
+            original_filters,
+            filters,
+            false,
+        )
+        .await
+    }
+    /// Save an editor draft and optionally detach its saved broker password.
+    pub async fn save_profile_edit_with_password_clear(
+        &self,
+        profile: ConnectionProfile,
+        password: Option<String>,
+        original: Option<ConnectionProfile>,
+        original_filters: Vec<Subscription>,
+        filters: Vec<Subscription>,
+        clear_password: bool,
+    ) -> Result<ConnectionProfile, CoreError> {
         let _admission = self.admission()?;
+        if clear_password && password.as_ref().is_some_and(|s| !s.is_empty()) {
+            return Err(CoreError::Credential);
+        }
         for set in [&original_filters, &filters] {
             if set.len() > crate::config::MAX_SUBSCRIPTIONS
                 || set
@@ -470,6 +579,7 @@ impl CoreHandle {
                 original,
                 original_filters,
                 filters,
+                clear_password,
             })),
             tx,
         ))?;
@@ -524,7 +634,8 @@ impl CoreHandle {
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     /// Atomically replaces the saved desired subscriptions. An active session
-    /// is unchanged; the replacement takes effect on the next connection.
+    /// is unchanged. Saved filters are sent on a fresh session. A resumed MQTT
+    /// 3.1.1 session also reconciles subscriptions recorded for this profile.
     /// Rejection leaves saved filters unchanged.
     pub async fn replace_subscriptions(
         &self,
@@ -676,6 +787,31 @@ impl CoreHandle {
         search: String,
         start: usize,
     ) -> Result<Snapshot, CoreError> {
+        self.snapshot_with_history(id, topic, search, start, true)
+            .await
+    }
+
+    /// Refresh a desktop workspace. Without a selected topic, neither Value
+    /// nor History uses the broker-wide message page.
+    pub async fn workspace_snapshot_at(
+        &self,
+        id: Option<ConnectionId>,
+        topic: Option<TopicId>,
+        search: String,
+        start: usize,
+    ) -> Result<Snapshot, CoreError> {
+        self.snapshot_with_history(id, topic, search, start, topic.is_some())
+            .await
+    }
+
+    async fn snapshot_with_history(
+        &self,
+        id: Option<ConnectionId>,
+        topic: Option<TopicId>,
+        search: String,
+        start: usize,
+        include_history: bool,
+    ) -> Result<Snapshot, CoreError> {
         let _admission = self.admission()?;
         if search.len() > 65535 {
             return Err(CoreError::Configuration);
@@ -687,6 +823,7 @@ impl CoreHandle {
             topic,
             search,
             start,
+            include_history,
             tx,
         ))?;
         rx.await.map_err(|_| CoreError::Stopped)?
@@ -720,6 +857,17 @@ impl CoreHandle {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
         self.send(Request::Expand(self.view.clone(), id, topic, expanded, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+    /// Return the ordinary tree page containing the selected search result.
+    pub async fn reveal_topic(
+        &self,
+        id: ConnectionId,
+        topic: TopicId,
+    ) -> Result<(usize, TopicRows), CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::RevealTopic(self.view.clone(), id, topic, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     /// Apply an expansion change and return only the bounded tree rows, without
@@ -763,6 +911,7 @@ impl CoreHandle {
             expanded,
             start,
             search,
+            topic_timing_enabled().then(Instant::now),
             tx,
         ))?;
         rx.await.map_err(|_| CoreError::Stopped)?
@@ -794,6 +943,25 @@ impl CoreHandle {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
         self.send(Request::History(id, topic, cursor, limit, tx))?;
+        rx.await.map_err(|_| CoreError::Stopped)?
+    }
+
+    /// Fetch the selected topic's latest value and its comparison reference.
+    /// Runtime topic IDs can be reused after a workspace history clear.
+    pub async fn topic_head(
+        &self,
+        connection: ConnectionId,
+        topic: TopicId,
+        history_generation: u64,
+    ) -> Result<HistoryPage, CoreError> {
+        let _admission = self.admission()?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::TopicHead(
+            connection,
+            topic,
+            history_generation,
+            tx,
+        ))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     /// Read a regular file asynchronously as raw publish bytes, up to 16 MiB.
@@ -844,12 +1012,50 @@ impl CoreHandle {
         ids: Vec<MessageId>,
     ) -> Result<Vec<Option<String>>, CoreError> {
         let _admission = self.admission()?;
-        if ids.len() > 32 {
+        if ids.len() > LIST_PREVIEW_BATCH {
             return Err(CoreError::Configuration);
         }
         let (tx, rx) = oneshot::channel();
         self.send(Request::MessagePreviews(ids, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
+    }
+
+    /// Prepare ordered, single-line summaries for a visible slice. All windows
+    /// share one lane, separate from Value and charts, with no work in snapshots.
+    pub async fn decoded_list_previews(
+        &self,
+        keys: Vec<ListPreviewKey>,
+    ) -> Result<Vec<Option<String>>, CoreError> {
+        if keys.len() > LIST_PREVIEW_BATCH {
+            return Err(CoreError::Configuration);
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _admission = self.admission()?;
+        let lane = self
+            .list_preview_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::Stopped)?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Request::ListPreviewInputs(keys.clone(), tx))?;
+        let inputs = rx.await.map_err(|_| CoreError::Stopped)??;
+        self.runtime
+            .spawn_blocking(move || {
+                // Keep the lane until the batch actually finishes, even if its view goes away.
+                let _lane = lane;
+                inputs
+                    .into_iter()
+                    .zip(keys)
+                    .map(|(input, key)| {
+                        input.map(|(bytes, len)| list_payload_preview(&bytes, len, key.compression))
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|_| CoreError::Decode)
     }
     pub async fn decode(
         &self,
@@ -907,6 +1113,57 @@ impl CoreHandle {
             .clone()
             .try_acquire_owned()
             .map_err(|_| CoreError::Busy)?;
+        self.preview_with_limits(
+            id,
+            format,
+            compression,
+            decoder::Limits {
+                max_input_bytes: 16 * 1024 * 1024,
+                max_output_bytes: 1024 * 1024,
+            },
+            usize::MAX,
+            slot,
+        )
+        .await
+    }
+
+    /// Chart samples must fit the same small limit before and after expansion.
+    pub async fn preview_chart_sample(
+        &self,
+        id: MessageId,
+        compression: decoder::Compression,
+    ) -> Result<decoder::ValuePreview, CoreError> {
+        // Share one background lane across all cards and windows. Wait before
+        // claiming a payload read permit so a batch of charts cannot fill it.
+        let slot = self
+            .chart_sample_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::Stopped)?;
+        self.preview_with_limits(
+            id,
+            decoder::Format::Utf8,
+            compression,
+            decoder::Limits {
+                max_input_bytes: MAX_CHART_SAMPLE_BYTES,
+                max_output_bytes: MAX_CHART_SAMPLE_BYTES,
+            },
+            MAX_CHART_SAMPLE_BYTES,
+            slot,
+        )
+        .await
+    }
+
+    async fn preview_with_limits(
+        &self,
+        id: MessageId,
+        format: decoder::Format,
+        compression: decoder::Compression,
+        limits: decoder::Limits,
+        max_expanded: usize,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<decoder::ValuePreview, CoreError> {
         let payload = match self.payload(id).await? {
             PayloadLookup::Present(bytes) => bytes,
             PayloadLookup::Expired => return Err(CoreError::PayloadExpired),
@@ -916,20 +1173,12 @@ impl CoreHandle {
         self.runtime
             .spawn(async move {
                 let _slot = slot;
-                pool.preview_value(
-                    payload,
-                    format,
-                    compression,
-                    decoder::Limits {
-                        max_input_bytes: 16 * 1024 * 1024,
-                        max_output_bytes: 1024 * 1024,
-                    },
-                )
-                .await
-                .map_err(|error| match error {
-                    decoder::DecodeError::Busy => CoreError::Busy,
-                    _ => CoreError::Decode,
-                })
+                pool.preview_bounded_value(payload, format, compression, limits, max_expanded)
+                    .await
+                    .map_err(|error| match error {
+                        decoder::DecodeError::Busy => CoreError::Busy,
+                        _ => CoreError::Decode,
+                    })
             })
             .await
             .map_err(|_| CoreError::Stopped)?
@@ -943,6 +1192,38 @@ impl CoreHandle {
         destination: PathBuf,
         format: ExportFormat,
     ) -> Result<ExportStats, CoreError> {
+        self.export_with_compression(
+            connection,
+            topic,
+            destination,
+            format,
+            decoder::Compression::Original,
+        )
+        .await
+        .map(|stats| stats.export)
+    }
+
+    /// Export complete history for one topic using the window's chosen codec.
+    pub async fn export_history(
+        &self,
+        connection: ConnectionId,
+        topic: TopicId,
+        destination: PathBuf,
+        format: ExportFormat,
+        compression: decoder::Compression,
+    ) -> Result<HistoryExportStats, CoreError> {
+        self.export_with_compression(connection, Some(topic), destination, format, compression)
+            .await
+    }
+
+    async fn export_with_compression(
+        &self,
+        connection: ConnectionId,
+        topic: Option<TopicId>,
+        destination: PathBuf,
+        format: ExportFormat,
+        compression: decoder::Compression,
+    ) -> Result<HistoryExportStats, CoreError> {
         let slot = self
             .export_slot
             .clone()
@@ -954,7 +1235,15 @@ impl CoreHandle {
             .name("mqtt-export".into())
             .spawn(move || {
                 let _slot = slot;
-                let result = export_file(&handle, connection, topic, destination, format, &tx);
+                let result = export_file(
+                    &handle,
+                    connection,
+                    topic,
+                    destination,
+                    format,
+                    compression,
+                    &tx,
+                );
                 let _ = tx.send(result);
             })
             .map_err(|_| CoreError::Export)?;
@@ -982,6 +1271,9 @@ impl CoreHandle {
         self.send(Request::Flush(tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
+    /// Stop reception and flush before releasing the worker. If the archive
+    /// refuses a write, the worker and pending messages remain available for
+    /// recovery; callers may correct the storage problem and retry.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
@@ -1000,20 +1292,22 @@ struct BrowseView {
 /// never reuses its old preview. Share this bounded cache across window views.
 #[derive(Default)]
 struct TopicPreviews {
-    values: HashMap<(ConnectionId, MessageId), String>,
+    values: HashMap<(ConnectionId, MessageId), (String, bool)>,
     insertion_order: VecDeque<(ConnectionId, MessageId)>,
 }
 
 impl TopicPreviews {
     const CAPACITY: usize = 8 * TOPIC_WINDOW_SIZE;
 
-    fn get(&self, connection: ConnectionId, message: MessageId) -> Option<&str> {
-        self.values.get(&(connection, message)).map(String::as_str)
+    fn get(&self, connection: ConnectionId, message: MessageId) -> Option<(&str, bool)> {
+        self.values
+            .get(&(connection, message))
+            .map(|(text, can_decode)| (text.as_str(), *can_decode))
     }
 
-    fn insert(&mut self, key: (ConnectionId, MessageId), preview: String) {
+    fn insert(&mut self, key: (ConnectionId, MessageId), preview: String, can_decode: bool) {
         if let std::collections::hash_map::Entry::Vacant(entry) = self.values.entry(key) {
-            entry.insert(preview);
+            entry.insert((preview, can_decode));
             self.insertion_order.push_back(key);
             if self.insertion_order.len() > Self::CAPACITY
                 && let Some(oldest) = self.insertion_order.pop_front()
@@ -1131,13 +1425,8 @@ impl Worker {
         }
         let trie = self.tries.get_mut(&id).ok_or(CoreError::Storage)?;
         let mut pending_error = false;
-        self.hot.visit_metadata(|meta| {
-            if meta.connection_id == id
-                && matches!(
-                    meta.payload_state,
-                    PayloadState::Hot | PayloadState::PendingArchive
-                )
-            {
+        self.hot.visit_unarchived_metadata(|meta| {
+            if meta.connection_id == id {
                 pending_error |= trie
                     .record_existing(
                         meta.topic_id,
@@ -1307,8 +1596,16 @@ impl Worker {
         }
         self.tries.get_mut(&id).ok_or(CoreError::Storage)
     }
-    fn flush_one(&mut self) -> Result<bool, CoreError> {
-        let Some(batch) = self.hot.prepare_archive().map_err(|_| CoreError::Storage)? else {
+    fn flush_one(&mut self, live: bool) -> Result<bool, CoreError> {
+        // The worker also serves clicks and snapshots. Limit how much work a
+        // single live request can do before yielding to the next request.
+        let batch = if live {
+            self.hot
+                .prepare_archive_up_to(LIVE_ARCHIVE_ROWS, LIVE_ARCHIVE_BYTES)
+        } else {
+            self.hot.prepare_archive()
+        };
+        let Some(batch) = batch.map_err(|_| CoreError::Storage)? else {
             return Ok(false);
         };
         let started = Instant::now();
@@ -1329,6 +1626,7 @@ impl Worker {
                 })
             })
             .collect();
+        let mut append_time = Duration::ZERO;
         let result = records.and_then(|r| {
             let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
             let batch_bytes = r
@@ -1378,9 +1676,13 @@ impl Worker {
                     return Err(CoreError::Storage);
                 }
             }
-            self.archive
+            let append_started = Instant::now();
+            let result = self
+                .archive
                 .append_batch(&r)
-                .map_err(|_| CoreError::Storage)
+                .map_err(|_| CoreError::Storage);
+            append_time = append_started.elapsed();
+            result
         });
         let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.archive_metrics.batches = self.archive_metrics.batches.saturating_add(1);
@@ -1397,7 +1699,17 @@ impl Worker {
                 .map_err(|_| CoreError::Storage)?;
             // Commit is final. Any subsequent maintenance failure must never
             // return this batch to Hot and retry its already committed IDs.
-            if self.enforce_quota().is_err() {
+            let quota = self.enforce_quota();
+            if topic_timing_enabled() {
+                eprintln!(
+                    "topic-perf flush records={} append_us={} other_us={} quota_ok={}",
+                    ids.len(),
+                    append_time.as_micros(),
+                    started.elapsed().saturating_sub(append_time).as_micros(),
+                    quota.is_ok()
+                );
+            }
+            if quota.is_err() {
                 self.degraded = true;
                 return Err(CoreError::Storage);
             }
@@ -1459,7 +1771,7 @@ impl Worker {
         Ok(())
     }
     fn flush_all(&mut self) -> Result<(), CoreError> {
-        while self.flush_one()? {}
+        while self.flush_one(false)? {}
         self.degraded = false;
         Ok(())
     }
@@ -1470,7 +1782,7 @@ impl Worker {
                 self.degraded = true;
                 return Err(CoreError::Storage);
             }
-            if !self.flush_one()? {
+            if !self.flush_one(false)? {
                 break;
             }
         }
@@ -1483,14 +1795,25 @@ impl Worker {
     ) -> (bool, session_manager::ReceivedEnvelope) {
         let message = &envelope.message;
         let message_id = MessageId::new();
+        // Reclaim already committed metadata first. At the metadata limit,
+        // flushing first would write the small uncommitted tail repeatedly,
+        // even when most entries could be forgotten without any SQLite work.
+        let metadata_limit = self.hot.policy().metadata_count;
+        if self.hot.metadata_len() >= metadata_limit {
+            self.hot.forget_archived(100);
+        }
         // Capacity checks and archive failure happen before acknowledging this envelope.
         if self.hot.hot_bytes().saturating_add(message.payload.len()) > self.hot.policy().hot_bytes
-            || self.hot.metadata_len() >= self.hot.policy().metadata_count
+            || self.hot.metadata_len() >= metadata_limit
         {
-            if self.flush_one().is_err() {
+            // At hard capacity, a full batch may be needed to make enough
+            // room for the complete incoming payload.
+            if self.flush_one(false).is_err() {
                 return (false, envelope);
             }
-            self.hot.forget_archived(100);
+            if self.hot.metadata_len() >= metadata_limit {
+                self.hot.forget_archived(100);
+            }
         }
         if self.hot.metadata_len() >= self.hot.policy().metadata_count
             || self.hot.hot_bytes().saturating_add(message.payload.len())
@@ -1557,7 +1880,7 @@ impl Worker {
             .1
             .saturating_add(envelope.message.payload.len() as u64);
         if self.hot.hot_bytes() >= self.hot.policy().hot_bytes.saturating_mul(4) / 5
-            && self.flush_one().is_err()
+            && self.flush_one(true).is_err()
         {
             self.degraded = true;
         }
@@ -1570,12 +1893,13 @@ impl Worker {
         topic: Option<TopicId>,
         search: &str,
         start: usize,
+        include_history: bool,
     ) -> Result<Snapshot, CoreError> {
         let profiles = self
             .config
             .profiles()
             .map_err(|_| CoreError::Configuration)?;
-        let connections = self
+        let connections: Vec<_> = self
             .handles
             .iter()
             .map(|(&id, h)| {
@@ -1584,6 +1908,8 @@ impl Worker {
                 ConnectionSummary {
                     id,
                     state: status.state,
+                    authentication_rejected: status.authentication_rejected,
+                    persistent_session_unavailable: status.persistent_session_unavailable,
                     qos0_dropped: status.qos0_dropped,
                     unacknowledged_rejected: status.unacknowledged_rejected,
                     oversized: status.oversized,
@@ -1601,6 +1927,18 @@ impl Worker {
                 }
             })
             .collect();
+        if topic_timing_enabled() {
+            for connection in &connections {
+                eprintln!(
+                    "topic-perf live received={} dropped={} rejected={} pending={} evicted={}",
+                    connection.received_messages,
+                    connection.qos0_dropped,
+                    connection.unacknowledged_rejected,
+                    self.hot.unarchived_count(),
+                    self.evicted_messages
+                );
+            }
+        }
         let TopicRows {
             rows: topics,
             start: topic_start,
@@ -1619,11 +1957,12 @@ impl Worker {
             });
         // An old window selection can refer to a topic removed by a clear.
         // Still deliver the snapshot so the window can see the new generation.
-        let (messages, messages_truncated) = if topic.is_some() && selected_topic_stats.is_none() {
-            (Vec::new(), false)
-        } else {
-            self.snapshot_messages(id, topic)?
-        };
+        let (messages, messages_truncated) =
+            if include_history && (topic.is_none() || selected_topic_stats.is_some()) {
+                self.snapshot_messages(id, topic)?
+            } else {
+                (Vec::new(), false)
+            };
         let message_topics = messages
             .iter()
             .filter_map(|message| {
@@ -1759,14 +2098,19 @@ impl Worker {
             {
                 let name = trie.topic(tid).unwrap_or_default();
                 let meta = trie.get(tid).ok_or(CoreError::Storage)?;
+                let mut preview_message = None;
                 let preview = meta
                     .direct_latest_message
                     .filter(|_| matched)
                     .and_then(|message| {
                         if let Some(payload) = self.hot.hot_payload(message) {
-                            let prefix = &payload[..payload.len().min(129)];
+                            preview_message = eligible_list_message(message, payload.len() as u64);
+                            let prefix = &payload[..payload.len().min(PREVIEW_PREFIX)];
                             Some(topic_payload_preview(prefix, payload.len() as u64))
-                        } else if let Some(preview) = self.topic_previews.get(id, message) {
+                        } else if let Some((preview, can_decode)) =
+                            self.topic_previews.get(id, message)
+                        {
+                            preview_message = can_decode.then_some(message);
                             Some(preview.to_owned())
                         } else {
                             archived_preview_ids.push(message);
@@ -1782,6 +2126,7 @@ impl Worker {
                     subtree_messages: meta.subtree_message_count,
                     last_received_at: meta.last_received_at,
                     preview,
+                    preview_message,
                     depth,
                     has_children,
                     expanded,
@@ -1795,8 +2140,14 @@ impl Worker {
                 for (index, preview) in archived_preview_rows.into_iter().zip(previews) {
                     if let Some(preview) = preview {
                         let text = topic_payload_preview(&preview.prefix, preview.payload_len);
-                        self.topic_previews.insert((id, preview.id), text.clone());
+                        let message = eligible_list_message(preview.id, preview.payload_len);
+                        self.topic_previews.insert(
+                            (id, preview.id),
+                            text.clone(),
+                            message.is_some(),
+                        );
                         topics[index].preview = Some(text);
+                        topics[index].preview_message = message;
                     }
                 }
             }
@@ -1856,6 +2207,46 @@ impl Worker {
         }
         Ok(result)
     }
+
+    fn list_preview_inputs(
+        &self,
+        keys: &[ListPreviewKey],
+    ) -> Result<Vec<ListPreviewInput>, CoreError> {
+        let mut inputs = vec![None; keys.len()];
+        let mut original = Vec::new();
+        let mut decode = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            let raw = key.compression == decoder::Compression::Original;
+            if let Some(bytes) = self.hot.hot_payload(key.message) {
+                let len = bytes.len();
+                let bytes = if raw || len > LIST_PREVIEW_INPUT {
+                    // Do not keep a large hot payload alive for a short summary.
+                    Bytes::copy_from_slice(&bytes[..len.min(PREVIEW_PREFIX)])
+                } else {
+                    bytes
+                };
+                inputs[index] = Some((bytes, len as u64));
+            } else if raw {
+                original.push((index, key.message));
+            } else {
+                decode.push((index, key.message));
+            }
+        }
+        for (cold, limit) in [(original, PREVIEW_PREFIX), (decode, LIST_PREVIEW_INPUT)] {
+            if cold.is_empty() {
+                continue;
+            }
+            let ids: Vec<_> = cold.iter().map(|&(_, id)| id).collect();
+            let rows = self
+                .archive
+                .preview_inputs(&ids, limit)
+                .map_err(|_| CoreError::Storage)?;
+            for ((index, _), row) in cold.into_iter().zip(rows) {
+                inputs[index] = row.map(|row| (Bytes::from(row.prefix), row.payload_len));
+            }
+        }
+        Ok(inputs)
+    }
     fn snapshot_messages(
         &self,
         id: Option<ConnectionId>,
@@ -1879,8 +2270,8 @@ impl Worker {
                 }
             }
             rows.sort_unstable_by_key(|m| std::cmp::Reverse((m.received_at, m.id)));
-            self.hot.visit_metadata(|m| {
-                if m.connection_id == id && m.payload_state != PayloadState::Archived {
+            self.hot.visit_unarchived_metadata(|m| {
+                if m.connection_id == id {
                     let index = rows
                         .partition_point(|old| (old.received_at, old.id) > (m.received_at, m.id));
                     if index <= 200 {
@@ -1910,7 +2301,7 @@ impl Worker {
         let topic = self
             .tries
             .get(&id)
-            .and_then(|t| t.topic(topic_id))
+            .and_then(|trie| trie.topic(topic_id))
             .ok_or(CoreError::NotFound)?;
         if topic.is_empty() {
             return Ok(HistoryPage {
@@ -1932,29 +2323,20 @@ impl Worker {
                 })
             })
             .transpose()?;
+        let started = topic_timing_enabled().then(Instant::now);
         let page = self
             .archive
             .query_page(id, &topic, topic_id, archive_cursor.as_ref(), limit + 1)
             .map_err(|_| CoreError::Storage)?;
         let mut all: Vec<MessageMeta> = page.messages.into_iter().map(|m| m.meta).collect();
-        all.sort_unstable_by_key(|m| std::cmp::Reverse((m.received_at, m.id)));
-        self.hot.visit_metadata(|meta| {
-            if meta.connection_id != id
-                || meta.topic_id != topic_id
-                || meta.payload_state == PayloadState::Archived
-            {
-                return;
-            }
-            if cursor.is_some_and(|c| (meta.received_at, meta.id) >= (c.received_at, c.id)) {
-                return;
-            }
-            let key = (meta.received_at, meta.id);
-            let index = all.partition_point(|m| (m.received_at, m.id) > key);
-            if index <= limit {
-                all.insert(index, meta.clone());
-                all.truncate(limit + 1);
-            }
-        });
+        let sql = started.map(|at| at.elapsed());
+        self.hot.visit_unarchived_topic(
+            id,
+            topic_id,
+            cursor.map(|c| (c.received_at, c.id)),
+            limit + 1,
+            |meta| all.push(meta.clone()),
+        );
         all.sort_unstable_by_key(|m| std::cmp::Reverse((m.received_at, m.id)));
         all.dedup_by_key(|m| m.id);
         let more = all.len() > limit || page.next.is_some();
@@ -1967,6 +2349,14 @@ impl Worker {
         } else {
             None
         };
+        if let Some((at, sql)) = started.zip(sql) {
+            eprintln!(
+                "topic-perf history limit={limit} pending={} sql_us={} merge_us={}",
+                self.hot.unarchived_count(),
+                sql.as_micros(),
+                at.elapsed().saturating_sub(sql).as_micros()
+            );
+        }
         Ok(HistoryPage {
             messages: all,
             next,
@@ -2018,10 +2408,9 @@ impl Worker {
                 .collect()
         };
         rows.sort_unstable_by_key(|(_, m)| std::cmp::Reverse((m.received_at, m.id)));
-        self.hot.visit_metadata(|m| {
+        self.hot.visit_unarchived_metadata(|m| {
             if m.connection_id != id
                 || topic.is_some_and(|t| t != m.topic_id)
-                || m.payload_state == PayloadState::Archived
                 || cursor.is_some_and(|c| (m.received_at, m.id) >= (c.received_at, c.id))
             {
                 return;
@@ -2118,10 +2507,10 @@ impl Worker {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let limits = session_manager::Limits {
             commands: nz(64),
-            // Decouple short broker bursts from the single SQLite-backed
-            // ingestion worker. The byte semaphore remains the dominant
-            // payload bound when messages are large.
-            messages: nz(1024),
+            // Allow a short SQLite stall without disconnecting a fast QoS 0
+            // stream. The incoming byte budget still bounds variable-size
+            // data independently of the slot count.
+            messages: nz(8192),
             // Leave room for several small publishes in flight. A budget of
             // only two maximum-size payloads also means two tiny messages
             // when users lower the per-message limit, causing avoidable QoS 0
@@ -2138,10 +2527,15 @@ impl Worker {
             .config
             .subscriptions(id)
             .map_err(|_| CoreError::Configuration)?;
+        let journal = Arc::new(
+            self.config
+                .subscription_journal(&profile)
+                .map_err(|_| CoreError::Configuration)?,
+        );
         let (handle, mut incoming) = {
             let _guard = self.runtime.enter();
             self.sessions
-                .start(profile, secret, limits, subscriptions)
+                .start_with_subscription_journal(profile, secret, limits, subscriptions, journal)
                 .map_err(|_| CoreError::Connection)?
         };
         self.next_generation = self.next_generation.wrapping_add(1);
@@ -2209,7 +2603,9 @@ impl Worker {
                                 return Err(CoreError::ProfileConflict);
                             }
                         }
-                        if let Some(secret) = password.filter(|s| !s.is_empty()) {
+                        if edit.as_ref().is_some_and(|edit| edit.clear_password) {
+                            p.password = None;
+                        } else if let Some(secret) = password.filter(|s| !s.is_empty()) {
                             let reference = p.password.clone().unwrap_or_else(|| {
                                 CredentialReference(uuid::Uuid::new_v4().to_string())
                             });
@@ -2403,7 +2799,7 @@ impl Worker {
                         self.runtime.spawn(async move {
                             let _permit = permit;
                             let _ =
-                                tx.send(h.subscribe(sub).await.map_err(|_| CoreError::Connection));
+                                tx.send(h.subscribe(sub).await.map_err(CoreError::FilterUpdate));
                         });
                     } else {
                         let _ = tx.send(Ok(()));
@@ -2426,11 +2822,8 @@ impl Worker {
                     } else if let Some(h) = self.handles.get(&id).cloned() {
                         self.runtime.spawn(async move {
                             let _permit = permit;
-                            let _ = tx.send(
-                                h.unsubscribe(filter)
-                                    .await
-                                    .map_err(|_| CoreError::Connection),
-                            );
+                            let _ = tx
+                                .send(h.unsubscribe(filter).await.map_err(CoreError::FilterUpdate));
                         });
                     } else {
                         let _ = tx.send(Ok(()));
@@ -2461,10 +2854,15 @@ impl Worker {
                         let _ = tx.send(Err(CoreError::NotFound));
                     }
                 }
-                Request::Snapshot(window, id, topic, search, start, tx) => {
+                Request::Snapshot(window, id, topic, search, start, include_history, tx) => {
+                    if tx.is_closed() {
+                        continue;
+                    }
                     let result = id
                         .map_or(Ok(()), |id| self.prepare_topic_trie(id))
-                        .and_then(|_| self.snapshot(&window, id, topic, &search, start));
+                        .and_then(|_| {
+                            self.snapshot(&window, id, topic, &search, start, include_history)
+                        });
                     let _ = tx.send(result);
                 }
                 Request::TopicWindow(window, id, search, start, tx) => {
@@ -2473,11 +2871,31 @@ impl Worker {
                         .and_then(|_| self.topic_rows(&window, Some(id), &search, start));
                     let _ = tx.send(result);
                 }
+                Request::RevealTopic(window, id, topic, tx) => {
+                    let result = (|| {
+                        self.prepare_topic_trie(id)?;
+                        self.prepare_browse_view(&window, id)?;
+                        let trie = self.tries.get(&id).ok_or(CoreError::NotFound)?;
+                        let view = self
+                            .visible
+                            .get_mut(&(*window, id))
+                            .ok_or(CoreError::Storage)?;
+                        let index = view
+                            .rows
+                            .reveal(trie, topic)
+                            .map_err(|_| CoreError::NotFound)?;
+                        let start = index.saturating_sub(TOPIC_WINDOW_SIZE / 2);
+                        self.topic_rows(&window, Some(id), "", start)
+                            .map(|rows| (index, rows))
+                    })();
+                    let _ = tx.send(result);
+                }
                 Request::Expand(window, id, topic, expanded, tx) => {
                     let _ = tx.send(self.set_topic_expanded(&window, id, topic, Some(expanded)));
                 }
-                Request::ExpandAndRead(window, id, topic, expanded, start, search, tx) => {
-                    let result = if search.is_empty() {
+                Request::ExpandAndRead(window, id, topic, expanded, start, search, queued, tx) => {
+                    let handling = queued.map(|at| (at.elapsed(), Instant::now()));
+                    let changed = if search.is_empty() {
                         self.set_topic_expanded(&window, id, topic, expanded)
                     } else {
                         self.searches
@@ -2486,8 +2904,20 @@ impl Worker {
                             .filter(|state| state.connection == id && state.query == search)
                             .ok_or(CoreError::NotFound)
                             .and_then(|state| state.expand(topic, expanded))
+                    };
+                    let index = handling.map(|(_, at)| at.elapsed());
+                    let result =
+                        changed.and_then(|_| self.topic_rows(&window, Some(id), &search, start));
+                    if let Some(((queue, at), index)) = handling.zip(index) {
+                        let (rows, total) =
+                            result.as_ref().map_or((0, 0), |r| (r.rows.len(), r.total));
+                        eprintln!(
+                            "topic-perf expand queue_us={} index_us={} page_us={} rows={rows} total={total}",
+                            queue.as_micros(),
+                            index.as_micros(),
+                            at.elapsed().saturating_sub(index).as_micros()
+                        );
                     }
-                    .and_then(|_| self.topic_rows(&window, Some(id), &search, start));
                     let _ = tx.send(result);
                 }
                 Request::TopicId(id, topic, tx) => {
@@ -2515,6 +2945,17 @@ impl Worker {
                     let result = self.history(id, topic, cursor.as_ref(), limit);
                     let _ = tx.send(result);
                 }
+                Request::TopicHead(id, topic, generation, tx) => {
+                    // Fast traversal can cancel requests before they leave the queue.
+                    if !tx.is_closed() {
+                        let result = if generation == self.history_generation {
+                            self.history(id, topic, None, 2)
+                        } else {
+                            Err(CoreError::NotFound)
+                        };
+                        let _ = tx.send(result);
+                    }
+                }
                 Request::ExportPage(id, topic, cursor, tx) => {
                     let result = if !self.tries.contains_key(&id) {
                         self.restore(id)
@@ -2525,6 +2966,9 @@ impl Worker {
                     let _ = tx.send(result);
                 }
                 Request::Payload(id, tx) => {
+                    if tx.is_closed() {
+                        continue;
+                    }
                     let result = if let Some(bytes) = self
                         .hot
                         .hot_payload(id)
@@ -2538,6 +2982,11 @@ impl Worker {
                 }
                 Request::MessagePreviews(ids, tx) => {
                     let _ = tx.send(self.message_previews(&ids));
+                }
+                Request::ListPreviewInputs(keys, tx) => {
+                    if !tx.is_closed() {
+                        let _ = tx.send(self.list_preview_inputs(&keys));
+                    }
                 }
                 Request::Ingest(id, generation, envelope, tx) => {
                     let result = if self.generations.get(&id) == Some(&generation) {
@@ -2577,11 +3026,25 @@ impl Worker {
                     let _ = tx.send(result);
                 }
                 Request::Shutdown(tx) => {
+                    if self.export_slot.available_permits() == 0 {
+                        let _ = tx.send(Err(CoreError::Busy));
+                        continue;
+                    }
                     for h in self.handles.values() {
                         h.stop();
                     }
-                    let result = self.flush_bounded();
-                    return Some((tx, result));
+                    // A relay submitted behind this request has not been
+                    // accepted or acknowledged. Do not add it to the archive
+                    // after taking the final flush boundary.
+                    self.generations.clear();
+                    match self.flush_bounded() {
+                        Ok(()) => return Some((tx, Ok(()))),
+                        Err(error) => {
+                            // The user still needs the worker to read or export
+                            // pending bytes, repair storage and retry the close.
+                            let _ = tx.send(Err(error));
+                        }
+                    }
                 }
             }
         }
@@ -2594,8 +3057,9 @@ fn export_file(
     topic: Option<TopicId>,
     destination: PathBuf,
     format: ExportFormat,
-    result: &Reply<ExportStats>,
-) -> Result<ExportStats, CoreError> {
+    compression: decoder::Compression,
+    result: &Reply<HistoryExportStats>,
+) -> Result<HistoryExportStats, CoreError> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::io::{BufWriter, Write};
     let file = std::fs::OpenOptions::new()
@@ -2608,10 +3072,20 @@ fn export_file(
         messages: 0,
         bytes: 0,
     };
+    let mut decode_fallbacks = 0;
+    let include_codec = compression != decoder::Compression::Original;
     if matches!(format, ExportFormat::Csv) {
-        let header = b"id,topic,received_at_ns,qos,retain,dup,payload_len,payload_base64\n";
-        writer.write_all(header).map_err(|_| CoreError::Export)?;
-        stats.bytes = header.len() as u64;
+        let header = "id,topic,received_at_ns,qos,retain,dup,payload_len,payload_base64";
+        let suffix = if include_codec {
+            ",decoded_from\n"
+        } else {
+            "\n"
+        };
+        writer
+            .write_all(header.as_bytes())
+            .and_then(|()| writer.write_all(suffix.as_bytes()))
+            .map_err(|_| CoreError::Export)?;
+        stats.bytes = (header.len() + suffix.len()) as u64;
     }
     let mut cursor: Option<HistoryCursor> = None;
     // A maximum cursor excludes messages recorded after the export starts.
@@ -2642,6 +3116,19 @@ fn export_file(
                 PayloadLookup::Present(bytes) => bytes,
                 _ => return Err(CoreError::Export),
             };
+            // The export worker processes one message at a time. Use the full
+            // decoded payload here rather than either UI preview's truncated text.
+            let expanded = match decoder::expand_for_export(&payload, compression) {
+                Ok(expanded) => expanded,
+                Err(_) => {
+                    decode_fallbacks += 1;
+                    None
+                }
+            };
+            let (decoded_from, output) = match &expanded {
+                Some((codec, bytes)) => (Some(codec.label()), bytes.as_slice()),
+                None => (None, payload.as_ref()),
+            };
             let timestamp = meta
                 .received_at
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -2663,14 +3150,15 @@ fn export_file(
                         dup: meta.duplicate,
                         payload_len: meta.payload_len,
                         properties: &meta.properties,
-                        payload: JsonlPayload::from_bytes(&payload),
+                        payload: JsonlPayload::from_bytes(output),
+                        decoded_from,
                     };
                     serde_json::to_string(&record).map_err(|_| CoreError::Export)?
                 }
                 ExportFormat::Csv => {
-                    let encoded = STANDARD.encode(&payload);
+                    let encoded = STANDARD.encode(output);
                     let field = |v: &str| format!("\"{}\"", v.replace('\"', "\"\""));
-                    format!(
+                    let mut line = format!(
                         "{},{},{},{},{},{},{},{}",
                         field(&meta.id.0.to_string()),
                         field(&name),
@@ -2680,7 +3168,12 @@ fn export_file(
                         meta.duplicate,
                         meta.payload_len,
                         field(&encoded)
-                    )
+                    );
+                    if include_codec {
+                        line.push(',');
+                        line.push_str(&field(decoded_from.unwrap_or_default()));
+                    }
+                    line
                 }
             };
             writer
@@ -2699,7 +3192,10 @@ fn export_file(
         }
     }
     writer.flush().map_err(|_| CoreError::Export)?;
-    Ok(stats)
+    Ok(HistoryExportStats {
+        export: stats,
+        decode_fallbacks,
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -2713,6 +3209,8 @@ struct JsonlRecord<'a> {
     payload_len: u64,
     #[serde(flatten)]
     payload: JsonlPayload<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decoded_from: Option<&'static str>,
     properties: &'a Option<domain::PublishProperties>,
 }
 
@@ -2754,19 +3252,19 @@ mod tests {
         let unrelated = ConnectionId::new();
         let old = MessageId::new();
         let shared = MessageId::new();
-        cache.insert((connection, old), "old".into());
-        cache.insert((unrelated, old), "unrelated".into());
+        cache.insert((connection, old), "old".into(), false);
+        cache.insert((unrelated, old), "unrelated".into(), false);
         assert_eq!(cache.get(connection, shared), None);
-        cache.insert((connection, shared), "current".into());
+        cache.insert((connection, shared), "current".into(), true);
         for _ in 0..TopicPreviews::CAPACITY - 2 {
-            cache.insert((connection, MessageId::new()), "recent".into());
+            cache.insert((connection, MessageId::new()), "recent".into(), false);
         }
         assert_eq!(cache.values.len(), TopicPreviews::CAPACITY);
         assert_eq!(cache.get(connection, old), None);
-        assert_eq!(cache.get(connection, shared), Some("current"));
+        assert_eq!(cache.get(connection, shared), Some(("current", true)));
 
         cache.clear_connection(connection);
         assert_eq!(cache.get(connection, shared), None);
-        assert_eq!(cache.get(unrelated, old), Some("unrelated"));
+        assert_eq!(cache.get(unrelated, old), Some(("unrelated", false)));
     }
 }

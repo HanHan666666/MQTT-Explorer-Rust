@@ -1,6 +1,6 @@
 //! Bounded numeric history for a topic chart.
 
-use app_core::{CoreError, CoreHandle, PayloadLookup};
+use app_core::{Compression, Content, CoreError, CoreHandle};
 use domain::{ConnectionId, MessageId, TopicId};
 use std::{
     collections::HashMap,
@@ -12,7 +12,7 @@ use std::{
 };
 
 pub const MAX_CHART_MESSAGES: usize = 500;
-pub(super) const MAX_NUMERIC_PAYLOAD_BYTES: usize = 4 * 1024;
+pub(super) use app_core::MAX_CHART_SAMPLE_BYTES as MAX_NUMERIC_PAYLOAD_BYTES;
 const MAX_PREVIEW_MESSAGES: usize = 48;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,10 +32,16 @@ pub struct ChartData {
 }
 #[derive(Clone, Debug)]
 struct ChartCache {
+    source: ChartSource,
+    values: HashMap<MessageId, Option<f64>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChartSource {
     connection: ConnectionId,
     topic: TopicId,
     path: Option<String>,
-    values: HashMap<MessageId, Option<f64>>,
+    compression: Compression,
 }
 
 #[derive(Default)]
@@ -147,18 +153,25 @@ pub fn numeric_payload(payload: &[u8], path: Option<&str>) -> Option<f64> {
                 .and_then(|value| parse_scalar(&value))
         }),
         Some(path) => {
-            let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
+            let parsed = crate::json_entries::structured(text)?;
             let value =
                 path_segments(path)?
                     .iter()
                     .try_fold(&parsed, |value, segment| match value {
-                        serde_json::Value::Object(object) => object.get(segment),
-                        serde_json::Value::Array(array) => {
+                        crate::json_entries::Json::Object(object) => {
+                            let mut matches = object.iter().filter(|(key, _)| key == segment);
+                            let value = &matches.next()?.1;
+                            matches.next().is_none().then_some(value)
+                        }
+                        crate::json_entries::Json::Array(array) => {
                             segment.parse::<usize>().ok().and_then(|i| array.get(i))
                         }
                         _ => None,
                     })?;
-            numeric_json_value(value)
+            match value {
+                crate::json_entries::Json::Scalar(value) => numeric_json_value(value),
+                _ => None,
+            }
         }
     }
 }
@@ -173,8 +186,7 @@ pub(super) fn numeric_json_value(value: &serde_json::Value) -> Option<f64> {
 }
 
 /// Load at most 500 recent messages and fetch their payloads sequentially.
-/// Payloads larger than 4 KiB are skipped before any read; no retained bytes
-/// survive each iteration. A payload-budget or database failure is reported.
+/// No retained payload bytes survive an iteration.
 #[cfg(test)]
 pub async fn load_chart(
     core: CoreHandle,
@@ -187,6 +199,7 @@ pub async fn load_chart(
         connection,
         topic,
         path,
+        Compression::Auto,
         None,
         Arc::new(AtomicBool::new(false)),
     )
@@ -194,20 +207,24 @@ pub async fn load_chart(
 }
 
 /// Reuse parsed values for unchanged message IDs. At most 500 entries are
-/// retained and a changed connection, topic, or JSON path invalidates the cache.
+/// retained. A change in the source, field path or decode mode invalidates the cache.
 pub async fn load_chart_cached(
     core: CoreHandle,
     connection: ConnectionId,
     topic: TopicId,
     path: Option<String>,
+    compression: Compression,
     previous: Option<ChartData>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<ChartData, CoreError> {
     load_recent(
         core,
-        connection,
-        topic,
-        path,
+        ChartSource {
+            connection,
+            topic,
+            path,
+            compression,
+        },
         previous,
         cancelled,
         MAX_CHART_MESSAGES,
@@ -221,12 +238,16 @@ pub(super) async fn load_preview(
     connection: ConnectionId,
     topic: TopicId,
     path: Option<String>,
+    compression: Compression,
 ) -> Result<ChartData, CoreError> {
     load_recent(
         core,
-        connection,
-        topic,
-        path,
+        ChartSource {
+            connection,
+            topic,
+            path,
+            compression,
+        },
         None,
         Arc::default(),
         MAX_PREVIEW_MESSAGES,
@@ -236,18 +257,14 @@ pub(super) async fn load_preview(
 
 async fn load_recent(
     core: CoreHandle,
-    connection: ConnectionId,
-    topic: TopicId,
-    path: Option<String>,
+    source: ChartSource,
     previous: Option<ChartData>,
     cancelled: Arc<AtomicBool>,
     max_messages: usize,
 ) -> Result<ChartData, CoreError> {
     let mut old = previous
         .and_then(|data| data.cache)
-        .filter(|cache| {
-            cache.connection == connection && cache.topic == topic && cache.path == path
-        })
+        .filter(|cache| cache.source == source)
         .map(|cache| cache.values)
         .unwrap_or_default();
     let mut messages = Vec::new();
@@ -258,7 +275,9 @@ async fn load_recent(
             return Err(CoreError::Stopped);
         }
         let limit = (max_messages - messages.len()).min(200);
-        let page = core.history(connection, topic, cursor, limit).await?;
+        let page = core
+            .history(source.connection, source.topic, cursor, limit)
+            .await?;
         messages.extend(page.messages);
         cursor = page.next;
         truncated = cursor.is_some();
@@ -280,13 +299,25 @@ async fn load_recent(
         } else if message.payload_len > MAX_NUMERIC_PAYLOAD_BYTES as u64 {
             None
         } else {
-            match core.payload(message.id).await? {
-                PayloadLookup::Present(bytes) => numeric_payload(&bytes, path.as_deref()),
+            match core
+                .preview_chart_sample(message.id, source.compression)
+                .await
+            {
+                Ok(sample) if sample.fallback.is_none() && !sample.preview.truncated => {
+                    match sample.preview.content {
+                        Content::Text(text) => {
+                            numeric_payload(text.as_bytes(), source.path.as_deref())
+                        }
+                        Content::Bytes(_) => None,
+                    }
+                }
+                Ok(_) => None,
                 // Retry transiently unavailable payloads on the next refresh.
-                PayloadLookup::Expired | PayloadLookup::Unknown => {
+                Err(CoreError::PayloadExpired | CoreError::NotFound) => {
                     data.skipped += 1;
                     continue;
                 }
+                Err(error) => return Err(error),
             }
         };
         values.insert(message.id, parsed);
@@ -303,12 +334,7 @@ async fn load_recent(
     if cancelled.load(Ordering::Relaxed) {
         return Err(CoreError::Stopped);
     }
-    data.cache = Some(ChartCache {
-        connection,
-        topic,
-        path,
-        values,
-    });
+    data.cache = Some(ChartCache { source, values });
     Ok(data)
 }
 
@@ -429,6 +455,19 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_keys_in_chart_history_are_skipped_only_on_ambiguous_path() {
+        let payload = br#"{"x":1,"x":2,"nested":{"a":3,"a":4,"b":5},"other":6}"#;
+        assert_eq!(numeric_payload(payload, Some("x")), None);
+        assert_eq!(numeric_payload(payload, Some("nested.a")), None);
+        assert_eq!(numeric_payload(payload, Some("nested.b")), Some(5.0));
+        assert_eq!(numeric_payload(payload, Some("other")), Some(6.0));
+        assert_eq!(
+            numeric_payload(br#"{"nested":{"a":1},"nested":{"a":2}}"#, Some("nested.a")),
+            None
+        );
+    }
+
+    #[test]
     fn positions_handle_constant_equal_time_and_large_values() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
         let point = |value| ChartPoint {
@@ -479,6 +518,100 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(data.series_since(None).points, data.points);
+    }
+
+    #[tokio::test]
+    async fn compressed_history_feeds_hover_and_pinned_charts_and_respects_decode_mode() {
+        let dir = std::env::temp_dir().join(format!("mqtt-chart-lz4-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let connection = ConnectionId::new();
+        let topic = TopicName::new("test/lz4").unwrap();
+        // Each raw LZ4 block here is a single literal run. The JSON samples
+        // include the same trailing NUL as messages from C-string publishers.
+        let messages: &[&[u8]] = &[
+            b"\x80{\"x\":3}\0",
+            br#"{"x":5}"#,
+            b"\x80{\"x\":8}\0",
+            b"\xff",
+        ];
+        let records: Vec<_> = messages
+            .iter()
+            .enumerate()
+            .map(|(index, &payload)| ArchiveRecord {
+                topic: topic.clone(),
+                payload: Bytes::from_static(payload),
+                meta: MessageMeta {
+                    id: MessageId::new(),
+                    connection_id: connection,
+                    topic_id: TopicId(1),
+                    received_at: SystemTime::UNIX_EPOCH
+                        + Duration::from_secs(1_700_000_000 + index as u64),
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    duplicate: false,
+                    payload_len: payload.len() as u64,
+                    properties: None,
+                    payload_state: PayloadState::PendingArchive,
+                },
+            })
+            .collect();
+        Repository::open(dir.join("history.sqlite"))
+            .unwrap()
+            .append_batch(&records)
+            .unwrap();
+
+        let core = CoreHandle::open(dir.clone()).unwrap();
+        let topic = core.topic_id(connection, topic).await.unwrap();
+        let path = Some("x".to_owned());
+        let hover = load_preview(
+            core.clone(),
+            connection,
+            topic,
+            path.clone(),
+            Compression::Auto,
+        )
+        .await
+        .unwrap();
+        let pinned = load_chart(core.clone(), connection, topic, path.clone())
+            .await
+            .unwrap();
+        let values = |chart: &ChartData| {
+            chart
+                .points
+                .iter()
+                .map(|point| point.value)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&hover), [3., 5., 8.]);
+        assert_eq!(pinned.points, hover.points);
+        assert_eq!(pinned.skipped, 1);
+
+        let manual = load_chart_cached(
+            core.clone(),
+            connection,
+            topic,
+            path.clone(),
+            Compression::Codec(app_core::Codec::Lz4Block),
+            Some(pinned),
+            Arc::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(values(&manual), [3., 8.]);
+        let original = load_chart_cached(
+            core.clone(),
+            connection,
+            topic,
+            path,
+            Compression::Original,
+            Some(manual),
+            Arc::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(values(&original), [5.]);
+        assert_eq!(original.skipped, 3);
+        core.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -541,6 +674,7 @@ mod tests {
             connection,
             topic,
             None,
+            Compression::Auto,
             Some(chart.clone()),
             Arc::new(AtomicBool::new(false)),
         )
@@ -549,7 +683,7 @@ mod tests {
         assert_eq!(cached.points, chart.points);
         assert_eq!(cached.skipped, chart.skipped);
         assert_eq!(cached.cache.as_ref().unwrap().values.len(), 500);
-        let preview = load_preview(core.clone(), connection, topic, None)
+        let preview = load_preview(core.clone(), connection, topic, None, Compression::Auto)
             .await
             .unwrap();
         assert!(preview.truncated);
@@ -562,6 +696,7 @@ mod tests {
             connection,
             topic,
             Some("value".into()),
+            Compression::Auto,
             Some(cached),
             Arc::new(AtomicBool::new(false)),
         )
@@ -575,6 +710,7 @@ mod tests {
                 connection,
                 topic,
                 None,
+                Compression::Auto,
                 None,
                 Arc::new(AtomicBool::new(true))
             )

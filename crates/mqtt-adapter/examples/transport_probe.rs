@@ -7,7 +7,7 @@ use std::{error::Error, fs};
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() != 10 {
-        return Err("usage: transport_probe 311|5 tcp|tls|ws|wss host port ca-pem|- client-cert-pem|- key-pem|- proxy-host|- proxy-port|- proxy-http|proxy-https|-".into());
+        return Err("usage: transport_probe 311|5 tcp|tls|ws|wss host port ca-pem|-|test-skip-validation client-cert-pem|- key-pem|- proxy-host|- proxy-port|- proxy-http|proxy-https|-".into());
     }
     let protocol = match args[0].as_str() {
         "311" => Protocol::V311,
@@ -17,6 +17,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let port: u16 = args[3].parse()?;
     let tls = match (args[4].as_str(), args[5].as_str(), args[6].as_str()) {
         ("-", "-", "-") => Tls::PlatformRoots,
+        ("test-skip-validation", cert, key) => {
+            if !matches!(args[1].as_str(), "tls" | "wss")
+                || !matches!(args[2].as_str(), "127.0.0.1" | "localhost")
+                || args[7] != "-"
+            {
+                return Err("test-skip-validation requires a direct loopback TLS fixture".into());
+            }
+            let client_identity_pem = match (cert, key) {
+                ("-", "-") => None,
+                (cert, key) if cert != "-" && key != "-" => Some((fs::read(cert)?, fs::read(key)?)),
+                _ => return Err("provide both client certificate and key, or neither".into()),
+            };
+            Tls::SkipServerValidation {
+                client_identity_pem,
+            }
+        }
         (ca, "-", "-") if ca != "-" => Tls::Custom {
             ca_pem: fs::read(ca)?,
             client_identity_pem: None,

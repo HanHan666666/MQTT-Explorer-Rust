@@ -42,6 +42,8 @@ fn profile(port: u16) -> ConnectionProfile {
         password: None,
         proxy: None,
         keep_alive_seconds: 30,
+        validate_certificate: true,
+        inactive_tls: None,
         clean_start: true,
         session_expiry_seconds: None,
         will: None,
@@ -528,6 +530,165 @@ async fn small_hot_budget_archives_messages_without_truncating() {
             assert_eq!(std::fs::read_to_string(destination).unwrap(), content);
         }
         core.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(path);
+    }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_metadata_cache_reclaims_committed_entries_before_flushing() {
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (first_done, first_acked) = tokio::sync::oneshot::channel();
+        let (send_next, wait_for_flush) = tokio::sync::oneshot::channel();
+        let (last_done, last_acked) = tokio::sync::oneshot::channel();
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        let p = profile(listener.local_addr().unwrap().port());
+        let connection = p.id;
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0x10);
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            async fn send(stream: &mut TcpStream, seq: u8) {
+                stream
+                    .write_all(&[0x32, 6, 0, 1, b't', 0, seq, seq])
+                    .await
+                    .unwrap();
+                assert_eq!(packet(stream).await, (0x40, vec![0, seq]));
+            }
+            send(&mut stream, 1).await;
+            send(&mut stream, 2).await;
+            first_done.send(()).unwrap();
+            wait_for_flush.await.unwrap();
+            send(&mut stream, 3).await;
+            send(&mut stream, 4).await;
+            last_done.send(()).unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0xe0);
+        });
+        core.set_settings(app_core::AppSettings {
+            metadata_count: 3,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        core.upsert_profile_with_password(p, None).await.unwrap();
+        core.connect(connection).await.unwrap();
+        first_acked.await.unwrap();
+        core.flush().await.unwrap();
+        send_next.send(()).unwrap();
+        last_acked.await.unwrap();
+
+        let topic = core.topic_id(connection, TopicName::new("t").unwrap()).await.unwrap();
+        let snapshot = core.snapshot(Some(connection), Some(topic), String::new()).await.unwrap();
+        assert_eq!(snapshot.archive_metrics.batches, 1, "the metadata limit must not force another SQLite transaction");
+        assert_eq!(snapshot.archive_metrics.records, 2);
+        assert_eq!(snapshot.hot_bytes, 2);
+        let ids: Vec<_> = snapshot.messages.iter().map(|meta| meta.id).collect();
+        assert_eq!(ids.len(), 4);
+        core.flush().await.unwrap();
+        core.disconnect(connection).await.unwrap();
+        broker.await.unwrap();
+        core.shutdown().await.unwrap();
+        let reopened = CoreHandle::open(path.clone()).unwrap();
+        for (id, value) in ids.into_iter().zip([4, 3, 2, 1]) {
+            assert!(matches!(reopened.payload(id).await.unwrap(), PayloadLookup::Present(bytes) if bytes.as_ref() == [value]));
+        }
+        reopened.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(path);
+    }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_archive_write_refusal_keeps_pending_history_until_retry() {
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted, ready) = tokio::sync::oneshot::channel();
+        let broker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0x10);
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            for seq in 1..=3 {
+                stream
+                    .write_all(&[0x32, 9, 0, 1, b't', 0, seq, seq, 0, 255, seq])
+                    .await
+                    .unwrap();
+                assert_eq!(packet(&mut stream).await, (0x40, vec![0, seq]));
+            }
+            accepted.send(()).unwrap();
+            assert_eq!(packet(&mut stream).await.0, 0xe0);
+        });
+
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        core.set_settings(app_core::AppSettings {
+            hot_bytes: 12,
+            max_payload_bytes: 4,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let other = profile(port);
+        core.upsert_profile_with_password(other.clone(), None).await.unwrap();
+        let unrelated = domain::MessageId::new();
+        let mut archive = archive_sqlite::repository::Repository::open(path.join("history.sqlite")).unwrap();
+        archive.append_batch(&[archive_sqlite::repository::ArchiveRecord {
+            topic: TopicName::new("unrelated").unwrap(),
+            meta: domain::MessageMeta {
+                id: unrelated,
+                connection_id: other.id,
+                topic_id: domain::TopicId(1),
+                received_at: std::time::SystemTime::UNIX_EPOCH,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                duplicate: false,
+                payload_len: 4,
+                properties: None,
+                payload_state: domain::PayloadState::Hot,
+            },
+            payload: Bytes::from_static(b"keep"),
+        }]).unwrap();
+        drop(archive);
+        {
+            let db = rusqlite::Connection::open(path.join("history.sqlite")).unwrap();
+            db.execute_batch("CREATE TRIGGER refuse_live_write BEFORE INSERT ON archived_messages BEGIN SELECT RAISE(ABORT, 'test refusal'); END;").unwrap();
+        }
+        let active = profile(port);
+        core.upsert_profile_with_password(active.clone(), None).await.unwrap();
+        core.connect(active.id).await.unwrap();
+        ready.await.unwrap();
+        let snapshot = core.workspace_snapshot_at(Some(active.id), None, String::new(), 0).await.unwrap();
+        assert!(snapshot.degraded);
+        assert_eq!(snapshot.archive_metrics.failed_batches, 1);
+        assert_eq!(snapshot.archive_metrics.records, 0);
+        let topic = snapshot.topics.iter().find(|r| r.name == "t").unwrap().id;
+        let page = core.history(active.id, topic, None, 2).await.unwrap();
+        let older = core.history(active.id, topic, page.next, 2).await.unwrap();
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!(older.messages.len(), 1);
+        assert!(older.next.is_none());
+        let ids: Vec<_> = page.messages.into_iter().chain(older.messages).map(|m| m.id).collect();
+        // A failed close must leave the same worker alive for a second attempt.
+        assert!(matches!(core.shutdown().await, Err(app_core::CoreError::Storage)));
+        for (id, seq) in ids.iter().zip([3, 2, 1]) {
+            assert!(matches!(core.payload(*id).await.unwrap(), PayloadLookup::Present(b) if b.as_ref() == [seq, 0, 255, seq]));
+        }
+        {
+            let db = rusqlite::Connection::open(path.join("history.sqlite")).unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM archived_messages", [], |r| r.get::<_, u32>(0)).unwrap(), 1);
+            db.execute_batch("DROP TRIGGER refuse_live_write;").unwrap();
+        }
+        core.shutdown().await.unwrap();
+        broker.await.unwrap();
+        let reopened = CoreHandle::open(path.clone()).unwrap();
+        assert_eq!(reopened.profiles().await.unwrap().len(), 2);
+        let topic = reopened.topic_id(active.id, TopicName::new("t").unwrap()).await.unwrap();
+        assert_eq!(reopened.history(active.id, topic, None, 4).await.unwrap().messages.len(), 3);
+        for (id, seq) in ids.into_iter().zip([3, 2, 1]) {
+            assert!(matches!(reopened.payload(id).await.unwrap(), PayloadLookup::Present(b) if b.as_ref() == [seq, 0, 255, seq]));
+        }
+        assert_eq!(reopened.payload(unrelated).await.unwrap(), PayloadLookup::Present(Bytes::from_static(b"keep")));
+        reopened.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(path);
     }).await.unwrap();
 }

@@ -19,6 +19,28 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+/// A filter previously installed, or possibly installed after a lost reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalSubscription {
+    pub filter: TopicFilter,
+    pub qos: QoS,
+    pub confirmed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Error)]
+#[error("subscription ownership could not be read or saved")]
+pub struct SubscriptionJournalError;
+
+/// The caller binds this journal to one saved broker and client identity.
+/// Methods run on a blocking executor, outside the MQTT poller.
+pub trait SubscriptionJournal: Send + Sync {
+    fn load(&self) -> Result<Option<Vec<JournalSubscription>>, SubscriptionJournalError>;
+    fn save(&self, subscriptions: &[JournalSubscription]) -> Result<(), SubscriptionJournalError>;
+}
+
+mod subscription_sync;
+use subscription_sync::{SyncWork, Update as SubscriptionUpdate};
+
 /// Secret bytes are supplied by the caller after credential-store/file access.
 /// This value deliberately does not implement Debug or serialization.
 #[derive(Clone, Default)]
@@ -52,6 +74,8 @@ pub enum State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     pub state: State,
+    pub authentication_rejected: bool,
+    pub persistent_session_unavailable: bool,
     pub connection_attempts: u64,
     pub reconnects: u64,
     pub qos0_dropped: u64,
@@ -64,13 +88,15 @@ pub struct Status {
     pub received_bytes: u64,
     /// Maximum queued message slots observed during this session.
     pub queue_high_water: usize,
-    /// Maximum payload and bounded property bytes held by in-flight envelopes.
+    /// Maximum topic, payload and bounded property bytes held by in-flight envelopes.
     pub inflight_bytes_high_water: usize,
 }
 impl Default for Status {
     fn default() -> Self {
         Self {
             state: State::Connecting,
+            authentication_rejected: false,
+            persistent_session_unavailable: false,
             connection_attempts: 0,
             reconnects: 0,
             qos0_dropped: 0,
@@ -92,6 +118,14 @@ pub enum Error {
     Limit,
     #[error("subscription limit reached")]
     SubscriptionLimit,
+    #[error("subscription ownership could not be read or saved")]
+    SubscriptionJournal,
+    #[error("broker rejected the subscription")]
+    SubscriptionRejected,
+    #[error("broker did not confirm the subscription change")]
+    SubscriptionUnconfirmed,
+    #[error("the session is reconciling subscriptions; retry when it finishes")]
+    SubscriptionSyncBusy,
     #[error("session already exists")]
     Duplicate,
     #[error("invalid session limits")]
@@ -110,7 +144,7 @@ pub enum Error {
     DisconnectFailed,
 }
 
-/// Payload budget is held until this envelope is dropped or acknowledged.
+/// Incoming byte budget is held until this envelope is dropped or acknowledged.
 /// The recipient must transfer accounting to its own bounded store before ACK.
 pub struct ReceivedEnvelope {
     pub message: IncomingMessage,
@@ -314,6 +348,29 @@ impl SessionManager {
         limits: Limits,
         subscriptions: Vec<Subscription>,
     ) -> Result<(SessionHandle, mpsc::Receiver<ReceivedEnvelope>), Error> {
+        self.start_inner(profile, secret, limits, subscriptions, None)
+    }
+
+    pub fn start_with_subscription_journal(
+        &mut self,
+        profile: ConnectionProfile,
+        secret: SecretConnectOptions,
+        limits: Limits,
+        subscriptions: Vec<Subscription>,
+        journal: Arc<dyn SubscriptionJournal>,
+    ) -> Result<(SessionHandle, mpsc::Receiver<ReceivedEnvelope>), Error> {
+        let journal = (profile.protocol == ProtocolVersion::V311).then_some(journal);
+        self.start_inner(profile, secret, limits, subscriptions, journal)
+    }
+
+    fn start_inner(
+        &mut self,
+        profile: ConnectionProfile,
+        secret: SecretConnectOptions,
+        limits: Limits,
+        subscriptions: Vec<Subscription>,
+        journal: Option<Arc<dyn SubscriptionJournal>>,
+    ) -> Result<(SessionHandle, mpsc::Receiver<ReceivedEnvelope>), Error> {
         self.entries.retain(|_, e| !e.task.is_finished());
         if self.entries.contains_key(&profile.id) {
             return Err(Error::Duplicate);
@@ -366,6 +423,7 @@ impl SessionManager {
             reset_rx,
             initial_client,
             initial_driver,
+            journal,
         ));
         self.entries.insert(
             id,
@@ -377,18 +435,15 @@ impl SessionManager {
         Ok((handle, message_rx))
     }
     pub async fn stop(&mut self, id: ConnectionId) -> Result<(), Error> {
-        let entry = self.entries.remove(&id).ok_or(Error::Disconnected)?;
+        let entry = self.entries.get_mut(&id).ok_or(Error::Disconnected)?;
         entry.handle.stop();
-        let mut task = entry.task;
-        match timeout(Duration::from_secs(5), &mut task).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(Error::DisconnectFailed),
-            Err(_) => {
-                task.abort();
-                let _ = task.await;
-                Err(Error::DisconnectFailed)
-            }
-        }
+        // Keep the entry on timeout. Blocking journal commits are not
+        // cancellable; a new actor must not start until this one has retired.
+        let result = timeout(Duration::from_secs(5), &mut entry.task)
+            .await
+            .map_err(|_| Error::DisconnectFailed)?;
+        self.entries.remove(&id);
+        result.unwrap_or(Err(Error::DisconnectFailed))
     }
 }
 impl Drop for SessionManager {
@@ -474,12 +529,29 @@ fn adapter_options(
         {
             return Err(Error::MissingSecret);
         }
+        if !profile.validate_certificate {
+            let identity = match (&secret.client_certificate_pem, &secret.client_key_pem) {
+                (None, None) => None,
+                (Some(cert), Some(key)) => Some((cert.clone(), key.clone())),
+                _ => {
+                    return Err(Error::Unsupported(
+                        "client certificate requires a matching key",
+                    ));
+                }
+            };
+            return Ok(mqtt::Tls::SkipServerValidation {
+                client_identity_pem: identity,
+            });
+        }
         match (
             &secret.ca_pem,
             &secret.client_certificate_pem,
             &secret.client_key_pem,
         ) {
             (None, None, None) => Ok(mqtt::Tls::PlatformRoots),
+            (None, Some(cert), Some(key)) => Ok(mqtt::Tls::PlatformRootsWithIdentity {
+                client_identity_pem: (cert.clone(), key.clone()),
+            }),
             (Some(ca), None, None) => Ok(mqtt::Tls::Custom {
                 ca_pem: ca.clone(),
                 client_identity_pem: None,
@@ -489,7 +561,7 @@ fn adapter_options(
                 client_identity_pem: Some((cert.clone(), key.clone())),
             }),
             _ => Err(Error::Unsupported(
-                "client certificate requires a custom CA and matching key",
+                "client certificate requires a matching key",
             )),
         }
     };
@@ -573,6 +645,8 @@ struct DriveContext {
     reset: watch::Sender<u64>,
     limits: Limits,
 }
+
+type PendingSubscription = (SyncWork, Option<oneshot::Sender<Result<(), Error>>>);
 async fn drive(
     mut driver: mqtt::Driver,
     client: mqtt::Client,
@@ -624,7 +698,7 @@ async fn drive(
                 let accounted = metadata_size
                     .as_ref()
                     .ok()
-                    .and_then(|n| p.payload.len().checked_add(*n));
+                    .and_then(|n| p.payload.len().checked_add(*n)?.checked_add(p.topic.len()));
                 let permit = accounted
                     .and_then(|n| u32::try_from(n).ok())
                     .and_then(|n| budget.clone().try_acquire_many_owned(n).ok());
@@ -680,6 +754,14 @@ async fn drive(
                 }
             }
             Ok(_) => {}
+            Err(mqtt::Error::AuthenticationRejected) => {
+                status.send_modify(|s| s.authentication_rejected = true);
+                break;
+            }
+            Err(mqtt::Error::PersistentSessionUnavailable) => {
+                status.send_modify(|s| s.persistent_session_unavailable = true);
+                break;
+            }
             Err(_) => {
                 status.send_modify(|s| s.state = State::Backoff);
                 break;
@@ -703,6 +785,7 @@ async fn run(
     mut reset_rx: watch::Receiver<u64>,
     mut client: mqtt::Client,
     mut driver: mqtt::Driver,
+    journal: Option<Arc<dyn SubscriptionJournal>>,
 ) -> Result<(), Error> {
     let mut subscriptions: BTreeMap<TopicFilter, QoS> =
         initial.into_iter().map(|s| (s.filter, s.qos)).collect();
@@ -731,9 +814,16 @@ async fn run(
             },
         ));
         let mut reset_connection = false;
+        let mut sync: Option<PendingSubscription> = None;
+        // Never apply a journal operation before the broker tells us whether
+        // it resumed the session. That decision supersedes the saved state.
+        let mut connected = journal.is_none();
         loop {
             tokio::select! {
                 _ = stop.changed() => {
+                    if let Some((work, _)) = sync.take() {
+                        work.finish().await;
+                    }
                     let sent = matches!(timeout(Duration::from_secs(1), client.disconnect()).await, Ok(Ok(())));
                     let completed = if sent {
                         matches!(timeout(Duration::from_secs(2), &mut poller).await, Ok(Ok((_, true))))
@@ -747,10 +837,19 @@ async fn run(
                 _ = reset_rx.changed() => { reset_connection = true; break; }
                 event = connections.recv() => match event {
                     Some(session_present) => {
+                        connected = true;
                         backoff = limits.retry_initial;
-                        // A resumed broker session already owns its subscriptions;
-                        // resubscribing there can cause unexpected retained replay.
-                        if options.clean_start || !session_present {
+                        if let Some(journal) = &journal {
+                            // Do not journal transient clean-session subscriptions.
+                            // The broker did discard the earlier persistent session.
+                            let update = if options.clean_start {
+                                SubscriptionUpdate::Clean
+                            } else {
+                                SubscriptionUpdate::Reconnect { session_present, desired: subscriptions.clone() }
+                            };
+                            sync = Some((SyncWork::start(client.clone(), journal.clone(), update, limits.max_subscriptions.get()), None));
+                        }
+                        if options.clean_start || (journal.is_none() && !session_present) {
                             for (filter, qos) in &subscriptions {
                                 if timeout(Duration::from_secs(2), client.subscribe(filter.as_str(), adapter_qos(*qos))).await.map_or(true, |r| r.is_err()) { status.send_modify(|s| s.subscription_errors = s.subscription_errors.saturating_add(1)); break; }
                             }
@@ -758,15 +857,46 @@ async fn run(
                     }
                     None => break,
                 },
+                outcome = async {
+                    match &mut sync {
+                        Some((work, _)) => (&mut work.task).await,
+                        None => std::future::pending().await,
+                    }
+                }, if sync.is_some() => {
+                    let outcome = outcome.unwrap_or(Err(Error::SubscriptionUnconfirmed));
+                    // Rejected SUBACKs are also counted by the MQTT poller.
+                    if outcome.as_ref().is_err_and(|err| !matches!(err, Error::SubscriptionRejected)) {
+                        status.send_modify(|s| s.subscription_errors = s.subscription_errors.saturating_add(1));
+                    }
+                    if let Some((_, Some(reply))) = sync.take() {
+                        let _ = reply.send(outcome);
+                    }
+                },
                 command = commands.recv() => match command {
                     Some(Command::Subscribe(sub, result)) => {
+                        if !options.clean_start && journal.is_some() && (!connected || sync.is_some()) {
+                            let _ = result.send(Err(Error::SubscriptionSyncBusy));
+                            continue;
+                        }
                         if !subscriptions.contains_key(&sub.filter) && subscriptions.len() >= limits.max_subscriptions.get() { let _ = result.send(Err(Error::SubscriptionLimit)); continue; }
                         subscriptions.insert(sub.filter.clone(), sub.qos);
+                        if let Some(journal) = journal.as_ref().filter(|_| !options.clean_start) {
+                            sync = Some((SyncWork::start(client.clone(), journal.clone(), SubscriptionUpdate::Subscribe(sub), limits.max_subscriptions.get()), Some(result)));
+                            continue;
+                        }
                         let sent = timeout(Duration::from_secs(2), client.subscribe(sub.filter.as_str(), adapter_qos(sub.qos))).await;
                         let _ = result.send(if matches!(sent, Ok(Ok(()))) { Ok(()) } else { Err(Error::Request) });
                     }
                     Some(Command::Unsubscribe(filter, result)) => {
+                        if !options.clean_start && journal.is_some() && (!connected || sync.is_some()) {
+                            let _ = result.send(Err(Error::SubscriptionSyncBusy));
+                            continue;
+                        }
                         subscriptions.remove(&filter);
+                        if let Some(journal) = journal.as_ref().filter(|_| !options.clean_start) {
+                            sync = Some((SyncWork::start(client.clone(), journal.clone(), SubscriptionUpdate::Unsubscribe(filter), limits.max_subscriptions.get()), Some(result)));
+                            continue;
+                        }
                         let sent = timeout(Duration::from_secs(2), client.unsubscribe(filter.as_str())).await;
                         let _ = result.send(if matches!(sent, Ok(Ok(()))) { Ok(()) } else { Err(Error::Request) });
                     }
@@ -783,6 +913,9 @@ async fn run(
                     None => { poller.abort(); break 'session; }
                 },
             }
+        }
+        if let Some((work, _)) = sync.take() {
+            work.finish().await;
         }
         if reset_connection {
             poller.abort();
@@ -801,6 +934,10 @@ async fn run(
                 Ok((returned, _)) => driver = returned,
                 Err(_) => break,
             }
+        }
+        if status.borrow().authentication_rejected || status.borrow().persistent_session_unavailable
+        {
+            break;
         }
         if !first {
             status.send_modify(|s| s.state = State::Backoff);

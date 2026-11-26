@@ -4,18 +4,19 @@ use std::{
     collections::HashMap,
     ops::Range,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use app_core::{TOPIC_WINDOW_SIZE, TopicRow, TopicRows};
+use app_core::{Compression, ListPreviewKey, TOPIC_WINDOW_SIZE, TopicRow, TopicRows};
+use domain::TopicId;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, Font, FontWeight, Hsla, IntoElement as _,
     ParentElement as _, Pixels, Point, ScrollDelta, ScrollEvent, ScrollStrategy, Styled as _,
     TextRun, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, rgb,
 };
 
-use super::{Explorer, ui_px};
+use super::{Explorer, list_preview::ListPreviews, ui_px};
 
 pub(super) const TOPIC_FONT_FAMILY: &str = if cfg!(target_os = "windows") {
     "Segoe UI"
@@ -46,10 +47,65 @@ pub(super) fn topic_indent(depth: usize, cx: &App) -> Pixels {
     ui_px(4. + depth.min(32) as f32 * 14., cx)
 }
 
+const ACTIVITY_DURATION: Duration = Duration::from_millis(500);
+// A live poll runs every 500 ms. Start the pulse when the window observes the
+// update, so a message arriving just after a poll still gets a full fade.
+const ACTIVITY_FRESHNESS: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub(super) struct TopicActivity(HashMap<TopicId, (SystemTime, Instant)>);
+
+impl TopicActivity {
+    pub(super) fn sync(&mut self, rows: &[TopicRow], received_now: SystemTime, now: Instant) {
+        // Keep only recent activity in the bounded topic window. Replacing or
+        // repainting the same rows must not restart an existing pulse.
+        let mut next = HashMap::new();
+        next.extend(rows.iter().filter_map(|row| {
+            let received = row.last_received_at?;
+            let age = received_now.duration_since(received).ok()?;
+            let start = match self.0.get(&row.id).filter(|&&(at, _)| at == received) {
+                Some(&(_, start))
+                    if age < ACTIVITY_FRESHNESS
+                        || now.saturating_duration_since(start) < ACTIVITY_DURATION =>
+                {
+                    start
+                }
+                None if age < ACTIVITY_FRESHNESS => now,
+                _ => return None,
+            };
+            Some((row.id, (received, start)))
+        }));
+        self.0 = next;
+    }
+
+    fn age(&self, id: TopicId, selected: Option<TopicId>, now: Instant) -> Option<Duration> {
+        if Some(id) == selected {
+            return None;
+        }
+        let age = now.saturating_duration_since(self.0.get(&id)?.1);
+        (age < ACTIVITY_DURATION).then_some(age)
+    }
+
+    pub(super) fn color(
+        &self,
+        id: TopicId,
+        selected: Option<TopicId>,
+        now: Instant,
+        dark: bool,
+    ) -> Option<Hsla> {
+        let progress = self.age(id, selected, now)?.as_secs_f32() / ACTIVITY_DURATION.as_secs_f32();
+        // Fade in, hold briefly, then fade out like the classic title highlight.
+        let opacity = (progress * 4.).min(1.).min((1. - progress) * 2.);
+        let tint: Hsla = rgb(if dark { 0x595585 } else { 0xc0c8c0 }).into();
+        Some(tint.opacity(opacity))
+    }
+}
+
 pub(super) fn topic_row_metadata(
     row: &TopicRow,
     preview: Option<&str>,
     muted: Hsla,
+    activity: Option<Hsla>,
     cx: &App,
 ) -> Div {
     // Start with zero width so metadata uses only spare space and never
@@ -66,8 +122,16 @@ pub(super) fn topic_row_metadata(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
+                    .h(ui_px(18., cx))
+                    .flex()
+                    .items_center()
                     .text_xs()
                     .text_color(muted)
+                    .when_some(activity, |d, tint| {
+                        d.bg(tint).when(preview.is_none(), |d| {
+                            d.rounded_tr(px(4.)).rounded_br(px(4.))
+                        })
+                    })
                     .child(format!(
                         "  ({} {}, {} {})",
                         row.subtopics,
@@ -88,11 +152,16 @@ pub(super) fn topic_row_metadata(
         .when_some(preview, |d, preview| {
             d.child(
                 div()
-                    .ml_1()
+                    .pl_1()
                     .min_w_0()
                     .overflow_hidden()
                     .flex()
+                    .h(ui_px(18., cx))
+                    .items_center()
                     .text_size(ui_px(14., cx))
+                    .when_some(activity, |d, tint| {
+                        d.bg(tint).rounded_tr(px(4.)).rounded_br(px(4.))
+                    })
                     // Keep the separator out of the ellipsis so the preview
                     // never looks like a clipped topic name.
                     .child(div().flex_shrink_0().mr_1().child("="))
@@ -220,11 +289,34 @@ impl UniformListDecoration for TopicViewport {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        // Only painted rows can keep the fade running. UniformList also builds
+        // a representative row for width measurement outside the viewport.
+        if !cx.reduce_motion()
+            && self.0.upgrade().is_some_and(|view| {
+                let view = view.read(cx);
+                view.settings.as_ref().is_none_or(|s| s.show_activity)
+                    && view.snapshot.as_ref().is_some_and(|snapshot| {
+                        let now = Instant::now();
+                        visible.clone().any(|i| {
+                            i.checked_sub(snapshot.topic_start)
+                                .and_then(|i| snapshot.topics.get(i))
+                                .is_some_and(|row| {
+                                    view.topic_activity
+                                        .age(row.id, view.selected_topic, now)
+                                        .is_some()
+                                })
+                        })
+                    })
+            })
+        {
+            window.request_animation_frame();
+        }
         // GPUI reports the actual viewport for wheel, thumb, keyboard, and resize
         // alike. Defer the update until layout is done; never fetch during painting.
         let should_load = self.0.upgrade().is_some_and(|view| {
             let view = view.read(cx);
             view.topic_window_needed(&visible).is_some()
+                || !view.missing_topic_previews(&visible).is_empty()
         });
         if should_load {
             let view = self.0.clone();
@@ -232,6 +324,9 @@ impl UniformListDecoration for TopicViewport {
                 let _ = view.update(cx, |view, cx| {
                     if let Some(start) = view.topic_window_needed(&visible) {
                         view.load_topic_window(start, window, cx);
+                    } else {
+                        let keys = view.missing_topic_previews(&visible);
+                        ListPreviews::load(|view| &mut view.tree_previews, view, keys, cx);
                     }
                 });
             });
@@ -250,6 +345,45 @@ fn window_start(visible: &Range<usize>, total: usize) -> usize {
 }
 
 impl Explorer {
+    fn topic_summary_key(&self, row: &TopicRow) -> Option<ListPreviewKey> {
+        let original = row.preview.as_deref()?;
+        let compression = self.topic_compression(&row.name);
+        if compression == Compression::Original || original.is_empty() {
+            return None;
+        }
+        // Complete, printable messages already have their final Auto preview.
+        // A shortened prefix may look like text even when the full input isn't.
+        if compression == Compression::Auto
+            && !original.starts_with("[binary: ")
+            && !original.ends_with('…')
+        {
+            return None;
+        }
+        Some(ListPreviewKey {
+            message: row.preview_message?,
+            compression,
+        })
+    }
+
+    pub(super) fn topic_summary<'a>(&'a self, row: &'a TopicRow) -> Option<&'a str> {
+        self.topic_summary_key(row)
+            .and_then(|key| self.tree_previews.get(key).flatten())
+            .or(row.preview.as_deref())
+    }
+
+    fn missing_topic_previews(&self, visible: &Range<usize>) -> Vec<ListPreviewKey> {
+        if self.tree_collapsed || self.editing {
+            return Vec::new();
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        self.tree_previews.missing(visible.clone().filter_map(|i| {
+            let row = snapshot.topics.get(i.checked_sub(snapshot.topic_start)?)?;
+            self.topic_summary_key(row)
+        }))
+    }
+
     pub(super) fn topic_wheel(
         &mut self,
         event: &ScrollEvent,
@@ -330,6 +464,8 @@ impl Explorer {
 
     pub(super) fn reset_topic_viewport(&mut self) {
         self.wheel_motion = None;
+        self.topic_activity = TopicActivity::default();
+        self.tree_previews.clear();
         self.tree_generation = self.tree_generation.wrapping_add(1);
         self.tree_expanding = false;
         self.tree_window_pending = false;
@@ -385,6 +521,7 @@ impl Explorer {
         if self.search == search {
             return;
         }
+        let reveal = search.is_empty().then_some(self.selected_topic).flatten();
         self.search = search;
         self.tree_collapsed = false;
         self.reset_topic_viewport();
@@ -392,7 +529,34 @@ impl Explorer {
         self.history_loading = false;
         self.history_cursor = None;
         // Search and clear the filter without waiting for the live-data timer.
-        self.load_topic_window(0, window, cx);
+        if let (Some(core), Some(connection), Some(topic)) =
+            (self.core.clone(), self.selected_connection, reveal)
+        {
+            let generation = self.tree_generation;
+            self.tree_window_pending = true;
+            cx.spawn_in(window, async move |view, cx| {
+                let result = core.reveal_topic(connection, topic).await;
+                let _ = view.update_in(cx, |this, window, cx| {
+                    if this.tree_generation != generation {
+                        return;
+                    }
+                    this.tree_window_pending = false;
+                    match result {
+                        Ok((index, rows)) if this.selected_topic == Some(topic) => {
+                            this.apply_topic_window(rows);
+                            // Do not reselect: preserve the user's Value and History state.
+                            this.list_scroll
+                                .scroll_to_item(index, ScrollStrategy::Nearest);
+                        }
+                        _ => this.load_topic_window(0, window, cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.load_topic_window(0, window, cx);
+        }
         cx.notify();
     }
 
@@ -405,6 +569,8 @@ impl Explorer {
             {
                 self.selected_topic_stats = Some(row.into());
             }
+            self.topic_activity
+                .sync(&rows.rows, SystemTime::now(), Instant::now());
             snapshot.topics = rows.rows;
             snapshot.topic_start = rows.start;
             snapshot.topic_total = rows.total;
@@ -489,6 +655,59 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_fades_from_the_first_snapshot_and_does_not_restart_on_refresh() {
+        let first_poll = Instant::now();
+        let wall_time = SystemTime::UNIX_EPOCH + Duration::from_secs(2);
+        let mut row = TopicRow {
+            id: TopicId(1),
+            name: "telemetry".into(),
+            count: 1,
+            subtopics: 1,
+            subtree_messages: 1,
+            last_received_at: Some(wall_time - Duration::from_millis(470)),
+            preview: None,
+            preview_message: None,
+            depth: 0,
+            has_children: true,
+            expanded: false,
+        };
+        let mut activity = TopicActivity::default();
+        activity.sync(std::slice::from_ref(&row), wall_time, first_poll);
+        let id = row.id;
+        let color = |activity: &TopicActivity, ms| {
+            activity.color(id, None, first_poll + Duration::from_millis(ms), false)
+        };
+        assert_eq!(color(&activity, 0).unwrap().a, 0.);
+        let peak = color(&activity, 180).unwrap().a;
+        assert!(color(&activity, 65).unwrap().a < peak);
+        assert!(color(&activity, 375).unwrap().a < peak);
+        assert!(
+            activity
+                .color(
+                    row.id,
+                    Some(row.id),
+                    first_poll + Duration::from_millis(180),
+                    false
+                )
+                .is_none()
+        );
+
+        let refresh = Duration::from_millis(380);
+        let before = color(&activity, 380);
+        activity.sync(
+            std::slice::from_ref(&row),
+            wall_time + refresh,
+            first_poll + refresh,
+        );
+        assert_eq!(color(&activity, 380), before);
+        assert!(color(&activity, 500).is_none());
+
+        row.last_received_at = Some(wall_time - ACTIVITY_FRESHNESS);
+        activity.sync(&[row], wall_time, first_poll);
+        assert!(color(&activity, 180).is_none());
+    }
 
     #[test]
     fn topic_labels_keep_the_whole_level_and_render_line_breaks_inline() {

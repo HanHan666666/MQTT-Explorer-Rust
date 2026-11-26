@@ -47,6 +47,7 @@ pub(super) struct FieldPreview {
 
 impl Explorer {
     pub(super) fn sync_scalar_chart(&mut self, cx: &mut Context<Self>) {
+        let compression = self.value_comparison.chart_compression;
         let chart = &mut self.scalar_chart;
         if !(chart.eligible && self.value_open && self.history_open) {
             if chart.task.take().is_some() {
@@ -90,6 +91,7 @@ impl Explorer {
                 connection,
                 topic,
                 None,
+                compression,
                 previous,
                 Default::default(),
             )
@@ -170,6 +172,7 @@ impl Explorer {
             connection_id,
             topic: self.selected_topic_name.clone(),
             path,
+            compression: self.value_comparison.chart_compression,
             interpolation: Default::default(),
             color: None,
             y_min: None,
@@ -216,14 +219,21 @@ impl Explorer {
             return;
         };
         let revision = self.decode_revision;
+        let compression = self.value_comparison.chart_compression;
         let query_path = path.clone();
         let task = cx.spawn(async move |view, cx| {
             // Cancel rapid pointer passes before they issue archive queries.
             cx.background_executor()
                 .timer(Duration::from_millis(75))
                 .await;
-            let result =
-                chart_data::load_preview(core, connection, topic, Some(query_path.clone())).await;
+            let result = chart_data::load_preview(
+                core,
+                connection,
+                topic,
+                Some(query_path.clone()),
+                compression,
+            )
+            .await;
             let _ = view.update(cx, |this, cx| {
                 if this.decode_revision == revision
                     && this.value_open

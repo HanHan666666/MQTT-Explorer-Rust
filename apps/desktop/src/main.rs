@@ -6,6 +6,7 @@
 )]
 
 mod instance;
+mod shutdown;
 use app_core::CoreHandle;
 use gpui_kit::{
     component::theme::{Theme, ThemeMode},
@@ -72,6 +73,16 @@ fn open_explorer(core: &CoreHandle, cx: &mut App) -> Result<(), Box<dyn std::err
     })?;
     window_handle.update(cx, |_, window, cx| {
         window.set_window_title("MQTT Explorer Next");
+        window.on_window_should_close(cx, |window, cx| {
+            if shutdown::pending(cx) {
+                return false;
+            }
+            if cx.windows().len() > 1 {
+                return true;
+            }
+            shutdown::request(window, cx);
+            false
+        });
         window.activate_window();
         cx.activate(true);
     })?;
@@ -101,7 +112,8 @@ fn run(
     {
         let core = controller.clone();
         application.on_reopen(move |cx| {
-            if !cx.windows().is_empty()
+            if !shutdown::pending(cx)
+                && !cx.windows().is_empty()
                 && let Err(error) = open_explorer(&core, cx)
             {
                 eprintln!("Unable to reopen window: {error}");
@@ -111,20 +123,7 @@ fn run(
     application.run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
-        // GPUI waits for quit observers up to its shutdown timeout. Flush
-        // and stop the core before the process releases its worker.
-        {
-            let core = controller.clone();
-            cx.on_app_quit(move |_| {
-                let core = core.clone();
-                async move {
-                    if let Err(error) = core.shutdown().await {
-                        eprintln!("Application shutdown failed: {error}");
-                    }
-                }
-            })
-            .detach();
-        }
+        shutdown::install(controller.clone(), cx);
         if let Err(error) = open_explorer(&controller, cx) {
             eprintln!("Unable to open the main window: {error}");
             cx.quit();
@@ -132,13 +131,16 @@ fn run(
         }
         let menu_core = controller.clone();
         cx.on_action(move |_: &ui_gpui::NewWindow, cx| {
-            if let Err(error) = open_explorer(&menu_core, cx) {
+            if !shutdown::pending(cx)
+                && let Err(error) = open_explorer(&menu_core, cx)
+            {
                 eprintln!("Unable to open window: {error}");
             }
         });
         cx.spawn(async move |cx| {
             while let Ok(reply) = requests.recv().await {
-                let opened = cx.update(|cx| open_explorer(&controller, cx).is_ok());
+                let opened = cx
+                    .update(|cx| !shutdown::pending(cx) && open_explorer(&controller, cx).is_ok());
                 let _ = reply.send(opened);
             }
         })
@@ -150,7 +152,7 @@ fn run(
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(2))
                     .await;
-                cx.update(|cx| cx.quit());
+                cx.update(shutdown::quit);
             })
             .detach();
         }

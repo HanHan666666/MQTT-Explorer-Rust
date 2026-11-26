@@ -24,15 +24,278 @@ fn field(label: &'static str, state: &Entity<InputState>, cx: &App) -> AnyElemen
         .into_any_element()
 }
 
+fn connection_switch(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    tooltip: Option<&'static str>,
+    set_checked: fn(&mut Explorer, bool),
+    cx: &mut Context<Explorer>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1()
+        .child(
+            Switch::new(id)
+                .checked(checked)
+                .color(rgb(0x335c67))
+                .accessibility_label(label)
+                .when_some(tooltip, |switch, tooltip| switch.tooltip(tooltip))
+                .on_change(cx.listener(move |this, value, _, cx| {
+                    set_checked(this, *value);
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .id((id, 1_u32))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("{label} ({})", if checked { "On" } else { "Off" }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // Match the classic form label without adding a second tab stop.
+                    set_checked(this, !checked);
+                    cx.notify();
+                })),
+        )
+}
+
 fn uri(profile: &ConnectionProfile) -> String {
     match &profile.transport {
-        Transport::Tcp { host, port } => format!("mqtt://{host}:{port}"),
-        Transport::Tls { host, port, .. } => format!("mqtts://{host}:{port}"),
+        Transport::Tcp { host, port } => format!("mqtt://{}:{port}", uri_host(host)),
+        Transport::Tls { host, port, .. } => format!("mqtts://{}:{port}", uri_host(host)),
         Transport::WebSocket { url } | Transport::SecureWebSocket { url, .. } => url.clone(),
     }
 }
 
+fn uri_host(host: &str) -> String {
+    if let Some(ip) = ipv6_literal(host) {
+        format!("[{ip}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+fn ipv6_literal(host: &str) -> Option<&str> {
+    let host = match host.strip_prefix('[') {
+        Some(inner) => inner.strip_suffix(']')?,
+        None => host,
+    };
+    let address = match host.split_once('%') {
+        Some((address, scope)) if !scope.is_empty() => address,
+        Some(_) => return None,
+        None => host,
+    };
+    address.parse::<std::net::Ipv6Addr>().ok().map(|_| host)
+}
+
+pub(super) fn tcp_host(host: &str) -> Result<&str, &'static str> {
+    const ERROR: &str =
+        "Enter only the broker hostname or IP in Host. Set Protocol and Port separately.";
+    let host = host.trim();
+    if host.is_empty()
+        || host.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')
+        })
+    {
+        return Err(ERROR);
+    }
+    // Colons and brackets are allowed only in IPv6 literals. Preserve an
+    // optional zone ID for scoped TCP addresses and omit the URI brackets.
+    if host.contains([':', '[', ']', '%']) {
+        let address = ipv6_literal(host).ok_or(ERROR)?;
+        if address.contains(['[', ']'])
+            || address
+                .split_once('%')
+                .is_some_and(|(_, scope)| scope.contains(['%', ':']))
+        {
+            return Err(ERROR);
+        }
+        Ok(address)
+    } else {
+        Ok(host)
+    }
+}
+
+pub(super) fn websocket_url(
+    host: &str,
+    port: u16,
+    path: &str,
+    tls: bool,
+) -> Result<String, &'static str> {
+    let ipv6 = host.parse::<std::net::Ipv6Addr>().ok();
+    let host = ipv6.map_or_else(|| host.to_owned(), |ip| format!("[{ip}]"));
+    let host = url::Host::parse(&host)
+        .map_err(|_| "Enter a WebSocket host without a URL scheme, port, or path")?;
+    let scheme = if tls { "wss" } else { "ws" };
+    let url = url::Url::parse(&format!(
+        "{scheme}://{host}:{port}/{}",
+        path.trim().strip_prefix('/').unwrap_or(path.trim())
+    ))
+    .map_err(|_| "Enter a valid WebSocket address")?;
+    if port == 0 || url.fragment().is_some() {
+        return Err("Enter a valid WebSocket port and a Basepath without a fragment");
+    }
+    Ok(url.into())
+}
+
+pub(super) fn websocket_fields(url: String) -> (String, String, String) {
+    let Ok(parsed) = url::Url::parse(&url) else {
+        return (url, String::new(), String::new());
+    };
+    let path = parsed.path();
+    // The form accepts either "mqtt" or "/mqtt". Keep both slashes in a
+    // stored double-slash path so saving it does not change the endpoint.
+    let mut path = if path.starts_with("//") {
+        path
+    } else {
+        path.strip_prefix('/').unwrap_or(path)
+    }
+    .to_owned();
+    if let Some(query) = parsed.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    (
+        parsed.host_str().unwrap_or_default().to_owned(),
+        parsed
+            .port_or_known_default()
+            .map(|port| port.to_string())
+            .unwrap_or_default(),
+        path,
+    )
+}
+
+fn certificate_row(
+    id: &'static str,
+    label: &'static str,
+    state: &Entity<InputState>,
+    cx: &mut Context<Explorer>,
+) -> Div {
+    let path = state.read(cx).value();
+    let filename = std::path::Path::new(path.as_str())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let choose = state.clone();
+    let clear = state.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .items_start()
+        .child(
+            Button::new(id)
+                .icon(IconName::Lock)
+                .label(label)
+                .tooltip("Select a file")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_certificate(label, choose.clone(), window, cx)
+                })),
+        )
+        .when(!filename.is_empty(), |row| {
+            row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .w_full()
+                    .child(
+                        Button::new((id, 1_u32))
+                            .ghost()
+                            .compact()
+                            .icon(IconName::X)
+                            .accessibility_label(format!("Clear {label}"))
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                clear.update(cx, |state, cx| state.set_value("", window, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(filename),
+                    ),
+            )
+        })
+}
+
 impl Explorer {
+    fn browse_profile(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_connection != Some(id) {
+            self.select_connection(id, window, cx);
+        }
+        if self.edit_id != Some(id) {
+            self.edit(Some(id), window, cx);
+        }
+    }
+
+    pub(super) fn toggle_editor_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connecting_profile.is_some() {
+            self.cancel_connection_attempt(cx);
+        } else if !self.editor_saving {
+            self.connect_after_save = true;
+            // A newly selected saved profile loads its filters asynchronously.
+            // That load resumes this action once its draft is complete.
+            if self.editor_subscriptions_loaded || self.error.is_some() {
+                self.save(window, cx);
+            }
+        }
+    }
+
+    fn select_certificate(
+        &mut self,
+        label: &'static str,
+        field: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.editor_generation;
+        let result = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(label.into()),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = result.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                if !this.editing
+                    || this.editor_generation != generation
+                    || this.editor_saving
+                    || this.connecting_profile.is_some()
+                {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            if let Some(path) = path.to_str() {
+                                field.update(cx, |state, cx| state.set_value(path, window, cx));
+                                this.error = None;
+                            } else {
+                                this.error =
+                                    Some("Choose a certificate file with a Unicode path".into());
+                            }
+                        }
+                    }
+                    Ok(Err(error)) => this.error = Some(format!("Open dialog failed: {error}")),
+                    Ok(Ok(None)) | Err(_) => return,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn connection_modal(
         &self,
         window: &mut Window,
@@ -43,14 +306,30 @@ impl Explorer {
             .as_ref()
             .map(|s| s.profiles.clone())
             .unwrap_or_default();
-        let current_uri = profiles
-            .iter()
-            .find(|p| Some(p.id) == self.edit_id)
-            .map(uri)
-            .unwrap_or_default();
         let tls = self.transport % 2 == 1;
+        let ws = self.transport >= 2;
+        let host = self.fields.host.read(cx).value();
+        let port = self.fields.port.read(cx).value();
+        let current_uri = if host.is_empty() {
+            String::new()
+        } else if ws {
+            port.parse()
+                .ok()
+                .and_then(|port| {
+                    websocket_url(&host, port, &self.fields.basepath.read(cx).value(), tls).ok()
+                })
+                .unwrap_or_default()
+        } else {
+            let scheme = if tls { "mqtts" } else { "mqtt" };
+            tcp_host(&host)
+                .map(|host| format!("{scheme}://{}:{port}", uri_host(host)))
+                .unwrap_or_default()
+        };
         let can_subscribe = self.editor_subscriptions_loaded && !self.editor_saving;
         let subscriptions = self.editor_subscriptions.clone();
+        let subscription_qos = self.editor_subscription_qos;
+        let qos_view = cx.weak_entity();
+        let protocol_view = cx.weak_entity();
         let width = (window.viewport_size().width - ui_px(24., cx))
             .max(px(1.))
             .min(ui_px(850., cx));
@@ -130,13 +409,14 @@ impl Explorer {
                                     .apply(d, cx)
                             })
                             .tooltip(profile.name.clone())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 if this.editor_saving || this.connecting_profile.is_some() {
                                     return;
                                 }
-                                this.select_connection(id, window, cx);
-                                this.edit(Some(id), window, cx);
-                                this.editor_page = 0;
+                                this.browse_profile(id, window, cx);
+                                if event.click_count() == 2 {
+                                    this.toggle_editor_connection(window, cx);
+                                }
                             }))
                             .child(
                                 div()
@@ -169,13 +449,33 @@ impl Explorer {
             .flex()
             .items_center()
             .gap_3()
-            .child(div().text_size(ui_px(20., cx)).child("MQTT Connection"))
             .child(
                 div()
+                    .flex_shrink_0()
+                    .text_size(ui_px(20., cx))
+                    .child("MQTT Connection"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
                     .text_xs()
                     .text_color(muted)
                     .truncate()
                     .child(current_uri),
+            )
+            .child(
+                Button::new("modal-close")
+                    .ghost()
+                    .compact()
+                    .flex_shrink_0()
+                    .icon(IconName::X)
+                    .accessibility_label("Close connection settings")
+                    .tooltip("Close connection settings (Esc)")
+                    .disabled(self.editor_saving)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_editor(window, cx);
+                    })),
             );
 
         let body = match self.editor_page {
@@ -184,23 +484,40 @@ impl Explorer {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .when(!self.clean_start, |d| {
+                        d.child(
+                            div().text_xs().text_color(muted).child(
+                                if self.protocol == ProtocolVersion::V311 {
+                                    "The app updates filters it has tracked. To discard all previous filters on this Client ID, use Clean start."
+                                } else {
+                                    "A saved MQTT 5 session may not resume after restarting the app. Clean start clears the previous broker session."
+                                },
+                            ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .items_end()
                             .gap_2()
-                            .child(field("Topic filter", &self.fields.filter, cx))
+                            .child(field("Topic", &self.fields.editor_filter, cx))
                             .child(
-                                Button::new("modal-sub-qos")
-                                    .label(format!("QoS {}", qos_number(self.subscription_qos)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.subscription_qos = match this.subscription_qos {
-                                            QoS::AtMostOnce => QoS::AtLeastOnce,
-                                            QoS::AtLeastOnce => QoS::ExactlyOnce,
-                                            QoS::ExactlyOnce => QoS::AtMostOnce,
-                                        };
-                                        cx.notify();
-                                    })),
+                                div().flex().flex_col()
+                                    .child(div().text_xs().text_color(muted).child("QoS"))
+                                    .child(Button::new("modal-sub-qos")
+                                        .label(format!("{} ▾", qos_number(subscription_qos)))
+                                        .accessibility_label(format!("Subscription QoS {}", qos_number(subscription_qos)))
+                                        .dropdown_menu(move |menu, _, _| {
+                                            [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce].into_iter().fold(menu, |menu, qos| {
+                                                let view = qos_view.clone();
+                                                menu.item(PopupMenuItem::new(qos_number(qos).to_string()).checked(qos == subscription_qos).on_click(move |_, _, cx| {
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        this.editor_subscription_qos = qos;
+                                                        cx.notify();
+                                                    });
+                                                }))
+                                            })
+                                        })),
                             )
                             .child(
                                 ButtonPalette::amber()
@@ -211,7 +528,7 @@ impl Explorer {
                                     .border_color(cx.theme().input)
                                     .disabled(!can_subscribe)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let value = this.fields.filter.read(cx).value().to_string();
+                                        let value = this.fields.editor_filter.read(cx).value().to_string();
                                         match TopicFilter::new(value) {
                                             Ok(filter) => {
                                                 if let Some(existing) = this
@@ -219,14 +536,16 @@ impl Explorer {
                                                     .iter_mut()
                                                     .find(|s| s.filter == filter)
                                                 {
-                                                    existing.qos = this.subscription_qos;
+                                                    existing.qos = this.editor_subscription_qos;
+                                                    this.error = None;
                                                 } else if this.editor_subscriptions.len() < 1_000 {
                                                     this.editor_subscriptions.push(
                                                         domain::Subscription {
                                                             filter,
-                                                            qos: this.subscription_qos,
+                                                            qos: this.editor_subscription_qos,
                                                         },
                                                     );
+                                                    this.error = None;
                                                 } else {
                                                     this.error = Some(
                                                         "At most 1,000 subscriptions are allowed"
@@ -246,9 +565,14 @@ impl Explorer {
                     .child(
                         div()
                             .id("modal-saved-subscriptions")
-                            .h(ui_px(180., cx))
+                            .h(ui_px(196., cx))
                             .overflow_y_scroll()
                             .bg(surface)
+                            .child(div().flex().items_center().px_3().h(ui_px(26., cx))
+                                .border_b_1().border_color(border).text_xs().text_color(muted)
+                                .child(div().w(ui_px(40., cx)))
+                                .child(div().flex_1().child("Topic"))
+                                .child("QoS"))
                             .when(!can_subscribe, |d| {
                                 d.child(
                                     div()
@@ -293,10 +617,7 @@ impl Explorer {
                                                 .child(subscription.filter.as_str().to_owned()),
                                         )
                                         .child(
-                                            div().text_xs().text_color(muted).child(format!(
-                                                "QoS {}",
-                                                qos_number(subscription.qos)
-                                            )),
+                                            div().text_sm().child(qos_number(subscription.qos).to_string()),
                                         )
                                 },
                             )),
@@ -317,23 +638,45 @@ impl Explorer {
                                     })),
                             )
                             .child(
-                                Button::new("modal-session")
-                                    .label("Session / Will")
+                                Button::new("modal-back-advanced")
+                                    .icon(IconName::CornerUpLeft)
+                                    .label("BACK")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.editor_page = 3;
+                                        this.editor_page = 0;
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    .child(
+                        Button::new("modal-session")
+                            .ghost()
+                            .compact()
+                            .label("Session / Will")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.editor_page = 3;
+                                cx.notify();
+                            })),
                     )
                     .into_any_element()
             }
             2 => div()
                 .flex()
                 .flex_col()
+                .items_start()
                 .gap_4()
-                .child(field("CA certificate path", &self.fields.ca, cx))
-                .child(field("Client certificate path", &self.fields.cert, cx))
-                .child(field("Client private key path", &self.fields.key, cx))
+                .child(certificate_row("modal-select-ca", "Server Certificate (CA)", &self.fields.ca, cx))
+                .child(certificate_row("modal-select-cert", "Client Certificate", &self.fields.cert, cx))
+                .child(certificate_row("modal-select-key", "Client Key", &self.fields.key, cx))
+                .child(
+                    Button::new("modal-certificates-back")
+                        .mt_4()
+                        .icon(IconName::CornerUpLeft)
+                        .label("BACK")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.editor_page = 1;
+                            cx.notify();
+                        })),
+                )
                 .into_any_element(),
             3 => div()
                 .flex()
@@ -434,64 +777,26 @@ impl Explorer {
                         .items_end()
                         .gap_5()
                         .child(div().flex_1().child(field("Name", &self.fields.name, cx)))
-                        .child(
-                            div()
-                                .w(ui_px(195., cx))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Switch::new("modal-certificate-validation")
-                                        .checked(true)
-                                        .disabled(true)
-                                        .color(rgb(0x335c67))
-                                        .accessibility_label("Certificate validation on")
-                                        .tooltip("TLS certificates are always verified"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("Validate certificate"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(ui_px(130., cx))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Switch::new("modal-tls")
-                                        .checked(tls)
-                                        .color(rgb(0x335c67))
-                                        .accessibility_label("TLS")
-                                        .on_change(cx.listener(|this, value, window, cx| {
-                                            this.transport =
-                                                (this.transport / 2) * 2 + usize::from(*value);
-                                            if this.transport >= 2 {
-                                                let url =
-                                                    this.fields.host.read(cx).value().to_string();
-                                                let changed = if *value {
-                                                    url.strip_prefix("ws://")
-                                                        .map(|rest| format!("wss://{rest}"))
-                                                } else {
-                                                    url.strip_prefix("wss://")
-                                                        .map(|rest| format!("ws://{rest}"))
-                                                };
-                                                if let Some(url) = changed {
-                                                    this.fields.host.update(cx, |state, cx| {
-                                                        state.set_value(url, window, cx)
-                                                    });
-                                                }
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(div().text_xs().text_color(muted).child("Encryption (tls)")),
-                        ),
+                        .child(connection_switch(
+                            "modal-certificate-validation",
+                            "Validate certificate",
+                            self.validate_certificate,
+                            Some(if tls {
+                                "Verify the broker's identity. Turning this off leaves the broker unauthenticated."
+                            } else {
+                                "This setting applies when TLS encryption is on."
+                            }),
+                            |this, checked| this.validate_certificate = checked,
+                            cx,
+                        ).w(ui_px(if compact { 155. } else { 195. }, cx)))
+                        .child(connection_switch(
+                            "modal-tls",
+                            "Encryption (tls)",
+                            tls,
+                            None,
+                            |this, checked| this.transport = (this.transport / 2) * 2 + usize::from(checked),
+                            cx,
+                        ).w(ui_px(130., cx))),
                 )
                 .child(
                     div()
@@ -512,37 +817,31 @@ impl Explorer {
                                         } else {
                                             "ws ▾"
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.transport = if this.transport < 2 {
-                                                this.transport + 2
-                                            } else {
-                                                this.transport - 2
-                                            };
-                                            cx.notify();
-                                        })),
+                                        .accessibility_label("Protocol")
+                                        .dropdown_menu(move |menu, _, _| {
+                                            [("mqtt:// (Standard)", false), ("ws:// (WebSocket)", true)].into_iter().fold(menu, |menu, (label, websocket)| {
+                                                let view = protocol_view.clone();
+                                                menu.item(PopupMenuItem::new(label).checked(websocket == ws).on_click(move |_, window, cx| {
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        if websocket != (this.transport >= 2) {
+                                                            this.transport = usize::from(websocket) * 2 + this.transport % 2;
+                                                            this.fields.basepath.update(cx, |state, cx| state.set_value(if websocket { "ws" } else { "" }, window, cx));
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }))
+                                            })
+                                        }),
                                 ),
                         )
-                        .child(field(
-                            if self.transport < 2 {
-                                "Host"
-                            } else {
-                                "WebSocket URL (including port and path)"
-                            },
-                            &self.fields.host,
-                            cx,
-                        ))
-                        .when(self.transport < 2, |d| {
-                            d.child(div().w(ui_px(140., cx)).child(field(
-                                "Port",
-                                &self.fields.port,
-                                cx,
-                            )))
-                        }),
+                        .child(field("Host", &self.fields.host, cx))
+                        .child(div().w(ui_px(140., cx)).child(field("Port", &self.fields.port, cx))),
                 )
                 .child(
                     div()
                         .flex()
                         .gap_5()
+                        .when(ws, |row| row.child(field("Basepath", &self.fields.basepath, cx)))
                         .child(field("Username", &self.fields.username, cx))
                         .child(
                             div()
@@ -558,7 +857,18 @@ impl Explorer {
                                             .mask_toggle()
                                             .aria_label("Password"),
                                     ),
-                                ),
+                                )
+                                .when(self.original_profile.as_ref().is_some_and(|p| p.password.is_some()), |column| {
+                                    column.child(
+                                        Checkbox::new("modal-clear-saved-password")
+                                            .label("Remove saved password")
+                                            .checked(self.clear_saved_password)
+                                            .on_click(cx.listener(|this, value: &bool, _, cx| {
+                                                this.clear_saved_password = *value;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         ),
                 )
                 .into_any_element(),
@@ -580,15 +890,13 @@ impl Explorer {
                         .label("DELETE")
                         .icon(IconName::Trash)
                         .disabled(
-                            self.edit_id.is_none()
+                            self.original_profile.is_none()
                                 || self.editor_saving
                                 || self.connecting_profile.is_some(),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.edit_id == this.selected_connection {
-                                this.confirm_clear(true, window, cx);
-                            }
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.confirm_clear(true, window, cx)),
+                        ),
                 )
                 .child(
                     Button::new("modal-advanced")
@@ -633,22 +941,17 @@ impl Explorer {
                         .disabled(self.editor_saving)
                         .icon(IconName::Power)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if this.connecting_profile.is_some() {
-                                this.cancel_connection_attempt(cx);
-                                return;
-                            }
-                            this.connect_after_save = true;
-                            this.save(window, cx);
+                            this.toggle_editor_connection(window, cx)
                         })),
                 )
             })
-            .when(self.editor_page != 0, |d| {
-                d.child(div().flex_1()).child(
+            .when(self.editor_page == 3, |d| {
+                d.child(
                     Button::new("modal-back")
                         .icon(IconName::CornerUpLeft)
                         .label("BACK")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.editor_page = if this.editor_page == 1 { 0 } else { 1 };
+                            this.editor_page = 1;
                             cx.notify();
                         })),
                 )
@@ -674,7 +977,27 @@ impl Explorer {
                     .aria_label("MQTT Connection")
                     .aria_description("Connection profiles and broker settings. Tab and Shift+Tab move within this dialog. Escape closes it.")
                     .on_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|{
-                        if event.keystroke.key=="escape" && !window.has_active_dialog(cx) {this.close_editor(window,cx);cx.stop_propagation();}
+                        if window.has_active_dialog(cx) || window.default_prevented() { return; }
+                        if event.keystroke.key == "escape" {
+                            this.close_editor(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if this.editor_page != 0 || this.editor_saving || this.connecting_profile.is_some()
+                            || event.keystroke.modifiers != Modifiers::default() { return; }
+                        let direction = match event.keystroke.key.as_str() {
+                            "up" => -1,
+                            "down" => 1,
+                            _ => return,
+                        };
+                        if let Some(id) = this.snapshot.as_ref().and_then(|s| {
+                            let index = s.profiles.iter().position(|p| Some(p.id) == this.edit_id)?;
+                            s.profiles.get(index.checked_add_signed(direction)?).map(|p| p.id)
+                        }) {
+                            this.browse_profile(id, window, cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
                     }))
                     .track_focus(&self.modal_focus)
                     .focus_trap("connection-editor", &self.modal_focus)
@@ -704,7 +1027,8 @@ impl Explorer {
                                     .relative()
                                     .overflow_y_scroll()
                                     .px_6()
-                                    .py_4()
+                                    .when(self.editor_page == 1, |d| d.py_2())
+                                    .when(self.editor_page != 1, |d| d.py_4())
                                     .child(body)
                                     .when(
                                         self.editor_saving || self.connecting_profile.is_some(),
@@ -734,9 +1058,67 @@ impl Explorer {
                                         .child(error),
                                 )
                             })
-                            .child(footer),
+                            .when(matches!(self.editor_page, 0 | 3), |d| d.child(footer)),
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{tcp_host, uri_host, websocket_fields, websocket_url};
+
+    #[test]
+    fn stored_websocket_urls_round_trip_through_the_classic_form() {
+        for (address, tls) in [
+            ("ws://localhost:8080/ws", false),
+            ("wss://[::1]/mqtt%20test?version=2", true),
+            ("wss://localhost//nested", true),
+        ] {
+            let (host, port, path) = websocket_fields(address.into());
+            assert_eq!(
+                websocket_url(&host, port.parse().unwrap(), &path, tls),
+                Ok(address.into())
+            );
+        }
+        assert!(websocket_url("ws://localhost/mqtt", 8080, "ws", false).is_err());
+        assert!(websocket_url("localhost", 0, "ws", false).is_err());
+        assert!(websocket_url("localhost", 8080, "ws#fragment", false).is_err());
+    }
+
+    #[test]
+    fn literal_ipv6_host_is_normalized_for_tcp_and_formatted_for_uri() {
+        assert_eq!(tcp_host("[::1]"), Ok("::1"));
+        assert_eq!(tcp_host("::1"), Ok("::1"));
+        assert_eq!(tcp_host(" [fe80::1%3] "), Ok("fe80::1%3"));
+        assert_eq!(uri_host("fe80::1%3"), "[fe80::1%3]");
+        assert_eq!(uri_host("::1"), "[::1]");
+        assert_eq!(
+            websocket_url("::1", 1883, "mqtt", false),
+            Ok("ws://[::1]:1883/mqtt".into())
+        );
+        assert_eq!(
+            websocket_url("[::1]", 1883, "mqtt", false),
+            Ok("ws://[::1]:1883/mqtt".into())
+        );
+    }
+
+    #[test]
+    fn tcp_host_accepts_hosts_but_not_complete_endpoints() {
+        for host in ["broker.example", "localhost", "192.0.2.5", "mqtt-broker"] {
+            assert_eq!(tcp_host(host), Ok(host));
+        }
+        for host in [
+            "mqtt://broker.example:1883",
+            "broker.example:1883",
+            "broker.example/path",
+            "[not-an-ip]",
+            "[::1]:1883",
+            "user@localhost",
+            "broker name",
+        ] {
+            assert!(tcp_host(host).is_err(), "accepted {host}");
+        }
     }
 }

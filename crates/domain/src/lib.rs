@@ -229,6 +229,12 @@ pub struct ConnectionProfile {
     pub protocol: ProtocolVersion,
     pub client_id: String,
     pub transport: Transport,
+    /// Stored even for plaintext profiles so toggling TLS preserves the choice.
+    #[serde(default = "verify_server_by_default")]
+    pub validate_certificate: bool,
+    /// Retain the chosen files when saving a profile with encryption off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_tls: Option<TlsOptions>,
     pub username: Option<String>,
     pub password: Option<CredentialReference>,
     pub proxy: Option<ProxyOptions>,
@@ -237,6 +243,20 @@ pub struct ConnectionProfile {
     pub session_expiry_seconds: Option<u32>,
     #[serde(default)]
     pub will: Option<WillConfig>,
+}
+
+impl ConnectionProfile {
+    /// The editor needs the TLS files even when the transport does not use them.
+    pub fn saved_tls(&self) -> Option<&TlsOptions> {
+        match &self.transport {
+            Transport::Tls { tls, .. } | Transport::SecureWebSocket { tls, .. } => Some(tls),
+            _ => self.inactive_tls.as_ref(),
+        }
+    }
+}
+
+fn verify_server_by_default() -> bool {
+    true
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscription {

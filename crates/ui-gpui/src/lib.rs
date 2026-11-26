@@ -7,8 +7,10 @@ mod chart_ui;
 mod chart_workspace;
 mod connection_ui;
 mod history_ui;
+mod json_entries;
+mod list_preview;
 mod menu_ui;
-pub use menu_ui::NewWindow;
+pub use menu_ui::{NewWindow, QuitApplication};
 mod publish_payload;
 mod settings_ui;
 mod sidebar_ui;
@@ -41,7 +43,7 @@ use gpui_kit::{
 use publish_payload::{PayloadInputMode, parse_payload};
 use std::{
     collections::{HashMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 use time_ui::display_time;
 
@@ -49,6 +51,7 @@ const MAX_PROPERTIES_INPUT: usize = 16 * 1024;
 const MAX_PROPERTIES_PREVIEW: usize = 64 * 1024;
 const MAX_PUBLISH_HISTORY: usize = 20;
 const MAX_HISTORY_INPUT_BYTES: usize = 64 * 1024;
+const OFFLINE_HISTORY: &str = "Offline · Local history";
 const HISTORY_CLEAR_IN_PROGRESS: &str = "Clearing local history. Large archives may take a while, and topic browsing may pause until the clear finishes.";
 
 /// Scale design pixels with rem units so zoom applies to controls and hit areas.
@@ -180,11 +183,13 @@ struct Fields {
     name: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
+    basepath: Entity<InputState>,
     client: Entity<InputState>,
     username: Entity<InputState>,
     password: Entity<InputState>,
     search: Entity<InputState>,
     filter: Entity<InputState>,
+    editor_filter: Entity<InputState>,
     topic: Entity<InputState>,
     payload: Entity<EditorState>,
     publish_properties: Entity<TextareaState>,
@@ -205,9 +210,9 @@ impl Fields {
     fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
         Self {
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Connection name")),
-            host: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Broker host or WebSocket URL")),
+            host: cx.new(|cx| InputState::new(window, cx).placeholder("broker.example.com")),
             port: cx.new(|cx| InputState::new(window, cx).default_value("1883")),
+            basepath: cx.new(|cx| InputState::new(window, cx).placeholder("ws")),
             client: cx.new(|cx| InputState::new(window, cx).placeholder("Client ID")),
             username: cx.new(|cx| InputState::new(window, cx).placeholder("Username (optional)")),
             password: cx.new(|cx| {
@@ -217,6 +222,7 @@ impl Fields {
             }),
             search: cx.new(|cx| InputState::new(window, cx)),
             filter: cx.new(|cx| InputState::new(window, cx).default_value("#")),
+            editor_filter: cx.new(|cx| InputState::new(window, cx).placeholder("example/topic")),
             topic: cx.new(|cx| InputState::new(window, cx).placeholder("Publish topic")),
             payload: cx.new(|cx| EditorState::new(window, cx).language("json").auto_close(false).folding(false).placeholder("Payload text")),
             publish_properties: cx.new(|cx| TextareaState::new(window, cx).placeholder(
@@ -270,6 +276,7 @@ pub struct Explorer {
     open_connections_on_start: bool,
     edit_id: Option<ConnectionId>,
     original_profile: Option<ConnectionProfile>,
+    clear_saved_password: bool,
     original_filters: Vec<domain::Subscription>,
     editor_generation: u64,
     editor_page: u8,
@@ -286,6 +293,7 @@ pub struct Explorer {
     tree_generation: u64,
     tree_request: u64,
     tree_revision: u64,
+    tree_previews: list_preview::ListPreviews,
     tree_expanding: bool,
     tree_window_pending: bool,
     tree_jump: Option<usize>,
@@ -310,6 +318,8 @@ pub struct Explorer {
     chart_dragging: bool,
     protocol: ProtocolVersion,
     transport: usize,
+    validate_certificate: bool,
+    editor_subscription_qos: QoS,
     proxy_kind: usize,
     clean_start: bool,
     qos: QoS,
@@ -338,6 +348,7 @@ pub struct Explorer {
     publish_history_open: bool,
     settings: Option<app_core::config::AppSettings>,
     paused: bool,
+    topic_head_task: Option<Task<()>>,
     history_loading: bool,
     history_cursor: Option<app_core::HistoryCursor>,
     search: String,
@@ -349,6 +360,8 @@ pub struct Explorer {
     value_comparison: value_diff::ValueComparison,
     list_scroll: UniformListScrollHandle,
     topic_widths: topic_viewport::TopicWidths,
+    expansion_timing: Option<Instant>,
+    topic_activity: topic_viewport::TopicActivity,
     wheel_motion: Option<topic_viewport::WheelMotion>,
     wheel_frame_pending: bool,
     history: history_ui::HistoryView,
@@ -422,15 +435,51 @@ impl Explorer {
             topic_search_subscription,
             workspace_subscription,
         ];
+        // Use input submit events so Enter on a menu or focused button keeps
+        // its own action and cannot also start a broker connection.
         for state in [
             &fields.name,
             &fields.host,
             &fields.port,
+            &fields.basepath,
+            &fields.username,
+            &fields.password,
+        ] {
+            subscriptions.push(
+                cx.subscribe_in(state, window, |this, _, event, window, cx| {
+                    if this.editing
+                        && this.editor_page == 0
+                        && matches!(
+                            event,
+                            InputEvent::PressEnter {
+                                secondary: false,
+                                shift: false
+                            }
+                        )
+                    {
+                        this.toggle_editor_connection(window, cx);
+                    }
+                }),
+            );
+        }
+        for state in [&fields.host, &fields.port, &fields.basepath] {
+            subscriptions.push(cx.subscribe(state, |this, _, event, cx| {
+                if this.editing && matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
+        for state in [
+            &fields.name,
+            &fields.host,
+            &fields.port,
+            &fields.basepath,
             &fields.client,
             &fields.username,
             &fields.password,
             &fields.search,
             &fields.filter,
+            &fields.editor_filter,
             &fields.topic,
             &fields.will_topic,
             &fields.will_payload,
@@ -502,7 +551,9 @@ impl Explorer {
                 else {
                     break;
                 };
-                let result = core.snapshot_at(connection, topic, search, start).await;
+                let result = core
+                    .workspace_snapshot_at(connection, topic, search, start)
+                    .await;
                 if weak
                     .update_in(cx, |view, window, cx| {
                         if revision != view.revision {
@@ -561,6 +612,7 @@ impl Explorer {
             editing: false,
             edit_id: None,
             original_profile: None,
+            clear_saved_password: false,
             original_filters: Vec::new(),
             editor_generation: 0,
             editor_page: 0,
@@ -577,6 +629,7 @@ impl Explorer {
             tree_generation: 0,
             tree_request: 0,
             tree_revision: 0,
+            tree_previews: Default::default(),
             tree_expanding: false,
             tree_window_pending: false,
             tree_jump: None,
@@ -601,6 +654,8 @@ impl Explorer {
             chart_dragging: false,
             protocol: ProtocolVersion::V5,
             transport: 0,
+            validate_certificate: true,
+            editor_subscription_qos: QoS::AtMostOnce,
             proxy_kind: 0,
             clean_start: true,
             settings_open: false,
@@ -622,6 +677,7 @@ impl Explorer {
             publish_history_open: false,
             settings: None,
             paused: false,
+            topic_head_task: None,
             history_loading: false,
             history_cursor: None,
             qos: QoS::AtMostOnce,
@@ -640,6 +696,8 @@ impl Explorer {
             value_comparison: value_diff::ValueComparison::new(cx),
             list_scroll: UniformListScrollHandle::new(),
             topic_widths: Default::default(),
+            expansion_timing: None,
+            topic_activity: Default::default(),
             wheel_motion: None,
             wheel_frame_pending: false,
             history,
@@ -694,24 +752,71 @@ impl Explorer {
                 self.restore_chart_panel(cx);
             }
         }
-        if let Some(id) = self.connecting_profile
-            && let Some(connection) = snapshot.connections.iter().find(|c| c.id == id)
-        {
-            match connection.state {
-                session_manager::State::Connected => {
-                    self.connecting_profile = None;
-                    self.close_editor(window, cx);
-                    self.error = None;
-                    self.notice = "Connected".into();
+        let stopped_reason = |id| {
+            let connection = snapshot.connections.iter().find(|connection| {
+                connection.id == id && connection.state == session_manager::State::Stopped
+            })?;
+            if connection.authentication_rejected {
+                Some(
+                    "Broker rejected authentication or authorization. Check the credentials and permissions, then choose Connect to retry.",
+                )
+            } else if connection.persistent_session_unavailable {
+                Some(
+                    "The MQTT 5 session cannot resume without local state. Choose a different Client ID or enable Clean start to reset the broker session.",
+                )
+            } else {
+                None
+            }
+        };
+        if self.error.is_none() && self.connecting_profile.is_none() {
+            self.error = self
+                .selected_connection
+                .and_then(stopped_reason)
+                .map(str::to_owned);
+        }
+        if let Some(id) = self.connecting_profile {
+            if let Some(reason) = stopped_reason(id) {
+                self.connecting_profile = None;
+                self.error = Some(reason.into());
+            } else {
+                match snapshot
+                    .connections
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.state)
+                {
+                    Some(session_manager::State::Connected) => {
+                        self.connecting_profile = None;
+                        self.close_editor(window, cx);
+                        self.error = None;
+                        self.notice.clear();
+                        if self.selected_connection != Some(id) {
+                            // This snapshot confirmed the session but still contains the
+                            // previous profile's tree and history. Clear them on the switch.
+                            self.snapshot = Some(snapshot);
+                            self.select_connection(id, window, cx);
+                            return;
+                        }
+                    }
+                    Some(session_manager::State::Backoff) => {
+                        self.error =
+                            Some("Connection failed; retrying. Choose Cancel to stop.".into());
+                    }
+                    Some(
+                        session_manager::State::Connecting | session_manager::State::Backpressure,
+                    ) => {}
+                    Some(session_manager::State::Stopped) | None => {
+                        self.connecting_profile = None;
+                        self.error =
+                            Some("The connection stopped. Choose Connect to try again.".into());
+                    }
                 }
-                session_manager::State::Backoff => {
-                    self.error = Some("Connection failed; retrying. Choose Cancel to stop.".into());
-                }
-                _ => {}
             }
         }
         self.selected_topic_stats = snapshot.selected_topic_stats;
         if !self.paused && self.selected_topic.is_some() {
+            // A live snapshot that wins the race already has the full page.
+            self.topic_head_task = None;
             self.history
                 .replace(&snapshot.messages, snapshot.messages_truncated);
         }
@@ -724,6 +829,8 @@ impl Explorer {
         } else {
             None
         };
+        self.topic_activity
+            .sync(&snapshot.topics, SystemTime::now(), Instant::now());
         self.snapshot = Some(snapshot);
         self.finish_tree_jump(window, cx);
         if let Some(id) = newest {
@@ -1017,6 +1124,8 @@ impl Explorer {
         let switched_profile = self.selected_connection != Some(id);
         self.selected_connection = Some(id);
         if switched_profile {
+            // Action notices from the previous broker do not describe this workspace.
+            self.notice.clear();
             self.restore_chart_panel(cx);
         }
         self.selected_topic = None;
@@ -1127,6 +1236,7 @@ impl Explorer {
             .topic
             .update(cx, |state, cx| state.set_value(path, window, cx));
         self.reset_selection(window, cx);
+        self.load_topic_head(cx, window);
     }
     /// Select a breadcrumb even when its row is outside the currently loaded
     /// tree window. The right pane must remain navigable while the left tree is
@@ -1175,6 +1285,7 @@ impl Explorer {
         self.chart_preview = None;
         self.selected_message = None;
         self.paused = false;
+        self.topic_head_task = None;
         self.history_loading = false;
         self.history_cursor = None;
         self.revision = self.revision.wrapping_add(1);
@@ -1218,10 +1329,15 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(core), Some(connection)) = (self.core.clone(), self.selected_connection) else {
+        let (Some(core), Some(connection), Some(topic)) = (
+            self.core.clone(),
+            self.selected_connection,
+            self.selected_topic,
+        ) else {
             return;
         };
-        let topic = self.selected_topic;
+        // Save the topic and its decode choice together before opening the dialog.
+        let compression = self.value_compression();
         let weak = cx.weak_entity();
         let name = match format {
             app_core::ExportFormat::Csv => "messages.csv",
@@ -1242,15 +1358,21 @@ impl Explorer {
                 Err(_) => return,
             };
             let result = core
-                .export_messages(connection, topic, destination, format)
+                .export_history(connection, topic, destination, format, compression)
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 match result {
                     Ok(stats) => {
                         this.notice = format!(
                             "Exported {} messages ({} bytes)",
-                            stats.messages, stats.bytes
+                            stats.export.messages, stats.export.bytes
                         );
+                        if stats.decode_fallbacks > 0 {
+                            this.notice.push_str(&format!(
+                                " · {} kept in original form after decode failure",
+                                stats.decode_fallbacks
+                            ));
+                        }
                         this.error = None;
                     }
                     Err(error) => this.error = Some(format!("Export failed: {error}")),
@@ -1261,13 +1383,23 @@ impl Explorer {
         .detach();
     }
     fn confirm_clear(&mut self, delete_profile: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(core), Some(id)) = (self.core.clone(), self.selected_connection) else {
+        // Saving a draft no longer selects it in the workspace. Delete still
+        // targets the saved profile shown in the editor.
+        let edited = self
+            .original_profile
+            .as_ref()
+            .filter(|p| Some(p.id) == self.edit_id);
+        let target = if delete_profile {
+            edited.map(|p| p.id)
+        } else {
+            self.selected_connection
+        };
+        let (Some(core), Some(id)) = (self.core.clone(), target) else {
             return;
         };
-        let name = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.profiles.iter().find(|p| p.id == id))
+        let name = edited
+            .filter(|p| p.id == id)
+            .or_else(|| self.snapshot.as_ref()?.profiles.iter().find(|p| p.id == id))
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "connection".into());
         let weak = cx.weak_entity();
@@ -1668,6 +1800,7 @@ impl Explorer {
         if self.editor_saving || self.connecting_profile.is_some() {
             return;
         }
+        let connect_after_save = std::mem::take(&mut self.connect_after_save);
         if !self.editor_subscriptions_loaded {
             self.error = Some("Wait for the saved subscriptions to load".into());
             cx.notify();
@@ -1678,16 +1811,35 @@ impl Explorer {
         let client = self.fields.client.read(cx).value().trim().to_owned();
         let user = self.fields.username.read(cx).value().trim().to_owned();
         let password = self.fields.password.read(cx).value().to_string();
+        let clear_saved_password = self.clear_saved_password;
+        if clear_saved_password && !password.is_empty() {
+            self.error = Some("Clear the new password or uncheck Remove saved password".into());
+            cx.notify();
+            return;
+        }
         if name.is_empty() || host.is_empty() || client.is_empty() {
             self.error = Some("Name, host and client ID are required".into());
             cx.notify();
             return;
         }
         let port = match self.fields.port.read(cx).value().parse::<u16>() {
-            _ if self.transport >= 2 => 0,
             Ok(p) if p > 0 => p,
             _ => {
                 self.error = Some("Enter a valid port".into());
+                cx.notify();
+                return;
+            }
+        };
+        let address = if self.transport >= 2 {
+            let basepath = self.fields.basepath.read(cx).value();
+            connection_ui::websocket_url(&host, port, &basepath, self.transport % 2 == 1)
+        } else {
+            connection_ui::tcp_host(&host).map(str::to_owned)
+        };
+        let address = match address {
+            Ok(address) => address,
+            Err(error) => {
+                self.error = Some(error.into());
                 cx.notify();
                 return;
             }
@@ -1698,29 +1850,32 @@ impl Explorer {
             let value = state.read(cx).value().trim().to_owned();
             (!value.is_empty()).then(|| std::path::PathBuf::from(value))
         };
-        let tls = || TlsOptions {
+        let tls = TlsOptions {
             ca_certificate: path(&self.fields.ca),
             client_certificate: path(&self.fields.cert),
             client_key: path(&self.fields.key),
-            key_passphrase: old.and_then(|p| match &p.transport {
-                Transport::Tls { tls, .. } | Transport::SecureWebSocket { tls, .. } => {
-                    tls.key_passphrase.clone()
-                }
-                _ => None,
-            }),
+            key_passphrase: old
+                .and_then(ConnectionProfile::saved_tls)
+                .and_then(|tls| tls.key_passphrase.clone()),
         };
+        let inactive_tls = (self.transport.is_multiple_of(2)
+            && (tls.ca_certificate.is_some()
+                || tls.client_certificate.is_some()
+                || tls.client_key.is_some()
+                || tls.key_passphrase.is_some()))
+        .then(|| tls.clone());
         let transport = match self.transport {
-            0 => Transport::Tcp { host, port },
-            1 => Transport::Tls {
-                host,
+            0 => Transport::Tcp {
+                host: address,
                 port,
-                tls: tls(),
             },
-            2 => Transport::WebSocket { url: host },
-            _ => Transport::SecureWebSocket {
-                url: host,
-                tls: tls(),
+            1 => Transport::Tls {
+                host: address,
+                port,
+                tls,
             },
+            2 => Transport::WebSocket { url: address },
+            _ => Transport::SecureWebSocket { url: address, tls },
         };
         let proxy_host = self.fields.proxy_host.read(cx).value().trim().to_owned();
         let proxy = if proxy_host.is_empty() {
@@ -1789,6 +1944,8 @@ impl Explorer {
             protocol: self.protocol,
             client_id: client,
             transport,
+            validate_certificate: self.validate_certificate,
+            inactive_tls,
             username: (!user.is_empty()).then_some(user),
             password: old.and_then(|p| p.password.clone()),
             proxy,
@@ -1800,11 +1957,7 @@ impl Explorer {
         let Some(core) = self.core.clone() else {
             return;
         };
-        self.revision = self.revision.wrapping_add(1);
-        self.history_loading = false;
-        self.history_cursor = None;
         let editor_generation = self.editor_generation;
-        let connect_after_save = std::mem::take(&mut self.connect_after_save);
         // Allocate a draft ID once, including when a later credential or
         // connection step fails, so retries never create duplicate profiles.
         self.edit_id = Some(id);
@@ -1815,12 +1968,13 @@ impl Explorer {
         let original_filters = self.original_filters.clone();
         cx.spawn_in(window, async move |view, cx| {
             let saved = core
-                .save_profile_edit(
+                .save_profile_edit_with_password_clear(
                     profile,
                     (!password.is_empty()).then_some(password),
                     original,
                     original_filters,
                     subscriptions.clone(),
+                    clear_saved_password,
                 )
                 .await;
             let connect = if saved.is_ok() && connect_after_save {
@@ -1828,7 +1982,7 @@ impl Explorer {
             } else {
                 Ok(())
             };
-            let _ = view.update_in(cx, |this, window, cx| {
+            let _ = view.update_in(cx, |this, _, cx| {
                 if this.editor_generation != editor_generation || this.edit_id != Some(id) {
                     return;
                 }
@@ -1836,6 +1990,7 @@ impl Explorer {
                 match saved {
                     Ok(profile) => {
                         this.original_profile = Some(profile);
+                        this.clear_saved_password = false;
                         let mut filters = subscriptions;
                         filters.sort_by(|a, b| a.filter.as_str().cmp(b.filter.as_str()));
                         this.original_filters = filters;
@@ -1844,14 +1999,14 @@ impl Explorer {
                             cx.notify();
                             return;
                         }
-                        if this.selected_connection != Some(id) {
-                            this.select_connection(id, window, cx);
+                        if this.selected_connection == Some(id) {
+                            this.refresh_subscriptions(cx);
                         }
-                        this.refresh_subscriptions(cx);
                         if connect_after_save {
-                            // Polls started before the replacement actor was
-                            // created may still describe the previous session.
+                            // A poll started before Connect could report the
+                            // session as missing or still stopped.
                             this.revision = this.revision.wrapping_add(1);
+                            this.history_loading = false;
                             this.connecting_profile = Some(id);
                         }
                         this.error = None;
@@ -1919,14 +2074,16 @@ impl Explorer {
         });
         self.edit_id = profile.as_ref().map(|p| p.id);
         self.original_profile = profile.clone();
+        self.clear_saved_password = false;
         self.original_filters.clear();
         self.editor_subscriptions.clear();
+        self.editor_subscription_qos = QoS::AtMostOnce;
         self.editor_subscriptions_loaded = self.edit_id.is_none();
         if let (Some(core), Some(id)) = (self.core.clone(), self.edit_id) {
             let generation = self.editor_generation;
-            cx.spawn(async move |view, cx| {
+            cx.spawn_in(window, async move |view, cx| {
                 let result = core.subscriptions(id).await;
-                let _ = view.update(cx, |this, cx| {
+                let _ = view.update_in(cx, |this, window, cx| {
                     if this.editor_generation != generation || this.edit_id != Some(id) {
                         return;
                     }
@@ -1935,8 +2092,12 @@ impl Explorer {
                             this.original_filters = filters.clone();
                             this.editor_subscriptions = filters;
                             this.editor_subscriptions_loaded = true;
+                            if this.connect_after_save {
+                                this.save(window, cx);
+                            }
                         }
                         Err(error) => {
+                            this.connect_after_save = false;
                             this.error = Some(format!("Unable to load subscriptions: {error}"))
                         }
                     }
@@ -1961,14 +2122,16 @@ impl Explorer {
         let mut expiry = String::new();
         let mut will_topic = String::new();
         let mut will_payload = String::new();
+        let mut basepath = String::new();
         self.will_qos = QoS::AtMostOnce;
         self.will_retain = false;
         let (name, host, port, client, user) = if let Some(p) = profile {
             self.protocol = p.protocol;
+            self.validate_certificate = p.validate_certificate;
             self.clean_start = p.clean_start;
-            if let Some(will) = p.will {
+            if let Some(will) = &p.will {
                 will_topic = will.topic.as_str().to_owned();
-                will_payload = will.payload;
+                will_payload = will.payload.clone();
                 self.will_qos = will.qos;
                 self.will_retain = will.retain;
             }
@@ -1976,8 +2139,8 @@ impl Explorer {
                 .session_expiry_seconds
                 .map(|v| v.to_string())
                 .unwrap_or_default();
-            if let Some(proxy) = p.proxy {
-                proxy_host = proxy.host;
+            if let Some(proxy) = &p.proxy {
+                proxy_host = proxy.host.clone();
                 proxy_port = proxy.port.to_string();
                 self.proxy_kind = match proxy.kind {
                     ProxyKind::Http => 0,
@@ -1985,30 +2148,29 @@ impl Explorer {
                     ProxyKind::Socks5 => 2,
                 };
             }
-            let mut unpack = |tls: TlsOptions| {
-                ca = tls
-                    .ca_certificate
-                    .map(|v| v.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                cert = tls
-                    .client_certificate
-                    .map(|v| v.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                key = tls
-                    .client_key
-                    .map(|v| v.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-            };
+            if let Some(tls) = p.saved_tls() {
+                let path = |value: &Option<std::path::PathBuf>| {
+                    value
+                        .as_ref()
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
+                ca = path(&tls.ca_certificate);
+                cert = path(&tls.client_certificate);
+                key = path(&tls.client_key);
+            }
             let (host, port, transport) = match p.transport {
                 Transport::Tcp { host, port } => (host, port.to_string(), 0),
-                Transport::Tls { host, port, tls } => {
-                    unpack(tls);
-                    (host, port.to_string(), 1)
+                Transport::Tls { host, port, .. } => (host, port.to_string(), 1),
+                Transport::WebSocket { url } => {
+                    let (host, port, path) = connection_ui::websocket_fields(url);
+                    basepath = path;
+                    (host, port, 2)
                 }
-                Transport::WebSocket { url } => (url, "80".into(), 2),
-                Transport::SecureWebSocket { url, tls } => {
-                    unpack(tls);
-                    (url, "443".into(), 3)
+                Transport::SecureWebSocket { url, .. } => {
+                    let (host, port, path) = connection_ui::websocket_fields(url);
+                    basepath = path;
+                    (host, port, 3)
                 }
             };
             self.transport = transport;
@@ -2022,10 +2184,11 @@ impl Explorer {
         } else {
             self.protocol = ProtocolVersion::V5;
             self.transport = 0;
+            self.validate_certificate = true;
             self.proxy_kind = 0;
             self.clean_start = true;
             (
-                String::new(),
+                "new connection".into(),
                 String::new(),
                 "1883".into(),
                 format!("mqtt-explorer-{}", ConnectionId::new().0),
@@ -2036,6 +2199,8 @@ impl Explorer {
             (&self.fields.name, name),
             (&self.fields.host, host),
             (&self.fields.port, port),
+            (&self.fields.basepath, basepath),
+            (&self.fields.editor_filter, String::new()),
             (&self.fields.client, client),
             (&self.fields.username, user),
             (&self.fields.password, String::new()),
@@ -2050,6 +2215,9 @@ impl Explorer {
         ] {
             state.update(cx, |s, cx| s.set_value(value, window, cx));
         }
+        self.fields
+            .password
+            .update(cx, |state, cx| state.set_masked(true, window, cx));
         self.editing = true;
         self.error = None;
         // Populate the draft first, then move focus after the dialog has joined
@@ -2107,6 +2275,10 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let expansion_timing = self
+            .expansion_timing
+            .take()
+            .map(|reply| (reply.elapsed(), Instant::now()));
         self.sync_syntax(cx);
         sidebar_ui::sync_editor_palette(cx);
         // Theme changes reload typography; retain this window's chosen zoom.
@@ -2120,9 +2292,11 @@ impl Render for Explorer {
         let muted = theme.muted_foreground;
         let border = theme.border;
         let surface = theme.muted;
+        let dark = theme.is_dark();
         let accent = hsla(0.53, 0.18, 0.67, 0.45);
         let quick_preview = self.settings.as_ref().is_some_and(|s| s.quick_preview);
-        let show_activity = self.settings.as_ref().is_none_or(|s| s.show_activity);
+        let show_activity =
+            !cx.reduce_motion() && self.settings.as_ref().is_none_or(|s| s.show_activity);
         let selected = self.selected_connection;
         let selected_topic = self.selected_topic;
         let topics = self
@@ -2136,7 +2310,20 @@ impl Render for Explorer {
             .map_or((0, 0), |s| (s.topic_start, s.topic_total));
         let widest_topic = (!self.tree_collapsed && !topics.is_empty())
             .then(|| topic_start + self.topic_widths.widest(&topics, window, cx));
+        if let Some((schedule, render)) = expansion_timing {
+            window.defer(cx, move |_, _| {
+                eprintln!(
+                    "topic-perf frame schedule_us={} draw_us={}",
+                    schedule.as_micros(),
+                    render.elapsed().as_micros()
+                );
+            });
+        }
         let connection_state = self.selected_session_state();
+        let offline_history = matches!(
+            connection_state,
+            None | Some(session_manager::State::Stopped)
+        );
         let stats = self
             .snapshot
             .as_ref()
@@ -2219,7 +2406,11 @@ impl Render for Explorer {
                         div()
                             .id("broker-tree-root")
                             .role(Role::TreeItem)
-                            .aria_label(format!("Connection: {name}"))
+                            .aria_label(if offline_history {
+                                format!("Connection: {name}. Offline, local history")
+                            } else {
+                                format!("Connection: {name}")
+                            })
                             .aria_expanded(!self.tree_collapsed)
                             .aria_level(1)
                             .cursor_default()
@@ -2234,7 +2425,17 @@ impl Render for Explorer {
                                 FontWeight::NORMAL
                             })
                             .child(div().id("broker-expander").cursor_pointer().w(ui_px(12.,cx)).child(if self.tree_collapsed{"▸"}else{"▾"}))
-                            .child(name).flex().items_center(),
+                            .child(div().min_w_0().truncate().child(name))
+                            .when(offline_history, |row| row.child(
+                                div()
+                                    .ml_2()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .font_weight(FontWeight::NORMAL)
+                                    .child(OFFLINE_HISTORY),
+                            ))
+                            .flex().items_center(),
                     )
                 },
             )
@@ -2250,7 +2451,7 @@ impl Render for Explorer {
                             let accessible = window.is_a11y_active();
                             let tree_focused = this.tree_focus.is_focused(window);
                             let row_height = ui_px(20., cx);
-                            let now = std::time::SystemTime::now();
+                            let now = Instant::now();
                             range
                                 .map(|i| {
                                     let row = div().h(row_height).on_scroll(cx.listener(Self::topic_wheel));
@@ -2264,12 +2465,11 @@ impl Render for Explorer {
                                     let has_children=topic.has_children;
                                     let expanded=topic.expanded;
                                     let active = Some(id) == selected_topic;
-                                    let recently_updated = show_activity
-                                        && topic.last_received_at.is_some_and(|at| {
-                                            now.duration_since(at).is_ok_and(|elapsed| {
-                                                elapsed < Duration::from_millis(600)
-                                            })
-                                        });
+                                    let activity = show_activity.then(|| {
+                                        this.topic_activity.color(id, selected_topic, now, dark)
+                                    }).flatten();
+                                    let preview = this.topic_summary(topic);
+                                    let has_metadata = preview.is_some() || (has_children && !expanded);
                                     row
                                         .id(("topic", id.0))
                                         .font_family(topic_viewport::TOPIC_FONT_FAMILY)
@@ -2299,9 +2499,6 @@ impl Render for Explorer {
                                         .flex()
                                         .items_center()
                                         .when(active, |d| d.bg(accent))
-                                        .when(!active && recently_updated, |d| {
-                                            d.bg(rgba(0x335c6720))
-                                        })
                                         .cursor_default()
                                         .when(!active,|d|d.hover(|style|style.bg(surface)))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2335,6 +2532,13 @@ impl Render for Explorer {
                                                 .items_center()
                                                 .flex_shrink_0()
                                                 .gap_1()
+                                                .h(ui_px(18., cx))
+                                                // The title and the metadata segments share a tint
+                                                // without filling the row's trailing blank space.
+                                                .when_some(activity, |title, tint| {
+                                                    title.bg(tint).rounded_tl(px(4.)).rounded_bl(px(4.))
+                                                        .when(!has_metadata, |title| title.rounded_tr(px(4.)).rounded_br(px(4.)))
+                                                })
                                                 .when(topic.has_children, |row| {
                                                     row.child(
                                                         div()
@@ -2359,7 +2563,7 @@ impl Render for Explorer {
                                                 ),
                                         )
                                         .child(topic_viewport::topic_row_metadata(
-                                            topic, topic.preview.as_deref(), muted, cx,
+                                            topic, preview, muted, activity, cx,
                                         ))
                                         .into_any_element()
                                 })
@@ -2400,10 +2604,21 @@ impl Render for Explorer {
                     "Clearing local history…"
                 } else if self.paused {
                     "Live view paused; use Resume live updates to follow new messages"
-                } else if self.notice.is_empty() {
-                    "Ready"
-                } else {
+                } else if !self.notice.is_empty() {
                     &self.notice
+                } else if self.disconnecting_profile == selected && selected.is_some() {
+                    "Disconnecting…"
+                } else {
+                    match connection_state {
+                        Some(session_manager::State::Connected) => "Connected",
+                        Some(session_manager::State::Connecting) => "Connecting…",
+                        Some(session_manager::State::Backoff) => "Reconnecting…",
+                        Some(session_manager::State::Backpressure) => "Backpressure",
+                        Some(session_manager::State::Stopped) | None if selected.is_some() => {
+                            OFFLINE_HISTORY
+                        }
+                        Some(session_manager::State::Stopped) | None => "Ready",
+                    }
                 }
             })
             .to_owned();
@@ -2478,7 +2693,6 @@ impl Render for Explorer {
                     this.show_dev_tools(window, cx)
                 }),
             )
-            .on_action(|_: &menu_ui::QuitApplication, _, cx| cx.quit())
             .on_action(cx.listener(|this, _: &menu_ui::OpenMenuBar, window, cx| {
                 this.app_menu
                     .update(cx, |menu, cx| menu.toggle_first(window, cx))

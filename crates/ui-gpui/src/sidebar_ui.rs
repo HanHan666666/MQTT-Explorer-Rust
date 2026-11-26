@@ -1,7 +1,7 @@
 //! The stacked Topic, Value, Publish and Stats workspace.
 
 use super::*;
-use app_core::{Compression, ValueFallback, ValueSource, codecs};
+use app_core::{Compression, CompressionError, ValueFallback, ValueSource, codecs};
 use button_ui::{ButtonPalette, TEAL};
 use gpui_kit::component::{
     Icon, Sizable as _,
@@ -21,24 +21,47 @@ fn decode_menu(
     current: Compression,
     selection: Option<(ConnectionId, TopicId)>,
 ) -> PopupMenu {
-    [
+    let menu = [
         ("Auto", Compression::Auto),
         ("Original", Compression::Original),
     ]
     .into_iter()
-    .chain(codecs().map(|codec| (codec.label(), Compression::Codec(codec))))
     .fold(menu, |menu, (label, mode)| {
-        let view = view.clone();
-        menu.item(PopupMenuItem::new(label).checked(mode == current).on_click(
-            move |_, window, cx| {
+        decode_item(menu, &view, label, mode, current, selection)
+    })
+    .separator();
+    codecs().fold(menu, |menu, codec| {
+        decode_item(
+            menu,
+            &view,
+            codec.label(),
+            Compression::Codec(codec),
+            current,
+            selection,
+        )
+    })
+}
+
+fn decode_item(
+    menu: PopupMenu,
+    view: &WeakEntity<Explorer>,
+    label: &'static str,
+    mode: Compression,
+    current: Compression,
+    selection: Option<(ConnectionId, TopicId)>,
+) -> PopupMenu {
+    let view = view.clone();
+    menu.item(
+        PopupMenuItem::new(label)
+            .checked(mode == current)
+            .on_click(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     if this.selected_connection.zip(this.selected_topic) == selection {
                         this.set_value_compression(mode, window, cx);
                     }
                 });
-            },
-        ))
-    })
+            }),
+    )
 }
 
 fn card(id: &'static str, label: &'static str, cx: &App) -> Stateful<Div> {
@@ -450,14 +473,19 @@ impl Explorer {
                         .when_some(meta.as_ref(), |d, meta| {
                             d.child(self.value_view(meta, connected, cx))
                         })
-                        .when(meta.is_none() && self.value_comparison.loading(), |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Loading…"),
-                            )
-                        })
+                        .when(
+                            meta.is_none()
+                                && (self.value_comparison.loading()
+                                    || self.topic_head_task.is_some()),
+                            |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Loading…"),
+                                )
+                            },
+                        )
                         .when(self.selected_topic.is_some(), |d| {
                             d.child(
                                 div()
@@ -514,7 +542,6 @@ impl Explorer {
         let view = cx.weak_entity();
         let compression = self.value_compression();
         let selection = self.selected_connection.zip(self.selected_topic);
-        let decode_view = view.clone();
         let format_menu = icon_button("value-format", IconName::Ellipsis, "Value format", cx)
             .h(ui_px(36., cx))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
@@ -546,13 +573,13 @@ impl Explorer {
                 })
             });
         let source = self.value_comparison.source;
-        let decoded = match source {
-            ValueSource::Original => None,
+        let decode_label = match source {
             ValueSource::Decompressed { codec, bytes } => Some(format!(
                 "{} · {} B → {bytes} B",
                 codec.label(),
                 meta.payload_len
             )),
+            ValueSource::Original => None,
         };
         let fallback = self
             .value_comparison
@@ -565,7 +592,20 @@ impl Explorer {
                 ValueFallback::Binary => "Decoded binary shown as Hex".into(),
                 ValueFallback::InvalidJson => "Invalid JSON; showing text".into(),
                 ValueFallback::Compression { codec, error } => {
-                    format!("{}: {error}; showing original Hex", codec.label())
+                    let guidance = if compression == Compression::Auto
+                        && matches!(error, CompressionError::OutputLimit { .. })
+                    {
+                        format!(
+                            " Choose {} from the Decode as menu to try a larger message.",
+                            codec.label()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}: {error}. Showing original Hex.{guidance}",
+                        codec.label()
+                    )
                 }
             });
         let dark = cx.theme().is_dark();
@@ -713,7 +753,7 @@ impl Explorer {
                     })
                     .child(details),
             )
-            .when_some(decoded, |d, label| {
+            .when_some(decode_label, |d, label| {
                 d.child(
                     div()
                         .text_xs()
@@ -723,26 +763,7 @@ impl Explorer {
             })
             .when_some(fallback, |d, label| {
                 d.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(ui_px(6., cx))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(label),
-                        )
-                        .child(
-                            Button::new("value-decode-fallback")
-                                .ghost()
-                                .compact()
-                                .label("Decode as…")
-                                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                                    decode_menu(menu, decode_view.clone(), compression, selection)
-                                }),
-                        ),
+                    div().text_xs().text_color(cx.theme().muted_foreground).child(label),
                 )
             })
             .child(value)
@@ -772,7 +793,11 @@ impl Explorer {
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("No messages for this topic"),
+                        .child(if self.topic_head_task.is_some() {
+                            "Loading history…"
+                        } else {
+                            "No messages for this topic"
+                        }),
                 )
             })
             .when(count > 0, |d| {

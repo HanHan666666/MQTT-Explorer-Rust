@@ -3,6 +3,8 @@ use bytes::Bytes;
 use std::{num::NonZeroUsize, sync::Arc};
 use thiserror::Error;
 
+mod certificate_policy;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
     V311,
@@ -17,8 +19,15 @@ pub enum QoS {
 #[derive(Clone)]
 pub enum Tls {
     PlatformRoots,
+    PlatformRootsWithIdentity {
+        client_identity_pem: (Vec<u8>, Vec<u8>),
+    },
     Custom {
         ca_pem: Vec<u8>,
+        client_identity_pem: Option<(Vec<u8>, Vec<u8>)>,
+    },
+    /// An explicit per-broker opt-out. TLS and client authentication remain enabled.
+    SkipServerValidation {
         client_identity_pem: Option<(Vec<u8>, Vec<u8>)>,
     },
 }
@@ -67,6 +76,10 @@ pub enum Error {
     Request(String),
     #[error("MQTT connection failed: {0}")]
     Connection(String),
+    #[error("broker rejected authentication or authorization")]
+    AuthenticationRejected,
+    #[error("broker offered a persistent session without matching local MQTT 5 state")]
+    PersistentSessionUnavailable,
     #[error("acknowledgement belongs to a different session")]
     WrongSession,
     #[error("encoded publish exceeds configured packet limit")]
@@ -166,6 +179,11 @@ pub enum Event {
     Other,
 }
 
+pub enum SubscriptionOutcome {
+    Accepted,
+    Rejected,
+}
+
 fn qos(q: QoS) -> mqtt311::QoS {
     match q {
         QoS::AtMostOnce => mqtt311::QoS::AtMostOnce,
@@ -238,17 +256,24 @@ fn properties_v5(p: &mqtt5::Publish) -> Result<Option<domain::PublishProperties>
         })
         .transpose()
 }
-fn tls(t: &Tls) -> mqtt311::TlsConfiguration {
+fn tls(t: &Tls) -> Result<mqtt311::TlsConfiguration, Error> {
     match t {
-        Tls::PlatformRoots => mqtt311::TlsConfiguration::default_rustls(),
+        Tls::PlatformRoots => mqtt311::TlsConfiguration::try_default_rustls()
+            .map_err(|error| Error::Transport(error.to_string())),
+        Tls::PlatformRootsWithIdentity {
+            client_identity_pem,
+        } => certificate_policy::platform_roots_with_identity(client_identity_pem),
         Tls::Custom {
             ca_pem,
             client_identity_pem,
-        } => mqtt311::TlsConfiguration::Simple {
+        } => Ok(mqtt311::TlsConfiguration::Simple {
             ca: ca_pem.clone(),
             alpn: None,
             client_auth: client_identity_pem.clone(),
-        },
+        }),
+        Tls::SkipServerValidation {
+            client_identity_pem,
+        } => certificate_policy::without_server_validation(client_identity_pem.as_ref()),
     }
 }
 /// Constructs the clients without connecting to the broker.
@@ -277,13 +302,13 @@ pub fn build(options: Options) -> Result<(Client, Driver), Error> {
                     $m::MqttOptions::websocket_with_tls_config(
                         options.client_id.clone(),
                         url.clone(),
-                        tls(config),
+                        tls(config)?,
                     )
                     .map_err(|e| Error::Transport(e.to_string()))?
                 }
             };
             if let Transport::Tls { tls: config, .. } = &options.transport {
-                mqtt.set_transport($m::Transport::tls_with_config(tls(config)));
+                mqtt.set_transport($m::Transport::tls_with_config(tls(config)?));
             }
             mqtt.set_keep_alive(options.keep_alive_seconds);
             $configure(&mut mqtt, packet_limit, &options)?;
@@ -371,6 +396,44 @@ pub fn build(options: Options) -> Result<(Client, Driver), Error> {
     })
 }
 impl Client {
+    /// Queue a single MQTT 3.1.1 subscription and correlate its broker reply.
+    pub async fn subscribe_confirmed_v311(
+        &self,
+        topic: &str,
+        quality: QoS,
+    ) -> Result<SubscriptionOutcome, Error> {
+        let ClientInner::V311(client) = &self.0 else {
+            return Err(Error::Request("expected MQTT 3.1.1".into()));
+        };
+        let result = client
+            .subscribe_tracked(topic.to_owned(), qos(quality))
+            .await
+            .map_err(|e| Error::Request(e.to_string()))?
+            .wait_completion_async()
+            .await;
+        match result {
+            Ok(()) => Ok(SubscriptionOutcome::Accepted),
+            Err(mqtt311::SubscribeNoticeError::V4SubAckFailure(_)) => {
+                Ok(SubscriptionOutcome::Rejected)
+            }
+            Err(error) => Err(Error::Request(error.to_string())),
+        }
+    }
+
+    /// Queue a single MQTT 3.1.1 unsubscribe and wait for its UNSUBACK.
+    pub async fn unsubscribe_confirmed_v311(&self, topic: &str) -> Result<(), Error> {
+        let ClientInner::V311(client) = &self.0 else {
+            return Err(Error::Request("expected MQTT 3.1.1".into()));
+        };
+        client
+            .unsubscribe_tracked(topic.to_owned())
+            .await
+            .map_err(|e| Error::Request(e.to_string()))?
+            .wait_completion_async()
+            .await
+            .map_err(|e| Error::Request(e.to_string()))
+    }
+
     pub async fn unsubscribe(&self, topic: &str) -> Result<(), Error> {
         match &self.0 {
             ClientInner::V311(c) => c
@@ -626,11 +689,17 @@ impl Client {
 impl Driver {
     pub async fn poll(&mut self) -> Result<Event, Error> {
         macro_rules! poll {
-            ($c:expr, $e:expr, $m:ident, $variant:ident, $unsub:expr, $props:expr) => {{
+            ($c:expr, $e:expr, $m:ident, $variant:ident, $unsub:expr, $props:expr, $fallback:expr) => {{
                 match $e
                     .poll()
                     .await
-                    .map_err(|e| Error::Connection(e.to_string()))?
+                    .map_err(|e| match e {
+                        $m::ConnectionError::ConnectionRefused(
+                            $m::ConnectReturnCode::BadUserNamePassword
+                            | $m::ConnectReturnCode::NotAuthorized,
+                        ) => Error::AuthenticationRejected,
+                        other => $fallback(other),
+                    })?
                 {
                     $m::Event::Incoming($m::Packet::ConnAck(c)) => Event::Connected {
                         session_present: c.session_present,
@@ -678,7 +747,8 @@ impl Driver {
                 |_: mqtt311::UnsubAck| true,
                 |_: &mqtt311::Publish| -> Result<Option<domain::PublishProperties>, Error> {
                     Ok(None)
-                }
+                },
+                |error: mqtt311::ConnectionError| Error::Connection(error.to_string())
             ),
             DriverInner::V5(c, e) => poll!(
                 c,
@@ -691,7 +761,14 @@ impl Driver {
                         mqtt5::UnsubAckReason::Success
                             | mqtt5::UnsubAckReason::NoSubscriptionExisted
                     )),
-                properties_v5
+                properties_v5,
+                |error: mqtt5::ConnectionError| match error {
+                    mqtt5::ConnectionError::SessionStateMismatch {
+                        clean_start: false,
+                        session_present: true,
+                    } => Error::PersistentSessionUnavailable,
+                    other => Error::Connection(other.to_string()),
+                }
             ),
         })
     }

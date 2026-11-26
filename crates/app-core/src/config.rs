@@ -1,10 +1,11 @@
 //! Blocking configuration and credential interfaces. Keep calls off UI and async worker threads.
 use domain::{
-    ConnectionId, ConnectionProfile, CredentialReference, Subscription, TopicName, Transport,
+    ConnectionId, ConnectionProfile, CredentialReference, QoS, Subscription, TopicFilter,
+    TopicName, Transport,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const MIB: u64 = 1024 * 1024;
@@ -124,6 +125,9 @@ pub struct SavedChart {
     pub connection_id: ConnectionId,
     pub topic: String,
     pub path: Option<String>,
+    /// A chart retains the decode mode used when it was pinned.
+    #[serde(default, skip_serializing_if = "decoder::Compression::is_auto")]
+    pub compression: decoder::Compression,
     pub interpolation: ChartInterpolation,
     pub color: Option<u32>,
     pub y_min: Option<f64>,
@@ -282,13 +286,147 @@ fn validate_profile(profile: &ConnectionProfile) -> Result<(), ConfigError> {
     }
     Ok(())
 }
+
+// Only broker-session identity is included: never put secrets, key paths, or
+// credentials in the journal. JSON preserves field boundaries without hashes.
+fn subscription_identity(profile: &ConnectionProfile) -> Result<String, ConfigError> {
+    let endpoint = match &profile.transport {
+        Transport::Tcp { host, port } => ("tcp", host.as_str(), Some(*port)),
+        Transport::Tls { host, port, .. } => ("tls", host.as_str(), Some(*port)),
+        Transport::WebSocket { url } => ("ws", url.as_str(), None),
+        Transport::SecureWebSocket { url, .. } => ("wss", url.as_str(), None),
+    };
+    bounded_json(&(
+        profile.id,
+        &profile.protocol,
+        &profile.client_id,
+        &profile.username,
+        endpoint,
+    ))
+}
+
+pub(crate) struct SubscriptionOwnershipJournal {
+    path: PathBuf,
+    id: ConnectionId,
+    identity: String,
+}
+
+impl SubscriptionOwnershipJournal {
+    fn connection(&self) -> Result<Connection, ConfigError> {
+        let connection = Connection::open_with_flags(
+            &self.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        connection.busy_timeout(std::time::Duration::from_secs(2))?;
+        Ok(connection)
+    }
+
+    fn load_owned(&self) -> Result<Option<Vec<session_manager::JournalSubscription>>, ConfigError> {
+        let connection = self.connection()?;
+        let json: Option<String> = connection.query_row(
+            "SELECT subscriptions FROM subscription_ownership WHERE profile_id=?1 AND identity=?2",
+            params![self.id.0.to_string(), self.identity],
+            |row| row.get(0),
+        ).optional()?;
+        let Some(json) = json else {
+            return Ok(None);
+        };
+        let subscriptions: Vec<(TopicFilter, QoS, bool)> = bounded_parse(&json)?;
+        if subscriptions.len() > MAX_SUBSCRIPTIONS {
+            return Err(ConfigError::Limit);
+        }
+        let mut filters = std::collections::HashSet::with_capacity(subscriptions.len());
+        if subscriptions
+            .iter()
+            .any(|(filter, _, _)| !filters.insert(filter))
+        {
+            return Err(ConfigError::Settings("duplicate journal filter"));
+        }
+        Ok(Some(
+            subscriptions
+                .into_iter()
+                .map(
+                    |(filter, qos, confirmed)| session_manager::JournalSubscription {
+                        filter,
+                        qos,
+                        confirmed,
+                    },
+                )
+                .collect(),
+        ))
+    }
+
+    fn save_owned(
+        &self,
+        subscriptions: &[session_manager::JournalSubscription],
+    ) -> Result<(), ConfigError> {
+        if subscriptions.len() > MAX_SUBSCRIPTIONS {
+            return Err(ConfigError::Limit);
+        }
+        let mut filters = std::collections::HashSet::with_capacity(subscriptions.len());
+        if subscriptions
+            .iter()
+            .any(|entry| !filters.insert(&entry.filter))
+        {
+            return Err(ConfigError::Settings("duplicate journal filter"));
+        }
+        let entries: Vec<_> = subscriptions
+            .iter()
+            .map(|entry| (&entry.filter, entry.qos, entry.confirmed))
+            .collect();
+        let json = bounded_json(&entries)?;
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        let profile_json: Option<String> = tx
+            .query_row(
+                "SELECT json FROM profiles WHERE id=?1",
+                [self.id.0.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let profile: ConnectionProfile =
+            bounded_parse(&profile_json.ok_or(ConfigError::ProfileNotFound)?)?;
+        if subscription_identity(&profile)? != self.identity {
+            return Err(ConfigError::Settings("connection identity changed"));
+        }
+        tx.execute(
+            "INSERT INTO subscription_ownership(profile_id,identity,subscriptions) VALUES (?1,?2,?3) ON CONFLICT(profile_id) DO UPDATE SET identity=excluded.identity,subscriptions=excluded.subscriptions",
+            params![self.id.0.to_string(), self.identity, json],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+impl session_manager::SubscriptionJournal for SubscriptionOwnershipJournal {
+    fn load(
+        &self,
+    ) -> Result<
+        Option<Vec<session_manager::JournalSubscription>>,
+        session_manager::SubscriptionJournalError,
+    > {
+        self.load_owned()
+            .map_err(|_| session_manager::SubscriptionJournalError)
+    }
+
+    fn save(
+        &self,
+        subscriptions: &[session_manager::JournalSubscription],
+    ) -> Result<(), session_manager::SubscriptionJournalError> {
+        self.save_owned(subscriptions)
+            .map_err(|_| session_manager::SubscriptionJournalError)
+    }
+}
 /// Uses a separate SQLite configuration database, not the message archive.
 pub struct ConfigStore {
     connection: Connection,
+    path: PathBuf,
 }
 impl ConfigStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let mut connection = Connection::open(path)?;
+        let path = path.as_ref().to_path_buf();
+        let mut connection = Connection::open(&path)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > 1 {
@@ -299,7 +437,21 @@ impl ConfigStore {
             transaction.execute_batch("CREATE TABLE profiles(id TEXT PRIMARY KEY NOT NULL, json TEXT NOT NULL); CREATE TABLE subscriptions(profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, filter TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(profile_id,filter)); CREATE TABLE settings(id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL); PRAGMA user_version=1;")?;
             transaction.commit()?;
         }
-        Ok(Self { connection })
+        // Additive for existing schema v1 databases. Older readers ignore this
+        // table; profile deletion cascades in the same transaction as config.
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS subscription_ownership (profile_id TEXT PRIMARY KEY NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, identity TEXT NOT NULL, subscriptions TEXT NOT NULL);")?;
+        Ok(Self { connection, path })
+    }
+
+    pub(crate) fn subscription_journal(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Result<SubscriptionOwnershipJournal, ConfigError> {
+        Ok(SubscriptionOwnershipJournal {
+            path: self.path.clone(),
+            id: profile.id,
+            identity: subscription_identity(profile)?,
+        })
     }
     pub fn upsert_profile(&mut self, profile: &ConnectionProfile) -> Result<(), ConfigError> {
         self.save_profile(profile, None)
@@ -542,7 +694,7 @@ impl CredentialVault for OsCredentialVault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::{ProtocolVersion, QoS, TopicFilter};
+    use domain::ProtocolVersion;
     use std::{collections::HashMap, sync::Mutex};
 
     #[derive(Default)]
@@ -576,10 +728,131 @@ mod tests {
             password: Some(CredentialReference("profile-password-reference".into())),
             proxy: None,
             keep_alive_seconds: 30,
+            validate_certificate: true,
+            inactive_tls: None,
             clean_start: true,
             session_expiry_seconds: None,
             will: None,
         }
+    }
+    #[test]
+    fn ownership_journal_refusal_identity_and_profile_deletion_survive_reopen() {
+        let path = std::env::temp_dir().join(format!("mqtt-journal-{}.db", uuid::Uuid::new_v4()));
+        let p = profile();
+        let other = profile();
+        let old = session_manager::JournalSubscription {
+            filter: TopicFilter::new("old/#").unwrap(),
+            qos: QoS::AtLeastOnce,
+            confirmed: false,
+        };
+        let confirmed = session_manager::JournalSubscription {
+            filter: TopicFilter::new("confirmed").unwrap(),
+            qos: QoS::ExactlyOnce,
+            confirmed: true,
+        };
+        let unrelated = session_manager::JournalSubscription {
+            filter: TopicFilter::new("other").unwrap(),
+            qos: QoS::AtMostOnce,
+            confirmed: true,
+        };
+        {
+            let mut store = ConfigStore::open(&path).unwrap();
+            store.upsert_profile(&p).unwrap();
+            store.upsert_profile(&other).unwrap();
+            let journal = store.subscription_journal(&p).unwrap();
+            let other_journal = store.subscription_journal(&other).unwrap();
+            assert_eq!(journal.load_owned().unwrap(), None);
+            journal.save_owned(&[]).unwrap();
+            assert_eq!(journal.load_owned().unwrap(), Some(vec![]));
+            journal
+                .save_owned(&[old.clone(), confirmed.clone()])
+                .unwrap();
+            other_journal
+                .save_owned(std::slice::from_ref(&unrelated))
+                .unwrap();
+            assert!(journal.save_owned(&[old.clone(), old.clone()]).is_err());
+            store.connection.execute_batch("CREATE TRIGGER refuse_ownership BEFORE UPDATE ON subscription_ownership BEGIN SELECT RAISE(ABORT,'refused'); END;").unwrap();
+            assert!(journal.save_owned(&[]).is_err());
+        }
+        {
+            let mut store = ConfigStore::open(&path).unwrap();
+            let journal = store.subscription_journal(&p).unwrap();
+            assert_eq!(
+                journal.load_owned().unwrap(),
+                Some(vec![old.clone(), confirmed])
+            );
+            assert_eq!(
+                store
+                    .subscription_journal(&other)
+                    .unwrap()
+                    .load_owned()
+                    .unwrap(),
+                Some(vec![unrelated.clone()])
+            );
+            store
+                .connection
+                .execute_batch("DROP TRIGGER refuse_ownership")
+                .unwrap();
+            let mut changed = p.clone();
+            changed.client_id = "different-client".into();
+            store.upsert_profile(&changed).unwrap();
+            assert_eq!(
+                store
+                    .subscription_journal(&changed)
+                    .unwrap()
+                    .load_owned()
+                    .unwrap(),
+                None
+            );
+            assert!(journal.save_owned(&[]).is_err());
+            for change in [
+                {
+                    let mut q = p.clone();
+                    q.username = Some("different".into());
+                    q
+                },
+                {
+                    let mut q = p.clone();
+                    q.protocol = ProtocolVersion::V311;
+                    q
+                },
+                {
+                    let mut q = p.clone();
+                    q.transport = Transport::Tcp {
+                        host: "different".into(),
+                        port: 1883,
+                    };
+                    q
+                },
+            ] {
+                assert_ne!(
+                    subscription_identity(&p).unwrap(),
+                    subscription_identity(&change).unwrap()
+                );
+            }
+            store.delete_profile(p.id).unwrap();
+        }
+        {
+            let store = ConfigStore::open(&path).unwrap();
+            let count: i64 = store
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM subscription_ownership WHERE profile_id=?1",
+                    [p.id.0.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+            assert_eq!(
+                store
+                    .subscription_journal(&other)
+                    .unwrap()
+                    .load_owned()
+                    .unwrap(),
+                Some(vec![unrelated])
+            );
+        }
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn profile_subscription_settings_and_mock_vault_round_trip() {
@@ -722,6 +995,7 @@ mod tests {
             connection_id: ConnectionId::new(),
             topic: "sensors/temperature".into(),
             path: Some("reading.value".into()),
+            compression: decoder::Compression::Codec(decoder::Codec::Lz4Block),
             interpolation: ChartInterpolation::StepAfter,
             color: Some(0x12_3456),
             y_min: Some(-10.0),
@@ -781,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn older_saved_charts_default_to_all_times() {
+    fn older_saved_charts_default_to_all_times_and_auto_decode() {
         let chart: SavedChart = serde_json::from_value(serde_json::json!({
             "connection_id": ConnectionId::new(),
             "topic": "fixture/temperature",
@@ -790,12 +1064,10 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(chart.time_range_seconds, None);
-        assert!(
-            serde_json::to_value(chart)
-                .unwrap()
-                .get("time_range_seconds")
-                .is_none()
-        );
+        assert_eq!(chart.compression, decoder::Compression::Auto);
+        let encoded = serde_json::to_value(chart).unwrap();
+        assert!(encoded.get("time_range_seconds").is_none());
+        assert!(encoded.get("compression").is_none());
     }
     #[test]
     fn deleting_profile_atomically_removes_only_its_saved_charts_after_reopen() {
@@ -807,6 +1079,7 @@ mod tests {
             connection_id,
             topic: "sensor/value".into(),
             path: None,
+            compression: decoder::Compression::Auto,
             interpolation: ChartInterpolation::Curve,
             color: None,
             y_min: None,

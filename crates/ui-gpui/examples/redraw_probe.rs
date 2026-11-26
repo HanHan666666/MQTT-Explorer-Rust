@@ -28,6 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             password: None,
             proxy: None,
             keep_alive_seconds: 30,
+            validate_certificate: true,
+            inactive_tls: None,
             clean_start: true,
             session_expiry_seconds: None,
             will: None,

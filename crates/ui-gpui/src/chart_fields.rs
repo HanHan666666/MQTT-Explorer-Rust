@@ -1,7 +1,7 @@
 //! Bounded discovery of chartable values in a selected payload.
 
 use crate::chart_data::{MAX_NUMERIC_PAYLOAD_BYTES, numeric_json_value, numeric_payload};
-use serde_json::Value;
+use crate::json_entries::{self, Json};
 
 // Formatting a small but deeply nested payload can greatly expand its text.
 const MAX_FORMATTED_BYTES: usize = 64 * MAX_NUMERIC_PAYLOAD_BYTES;
@@ -34,8 +34,7 @@ pub(super) fn inspect(payload: &str) -> ChartablePayload {
     if numeric_payload(payload.as_bytes(), None).is_some() {
         return ChartablePayload::Scalar;
     }
-    let Ok(value @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str::<Value>(payload)
-    else {
+    let Some(value) = json_entries::structured(payload) else {
         return ChartablePayload::Other;
     };
     let Ok(pretty) = serde_json::to_string_pretty(&value) else {
@@ -48,7 +47,7 @@ pub(super) fn inspect(payload: &str) -> ChartablePayload {
 }
 
 fn visit(
-    value: &Value,
+    value: &Json,
     path: Option<&str>,
     depth: usize,
     line: &mut usize,
@@ -61,10 +60,12 @@ fn visit(
     // occupies lines in the pretty output, so keep counting through it.
     let path = path.filter(|_| depth <= MAX_DEPTH);
     match value {
-        Value::Object(object) => {
-            for (key, value) in object {
+        Json::Object(object) => {
+            for (index, (key, value)) in object.iter().enumerate() {
                 *line += 1;
-                let next = path.filter(|_| !key.is_empty()).map(|path| {
+                let unique = index.checked_sub(1).is_none_or(|i| object[i].0 != *key)
+                    && object.get(index + 1).is_none_or(|entry| entry.0 != *key);
+                let next = path.filter(|_| !key.is_empty() && unique).map(|path| {
                     let mut next = String::with_capacity(path.len() + key.len() + 1);
                     next.push_str(path);
                     if !path.is_empty() {
@@ -88,7 +89,7 @@ fn visit(
             }
             *line += usize::from(!object.is_empty());
         }
-        Value::Array(array) => {
+        Json::Array(array) => {
             for (index, value) in array.iter().enumerate() {
                 *line += 1;
                 let next = path.map(|path| format!("{path}[{index}]"));
@@ -102,8 +103,7 @@ fn visit(
             }
             *line += usize::from(!array.is_empty());
         }
-        Value::Null => {}
-        _ => {
+        Json::Scalar(value) => {
             if let Some(path) = path
                 && numeric_json_value(value).is_some()
             {
@@ -154,6 +154,24 @@ mod tests {
     }
 
     #[test]
+    fn upstream_dotted_keys_resolve_as_one_object_member() {
+        let input = r#"{"timestamp":1669287571901,"values":{"Demo.Dynamic.Scalar.Int16":"13963","2258":"1669287571807","Demo.Massfolder_Dynamic.Variable0000":"13963","Demo.Dynamic.Scalar.Byte":"139"}}"#;
+        let fields = fields(input);
+        for (path, expected) in [
+            (r"values.Demo\.Dynamic\.Scalar\.Int16", 13963.0),
+            ("values.2258", 1669287571807.0),
+            (r"values.Demo\.Massfolder_Dynamic\.Variable0000", 13963.0),
+            (r"values.Demo\.Dynamic\.Scalar\.Byte", 139.0),
+        ] {
+            assert!(fields.iter().any(|field| field.path == path));
+            assert_eq!(
+                numeric_payload(input.as_bytes(), Some(path)),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn enforces_input_field_depth_and_path_bounds() {
         assert!(matches!(
             inspect(&"1".repeat(MAX_FORMATTED_BYTES + 1)),
@@ -186,5 +204,28 @@ mod tests {
             pretty.lines().nth(fields[0].line - 1).unwrap().trim(),
             r#""z": 3"#
         );
+    }
+
+    #[test]
+    fn duplicate_keys_remain_visible_but_cannot_produce_ambiguous_chart_paths() {
+        let input = r#"{"x":1,"x":2,"outer":{"dup":{"a":1},"dup":{"a":2},"ok":3},"safe":4}"#;
+        let ChartablePayload::Json { pretty, fields } = inspect(input) else {
+            panic!("expected JSON")
+        };
+        assert_eq!(pretty.matches("\"x\":").count(), 2);
+        assert_eq!(pretty.matches("\"dup\":").count(), 2);
+        assert_eq!(
+            fields.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["outer.ok", "safe"]
+        );
+        for field in fields {
+            assert!(
+                pretty
+                    .lines()
+                    .nth(field.line - 1)
+                    .unwrap()
+                    .contains(field.path.rsplit('.').next().unwrap())
+            );
+        }
     }
 }

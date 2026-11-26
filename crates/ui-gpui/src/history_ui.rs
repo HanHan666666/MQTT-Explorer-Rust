@@ -1,21 +1,21 @@
 //! A compact, virtualized history for the selected topic.
 
-use std::{ops::Range, time::Instant};
+use std::ops::Range;
+
+use app_core::{Compression, ListPreviewKey};
+use gpui_kit::base::{SelectableText, TextSelection};
 
 use super::*;
+use crate::list_preview::ListPreviews;
 
 pub(super) const MAX_HISTORY_ROWS: usize = 500;
-const MAX_PREVIEW_BATCH: usize = 32;
 
 pub(super) struct HistoryView {
     pub(super) rows: Vec<MessageMeta>,
     pub(super) more: bool,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
-    previews: HashMap<MessageId, Option<String>>,
-    pending: bool,
-    generation: u64,
-    retry_after: Option<Instant>,
+    previews: ListPreviews,
 }
 
 impl HistoryView {
@@ -25,10 +25,7 @@ impl HistoryView {
             more: false,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
-            previews: HashMap::new(),
-            pending: false,
-            generation: 0,
-            retry_after: None,
+            previews: ListPreviews::default(),
         }
     }
 
@@ -37,9 +34,6 @@ impl HistoryView {
         self.more = false;
         self.scroll = UniformListScrollHandle::new();
         self.previews.clear();
-        self.pending = false;
-        self.generation = self.generation.wrapping_add(1);
-        self.retry_after = None;
     }
 
     pub(super) fn replace(&mut self, rows: &[MessageMeta], more: bool) {
@@ -49,10 +43,6 @@ impl HistoryView {
         }
         self.rows.clear();
         self.rows.extend_from_slice(rows);
-        if !self.previews.is_empty() {
-            let live: HashSet<_> = rows.iter().map(|row| row.id).collect();
-            self.previews.retain(|id, _| live.contains(id));
-        }
     }
 
     pub(super) fn scroll_to_latest(&self) {
@@ -72,22 +62,25 @@ impl HistoryView {
         );
     }
 
-    fn missing_previews(&self, visible: Range<usize>) -> Vec<MessageId> {
-        if self.pending || self.retry_after.is_some_and(|time| time > Instant::now()) {
-            return Vec::new();
-        }
-        self.rows
-            .get(visible)
-            .unwrap_or_default()
-            .iter()
-            .filter(|row| row.payload_len > 0 && !self.previews.contains_key(&row.id))
-            .take(MAX_PREVIEW_BATCH)
-            .map(|row| row.id)
-            .collect()
+    fn missing_previews(
+        &self,
+        visible: Range<usize>,
+        compression: Compression,
+    ) -> Vec<ListPreviewKey> {
+        let keys = visible.filter_map(|index| {
+            let row = self.rows.get(index)?;
+            (row.payload_len > 0
+                && !matches!(row.payload_state, domain::PayloadState::Unavailable(_)))
+            .then_some(ListPreviewKey {
+                message: row.id,
+                compression,
+            })
+        });
+        self.previews.missing(keys)
     }
 }
 
-/// Only the rows actually in view request payload prefixes. GPUI calls this
+/// Only the rows actually in view request payload summaries. GPUI calls this
 /// during layout; the worker request is scheduled after that frame.
 struct HistoryViewport(WeakEntity<Explorer>);
 
@@ -103,13 +96,21 @@ impl UniformListDecoration for HistoryViewport {
         cx: &mut App,
     ) -> AnyElement {
         if let Some(view) = self.0.upgrade() {
-            let generation = view.read(cx).history.generation;
-            let ids = view.read(cx).history.missing_previews(visible);
-            if !ids.is_empty() {
+            let view = view.read(cx);
+            if !view
+                .history
+                .missing_previews(visible.clone(), view.value_compression())
+                .is_empty()
+            {
                 let weak = self.0.clone();
                 window.defer(cx, move |_, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.load_history_previews(generation, ids, cx)
+                        if this.history_open && this.value_open {
+                            let keys = this
+                                .history
+                                .missing_previews(visible, this.value_compression());
+                            ListPreviews::load(|view| &mut view.history.previews, this, keys, cx);
+                        }
                     });
                 });
             }
@@ -119,44 +120,43 @@ impl UniformListDecoration for HistoryViewport {
 }
 
 impl Explorer {
-    fn load_history_previews(
-        &mut self,
-        generation: u64,
-        ids: Vec<MessageId>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(core) = self.core.clone() else {
+    pub(super) fn load_topic_head(&mut self, cx: &mut Context<Self>, window: &mut Window) {
+        let (Some(core), Some(connection), Some(topic)) = (
+            self.core.clone(),
+            self.selected_connection,
+            self.selected_topic,
+        ) else {
             return;
         };
-        if generation != self.history.generation
-            || self.history.pending
-            || !self.history_open
-            || !self.value_open
-        {
-            return;
-        }
-        self.history.pending = true;
-        cx.spawn(async move |view, cx| {
-            let result = core.message_previews(ids.clone()).await;
-            let _ = view.update(cx, |this, cx| {
-                if generation != this.history.generation {
+        let generation = self.history_generation;
+        self.topic_head_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = core.topic_head(connection, topic, generation).await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                // The task is also dropped on a new selection or when a full
+                // snapshot has already supplied the page.
+                if this.selected_connection != Some(connection)
+                    || this.selected_topic != Some(topic)
+                    || this.history_generation != generation
+                {
                     return;
                 }
-                this.history.pending = false;
-                if let Ok(result) = result {
-                    for (id, preview) in ids.into_iter().zip(result) {
-                        if this.history.rows.iter().any(|row| row.id == id) {
-                            this.history.previews.insert(id, preview);
-                        }
+                this.topic_head_task = None;
+                if let Ok(page) = result {
+                    // Two rows suffice for Value and its default comparison.
+                    // The normal snapshot fills History without reloading Value
+                    // when the selected message ID is unchanged.
+                    this.history.replace(&page.messages, page.next.is_some());
+                    if let Some(message) = page.messages.first() {
+                        let was_paused = this.paused;
+                        this.select_message(message.id, window, cx);
+                        this.paused = was_paused;
                     }
-                    cx.notify();
-                } else {
-                    // Retry on a later frame; a busy worker must not spin the UI.
-                    this.history.retry_after = Some(Instant::now() + Duration::from_millis(500));
                 }
+                // If the worker is busy or the topic has just been cleared, the
+                // regular snapshot remains responsible for recovering the view.
+                cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn choose_history(&mut self, id: MessageId, window: &mut Window, cx: &mut Context<Self>) {
@@ -186,7 +186,7 @@ impl Explorer {
             .id("received-history")
             .role(Role::ListBox)
             .aria_label("Received messages")
-            .aria_description("Use Up, Down, Home or End to select a message. Tab leaves the list.")
+            .aria_description("Use Up, Down, Home or End to select a message. Drag over the preview to select text. Tab leaves the list.")
             .track_focus(&self.history.focus)
             .tab_stop(true)
             .focus(|d| d.border_color(cx.theme().ring))
@@ -225,6 +225,7 @@ impl Explorer {
                         return Vec::new();
                     };
                     let this = entity.read(cx);
+                    let compression = this.value_compression();
                     let time = this
                         .settings
                         .as_ref()
@@ -244,14 +245,23 @@ impl Explorer {
                             );
                             let summary = if row.payload_len == 0 {
                                 "Empty payload"
+                            } else if matches!(
+                                row.payload_state,
+                                domain::PayloadState::Unavailable(_)
+                            ) {
+                                "Payload unavailable"
                             } else {
-                                match this.history.previews.get(&id) {
+                                match this.history.previews.get(ListPreviewKey {
+                                    message: id,
+                                    compression,
+                                }) {
                                     Some(Some(text)) => text,
                                     Some(None) => "Payload unavailable",
                                     None => "Loading preview…",
                                 }
                             };
                             let weak = weak.clone();
+                            let focus = this.history.focus.clone();
                             div()
                                 .id(SharedString::from(format!("history-{}", id.0)))
                                 .role(Role::ListBoxOption)
@@ -297,9 +307,27 @@ impl Explorer {
                                         .truncate()
                                         .font_family(cx.theme().mono_font_family.clone())
                                         .text_size(ui_px(12., cx))
-                                        .child(summary.to_owned()),
+                                        .cursor_text()
+                                        .child(SelectableText::new("preview", summary.to_owned())),
                                 )
-                                .on_click(move |_, window, cx| {
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    // Route Copy away from the previously focused editor;
+                                    // the window's selection layer owns preview text.
+                                    focus.focus(window, cx);
+                                })
+                                .on_click(move |event, window, cx| {
+                                    if let ClickEvent::Mouse(mouse) = event {
+                                        let delta = mouse.up.position - mouse.down.position;
+                                        // A sweep in the row must not load another Value.
+                                        // Check the gesture as well as selection: GPUI may
+                                        // paint the final text range after the mouse-up.
+                                        if delta.x.abs() > px(3.)
+                                            || delta.y.abs() > px(3.)
+                                            || TextSelection::has_selection(window, cx)
+                                        {
+                                            return;
+                                        }
+                                    }
                                     let _ = weak
                                         .update(cx, |this, cx| this.choose_history(id, window, cx));
                                 })

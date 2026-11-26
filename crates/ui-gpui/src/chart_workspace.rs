@@ -6,7 +6,7 @@ use crate::{
     ui_px,
 };
 use app_core::{
-    CoreHandle,
+    Compression, CoreHandle,
     config::{
         ChartInterpolation, ChartWidth, MAX_CHART_TIME_RANGE_SECONDS, SavedChart, TimeFormat,
     },
@@ -177,6 +177,7 @@ impl ChartWorkspace {
             existing.connection_id == chart.connection_id
                 && existing.topic == chart.topic
                 && existing.path == chart.path
+                && existing.compression == chart.compression
         }) {
             // Repeated clicks must not erase a card's color, ranges or pause state.
             return AddChart::AlreadyAdded;
@@ -288,8 +289,8 @@ impl Render for ChartWorkspace {
                 let config = &card.read(cx).config;
                 div()
                     .id(SharedString::from(format!(
-                        "chart-{}-{}-{:?}",
-                        config.connection_id.0, config.topic, config.path
+                        "chart-{}-{}-{:?}-{:?}",
+                        config.connection_id.0, config.topic, config.path, config.compression
                     )))
                     .w(relative(fraction))
                     .min_w(ui_px(128., cx))
@@ -390,6 +391,7 @@ impl ChartCard {
         let revision = self.revision;
         let connection = self.config.connection_id;
         let path = self.config.path.clone();
+        let compression = self.config.compression;
         let previous = self.data.clone();
         self.cancellation.store(true, Ordering::Relaxed);
         self.cancellation = Arc::new(AtomicBool::new(false));
@@ -402,6 +404,7 @@ impl ChartCard {
                         connection,
                         id,
                         path,
+                        compression,
                         previous,
                         cancellation,
                     )
@@ -447,6 +450,11 @@ impl Render for ChartCard {
             .unwrap_or_default();
         let topic = self.config.topic.clone();
         let field = self.config.path.clone();
+        let decode_label = match self.config.compression {
+            Compression::Auto => None,
+            Compression::Original => Some("Original"),
+            Compression::Codec(codec) => Some(codec.label()),
+        };
         let label = field.as_ref().map_or_else(
             || format!("Chart: {topic}"),
             |path| format!("Chart: {path} on {topic}"),
@@ -485,11 +493,13 @@ impl Render for ChartCard {
                             .text_size(ui_px(12., cx))
                             .line_height(ui_px(20., cx))
                             .text_color(ink)
-                            .child(
-                                div()
-                                    .truncate()
-                                    .child(field.clone().unwrap_or_else(|| topic.clone())),
-                            )
+                            .child(div().truncate().child({
+                                let name = field.clone().unwrap_or_else(|| topic.clone());
+                                match decode_label {
+                                    Some(label) => format!("{name} · {label}"),
+                                    None => name,
+                                }
+                            }))
                             .child(div().truncate().child(if field.is_some() {
                                 topic
                             } else {

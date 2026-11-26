@@ -187,6 +187,8 @@ async fn run() -> Result<()> {
         password: None,
         proxy: None,
         keep_alive_seconds: 120,
+        validate_certificate: true,
+        inactive_tls: None,
         clean_start: true,
         session_expiry_seconds: None,
         will: None,

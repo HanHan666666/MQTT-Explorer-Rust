@@ -22,6 +22,8 @@ fn profile() -> ConnectionProfile {
         password: None,
         proxy: None,
         keep_alive_seconds: 30,
+        validate_certificate: true,
+        inactive_tls: None,
         clean_start: true,
         session_expiry_seconds: None,
         will: None,
@@ -30,6 +32,118 @@ fn profile() -> ConnectionProfile {
 
 fn temp_path() -> PathBuf {
     std::env::temp_dir().join(format!("mqtt-core-recovery-{}", uuid::Uuid::new_v4()))
+}
+
+#[tokio::test]
+async fn export_refusal_explains_retry_and_never_overwrites_existing_file() {
+    use app_core::{CoreError, ExportFormat};
+
+    let path = temp_path();
+    std::fs::create_dir(&path).unwrap();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let connection = ConnectionId::new();
+    let existing = path.join("existing.jsonl");
+    std::fs::write(&existing, b"keep existing bytes").unwrap();
+    for destination in [
+        existing.clone(),
+        path.join("missing-directory").join("out.jsonl"),
+    ] {
+        let error = core
+            .export_messages(connection, None, destination, ExportFormat::Jsonl)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, CoreError::Export));
+        assert!(error.to_string().contains("new file in a writable folder"));
+    }
+    assert_eq!(std::fs::read(existing).unwrap(), b"keep existing bytes");
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn topic_head_returns_the_latest_pair_with_a_stable_history_cursor() {
+    use std::time::Duration;
+
+    let path = temp_path();
+    std::fs::create_dir(&path).unwrap();
+    let connection = profile();
+    let topic = TopicName::new("selection/sensor").unwrap();
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let records: Vec<_> = (0..5)
+        .map(|i| ArchiveRecord {
+            topic: if i == 4 {
+                TopicName::new("selection/other").unwrap()
+            } else {
+                topic.clone()
+            },
+            payload: Bytes::from_static(b"value"),
+            meta: MessageMeta {
+                id: MessageId::new(),
+                connection_id: connection.id,
+                topic_id: TopicId(0),
+                received_at: base + Duration::from_secs(i),
+                qos: QoS::AtMostOnce,
+                retain: false,
+                duplicate: false,
+                payload_len: 5,
+                properties: None,
+                payload_state: PayloadState::PendingArchive,
+            },
+        })
+        .collect();
+    Repository::open(path.join("history.sqlite"))
+        .unwrap()
+        .append_batch(&records)
+        .unwrap();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let browsing = core
+        .workspace_snapshot_at(Some(connection.id), None, String::new(), 0)
+        .await
+        .unwrap();
+    assert!(!browsing.topics.is_empty());
+    assert!(browsing.messages.is_empty() && browsing.message_topics.is_empty());
+    let broker_history = core
+        .snapshot(Some(connection.id), None, String::new())
+        .await
+        .unwrap();
+    assert_eq!(broker_history.messages.len(), records.len());
+    let id = core.topic_id(connection.id, topic).await.unwrap();
+    let selected = core
+        .workspace_snapshot_at(Some(connection.id), Some(id), String::new(), 0)
+        .await
+        .unwrap();
+    assert_eq!(selected.messages.len(), 4);
+    let head = core.topic_head(connection.id, id, 0).await.unwrap();
+    let tail = core
+        .history(connection.id, id, Some(head.next.unwrap()), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        head.messages
+            .iter()
+            .chain(&tail.messages)
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        records[..4]
+            .iter()
+            .rev()
+            .map(|r| r.meta.id)
+            .collect::<Vec<_>>()
+    );
+    assert!(tail.next.is_none());
+    let branch = core
+        .topic_node(connection.id, "selection".into())
+        .await
+        .unwrap();
+    let empty = core.topic_head(connection.id, branch, 0).await.unwrap();
+    assert!(empty.messages.is_empty() && empty.next.is_none());
+    assert!(matches!(
+        core.topic_head(connection.id, id, 1).await,
+        Err(app_core::CoreError::NotFound)
+    ));
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
 }
 
 #[tokio::test]
@@ -201,6 +315,275 @@ async fn archived_lz4_preview_does_not_change_exported_bytes() {
         payload
     );
 
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn history_exports_use_selected_compression_and_preserve_archive() {
+    use app_core::{Codec, Compression, ExportFormat, PayloadLookup};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::time::Duration;
+
+    let path = temp_path();
+    std::fs::create_dir(&path).unwrap();
+    let connection = profile();
+    let topic = TopicName::new("export/compressed").unwrap();
+    let fixtures: &[(&[u8], &[u8])] = &[
+        (b"\x80{\"x\":1}\0", b"{\"x\":1}"),
+        (b"\xb0temperature", b"temperature"),
+        (b"\x20\xff\0", b"\xff\0"),
+        (b"\x04\x22\x4d\x18", b"\x04\x22\x4d\x18"),
+    ];
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let records: Vec<_> = fixtures
+        .iter()
+        .enumerate()
+        .map(|(index, &(wire, _))| ArchiveRecord {
+            topic: topic.clone(),
+            payload: Bytes::from_static(wire),
+            meta: MessageMeta {
+                id: MessageId::new(),
+                connection_id: connection.id,
+                topic_id: TopicId(1),
+                received_at: base + Duration::from_secs(index as u64),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                duplicate: false,
+                payload_len: wire.len() as u64,
+                properties: None,
+                payload_state: PayloadState::PendingArchive,
+            },
+        })
+        .collect();
+    Repository::open(path.join("history.sqlite"))
+        .unwrap()
+        .append_batch(&records)
+        .unwrap();
+
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let topic_id = core.topic_id(connection.id, topic).await.unwrap();
+    let block = Compression::Codec(Codec::Lz4Block);
+    for (file, mode, decoded_count, fallbacks) in [
+        ("auto.jsonl", Compression::Auto, 1, 1),
+        ("block.jsonl", block, 3, 1),
+        ("original.jsonl", Compression::Original, 0, 0),
+    ] {
+        let destination = path.join(file);
+        let stats = core
+            .export_history(
+                connection.id,
+                topic_id,
+                destination.clone(),
+                ExportFormat::Jsonl,
+                mode,
+            )
+            .await
+            .unwrap();
+        let content = std::fs::read_to_string(destination).unwrap();
+        assert_eq!(stats.export.messages, fixtures.len() as u64);
+        assert_eq!(stats.export.bytes as usize, content.len());
+        assert_eq!(stats.decode_fallbacks, fallbacks);
+        assert_eq!(content.lines().count(), fixtures.len());
+        for (index, line) in content.lines().rev().enumerate() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let (wire, expanded) = fixtures[index];
+            let decoded = index < decoded_count;
+            assert_eq!(row["id"], records[index].meta.id.0.to_string());
+            assert_eq!(row["payload_len"], wire.len());
+            if decoded {
+                assert_eq!(row["decoded_from"], "LZ4 Block");
+            } else {
+                assert!(row.get("decoded_from").is_none());
+            }
+            if decoded && index < 2 {
+                assert_eq!(row["payload_encoding"], "utf8");
+                assert_eq!(row["payload"].as_str().unwrap().as_bytes(), expanded);
+            } else {
+                assert_eq!(row["payload_encoding"], "base64");
+                assert_eq!(
+                    STANDARD
+                        .decode(row["payload_base64"].as_str().unwrap())
+                        .unwrap(),
+                    if decoded { expanded } else { wire },
+                );
+            }
+        }
+    }
+
+    for (file, mode, decoded_count) in [
+        ("auto.csv", Compression::Auto, 1),
+        ("block.csv", block, 3),
+        ("original.csv", Compression::Original, 0),
+    ] {
+        let destination = path.join(file);
+        let stats = core
+            .export_history(
+                connection.id,
+                topic_id,
+                destination.clone(),
+                ExportFormat::Csv,
+                mode,
+            )
+            .await
+            .unwrap();
+        let content = std::fs::read_to_string(destination).unwrap();
+        assert_eq!(stats.export.bytes as usize, content.len());
+        let mut lines = content.lines();
+        let with_codec = mode != Compression::Original;
+        assert_eq!(lines.next().unwrap().ends_with(",decoded_from"), with_codec);
+        for (index, line) in lines.rev().enumerate() {
+            let columns: Vec<_> = line.split(',').collect();
+            let (wire, expanded) = fixtures[index];
+            let decoded = index < decoded_count;
+            assert_eq!(columns.len(), if with_codec { 9 } else { 8 });
+            assert_eq!(
+                STANDARD.decode(columns[7].trim_matches('"')).unwrap(),
+                if decoded { expanded } else { wire }
+            );
+            if with_codec {
+                assert_eq!(columns[8], if decoded { "\"LZ4 Block\"" } else { "\"\"" });
+            }
+        }
+    }
+
+    for (record, (wire, _)) in records.iter().zip(fixtures) {
+        assert!(
+            matches!(core.payload(record.meta.id).await.unwrap(), PayloadLookup::Present(bytes) if bytes.as_ref() == *wire)
+        );
+    }
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn decoded_list_previews_cover_latest_and_older_values_without_changing_wire_bytes() {
+    use app_core::{
+        Codec, Compression, CoreError, LIST_PREVIEW_BATCH, ListPreviewKey, PayloadLookup,
+    };
+    use std::time::Duration;
+
+    fn literal_block(bytes: &[u8]) -> Bytes {
+        let mut block = vec![(bytes.len().min(15) as u8) << 4];
+        if bytes.len() >= 15 {
+            let extra = bytes.len() - 15;
+            block.extend(std::iter::repeat_n(255, extra / 255));
+            block.push((extra % 255) as u8);
+        }
+        block.extend(bytes);
+        Bytes::from(block)
+    }
+
+    let path = temp_path();
+    std::fs::create_dir(&path).unwrap();
+    let connection = profile();
+    let topic = TopicName::new("test/lz4").unwrap();
+    let payloads = [
+        literal_block(b"{\n\"seq\": 7\n}\0"),
+        literal_block(format!("{{\"seq\": 8, \"label\": \"{}\"}}\0", "界".repeat(80)).as_bytes()),
+        literal_block(b"two\nlines"),
+        Bytes::from_static(b"normal\ntext"),
+        Bytes::from_static(b"\xff\0"),
+        literal_block(&vec![b'x'; 16 * 1024]),
+    ];
+    let ids: Vec<_> = (0..payloads.len()).map(|_| MessageId::new()).collect();
+    let now = SystemTime::now();
+    let records: Vec<_> = ids
+        .iter()
+        .zip(&payloads)
+        .enumerate()
+        .map(|(i, (&id, payload))| ArchiveRecord {
+            topic: if i <= 1 {
+                topic.clone()
+            } else {
+                TopicName::new(format!("fixture/{i}")).unwrap()
+            },
+            payload: payload.clone(),
+            meta: MessageMeta {
+                id,
+                connection_id: connection.id,
+                topic_id: TopicId(1),
+                received_at: now + Duration::from_millis(i as u64),
+                qos: QoS::AtMostOnce,
+                retain: false,
+                duplicate: false,
+                payload_len: payload.len() as u64,
+                properties: None,
+                payload_state: PayloadState::PendingArchive,
+            },
+        })
+        .collect();
+    Repository::open(path.join("history.sqlite"))
+        .unwrap()
+        .append_batch(&records)
+        .unwrap();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let mut settings = core.settings().await.unwrap();
+    settings.auto_expand_limit = 10;
+    core.set_settings(settings).await.unwrap();
+    let snapshot = core
+        .snapshot(Some(connection.id), None, String::new())
+        .await
+        .unwrap();
+    let row = snapshot
+        .topics
+        .iter()
+        .find(|row| row.name == topic.as_str())
+        .unwrap();
+    assert_eq!(row.preview_message, Some(ids[1]));
+    assert!(row.preview.as_deref().unwrap().starts_with("[binary:"));
+    let history = core.history(connection.id, row.id, None, 10).await.unwrap();
+    assert_eq!(
+        history
+            .messages
+            .iter()
+            .map(|meta| meta.id)
+            .collect::<Vec<_>>(),
+        [ids[1], ids[0]]
+    );
+
+    let key = |message, compression| ListPreviewKey {
+        message,
+        compression,
+    };
+    let auto = Compression::Auto;
+    let block = Compression::Codec(Codec::Lz4Block);
+    let keys = vec![
+        key(ids[1], auto),
+        key(ids[0], auto),
+        key(ids[1], Compression::Original),
+        key(ids[2], auto),
+        key(ids[2], block),
+        key(ids[3], auto),
+        key(ids[4], auto),
+        key(ids[5], block),
+        key(MessageId::new(), auto),
+    ];
+    let previews = core.decoded_list_previews(keys.clone()).await.unwrap();
+    let latest = previews[0].as_deref().unwrap();
+    assert!(latest.starts_with("{\"seq\": 8, \"label\": \"界"));
+    assert!(latest.ends_with('…') && latest.len() <= 131);
+    assert_eq!(
+        &previews[1..],
+        [
+            Some("{ \"seq\": 7 }".into()),
+            row.preview.clone(),
+            Some(format!("[binary: {} B]", payloads[2].len())),
+            Some("two lines".into()),
+            Some("normal text".into()),
+            Some("[binary: 2 B]".into()),
+            Some(format!("[binary: {} B]", payloads[5].len())),
+            None,
+        ]
+    );
+    assert!(matches!(
+        core.decoded_list_previews(vec![keys[0]; LIST_PREVIEW_BATCH + 1])
+            .await,
+        Err(CoreError::Configuration)
+    ));
+    assert!(
+        matches!(core.payload(ids[1]).await.unwrap(), PayloadLookup::Present(bytes) if bytes == payloads[1])
+    );
     core.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(path);
 }
@@ -511,6 +894,20 @@ async fn filtered_tree_keeps_shared_ancestors_and_searches_only_latest_text() {
             .collect::<Vec<_>>()
     };
     assert_eq!(layout(&cleared), layout(&original));
+
+    // Clearing the filter after choosing a deep result reveals its ancestors
+    // without leaking that change into a different window's collapsed tree.
+    let selected = crossed.rows.last().unwrap().id;
+    assert!(!cleared.rows.iter().any(|row| row.id == selected));
+    let (index, revealed) = core.reveal_topic(connection.id, selected).await.unwrap();
+    assert_eq!(revealed.rows[index - revealed.start].name, leaf);
+    assert_eq!(revealed.rows[index - revealed.start].depth, 3);
+    assert!(revealed.rows.iter().any(|row| row.name == meter));
+    let unchanged = other_window
+        .topic_window(connection.id, String::new(), 0)
+        .await
+        .unwrap();
+    assert_eq!(layout(&unchanged), layout(&original));
     core.shutdown().await.unwrap();
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -750,6 +1147,7 @@ async fn visual_settings_keep_existing_session() {
         connection_id: profile.id,
         topic: "sensors/temp".into(),
         path: None,
+        compression: Default::default(),
         interpolation: Default::default(),
         color: None,
         y_min: None,
@@ -798,6 +1196,7 @@ async fn deleting_profile_updates_worker_settings_and_stays_deleted_after_resave
         connection_id,
         topic: "sensor/value".into(),
         path: None,
+        compression: Default::default(),
         interpolation: Default::default(),
         color: None,
         y_min: None,
@@ -836,6 +1235,7 @@ async fn stale_settings_save_referencing_deleted_profile_is_rejected_atomically(
         connection_id: deleted.id,
         topic: "sensor/value".into(),
         path: None,
+        compression: Default::default(),
         interpolation: Default::default(),
         color: None,
         y_min: None,
@@ -1279,8 +1679,8 @@ async fn clearing_all_history_rolls_back_on_refusal_and_keeps_profile_settings()
             .unwrap();
         archive.append_batch(&archived).unwrap();
     }
-    // Refuse deleting one profile after the transaction has already deleted the
-    // tombstones. Both profiles and the separately deleted tombstones must survive.
+    // Refuse deleting one profile after the transaction has cleared the
+    // messages and tombstones. Rollback must also restore the aggregate trigger.
     rusqlite::Connection::open(&archive_path).unwrap().execute_batch(&format!(
         "CREATE TRIGGER refuse_clear BEFORE DELETE ON profiles WHEN OLD.id = '{}'\n         BEGIN SELECT RAISE(ABORT, 'test refusal'); END;", b.id.0
     )).unwrap();
@@ -1316,10 +1716,16 @@ async fn clearing_all_history_rolls_back_on_refusal_and_keeps_profile_settings()
         PayloadLookup::Expired
     );
     assert!(core.profiles().await.unwrap().contains(&b));
-    rusqlite::Connection::open(&archive_path)
-        .unwrap()
-        .execute_batch("DROP TRIGGER refuse_clear;")
-        .unwrap();
+    {
+        let db = rusqlite::Connection::open(&archive_path).unwrap();
+        let has_trigger: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='archived_aggregate_delete')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(has_trigger);
+        db.execute_batch("DROP TRIGGER refuse_clear;").unwrap();
+    }
     let window = core.for_window();
     let selected = window
         .topic_id(a.id, archived[0].topic.clone())

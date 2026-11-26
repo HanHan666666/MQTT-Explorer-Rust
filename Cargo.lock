@@ -7325,11 +7325,13 @@ dependencies = [
  "chrono",
  "domain",
  "gpui-kit",
+ "serde",
  "serde_json",
  "session-manager",
  "similar",
  "sys-locale",
  "tokio",
+ "url",
  "uuid",
 ]
 

@@ -40,6 +40,8 @@ fn profile(port: u16) -> ConnectionProfile {
         password: None,
         proxy: None,
         keep_alive_seconds: 30,
+        validate_certificate: true,
+        inactive_tls: None,
         clean_start: true,
         session_expiry_seconds: None,
         will: None,
@@ -90,6 +92,13 @@ async fn reconnect_resubscribes_and_ack_waits_for_acceptance() {
                     let (header, data) = packet(&mut stream).await;
                     assert_eq!(header, 0x40);
                     assert_eq!(&data[..2], &[0, 7]);
+                } else {
+                    // Reconnecting an idle session must not publish any value.
+                    assert!(
+                        timeout(Duration::from_millis(250), stream.read_u8())
+                            .await
+                            .is_err()
+                    );
                 }
             }
         });
@@ -116,6 +125,288 @@ async fn reconnect_resubscribes_and_ack_waits_for_acceptance() {
         let result = manager.stop(id).await;
         assert!(result.is_ok() || matches!(result, Err(session_manager::Error::DisconnectFailed)));
         assert_eq!(handle.status.borrow().state, State::Stopped);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unknown_resumed_session_is_not_modified_without_ownership_evidence() {
+    timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (established, ready) = tokio::sync::oneshot::channel();
+        let broker = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut first).await.0, 0x10);
+            first.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            let (header, sub) = packet(&mut first).await;
+            assert_eq!(header, 0x82);
+            assert_eq!(&sub[4..sub.len() - 1], b"old");
+            first
+                .write_all(&[0x90, 3, sub[0], sub[1], 0])
+                .await
+                .unwrap();
+            established.send(()).unwrap();
+            assert_eq!(packet(&mut first).await.0, 0xe0);
+            let (mut second, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut second).await.0, 0x10);
+            second.write_all(&[0x20, 2, 1, 0]).await.unwrap();
+            // The desired subscription may be sent, but an unknown broker
+            // subscription must not be removed without ownership evidence.
+            if let Ok((header, data)) =
+                timeout(Duration::from_millis(250), packet(&mut second)).await
+            {
+                assert_eq!(header, 0x82);
+                assert_eq!(&data[4..data.len() - 1], b"new");
+            }
+            assert_eq!(packet(&mut second).await.0, 0xe0);
+        });
+        let mut p = profile(port);
+        p.clean_start = false;
+        let id = p.id;
+        let filter = |name: &str| Subscription {
+            filter: TopicFilter::new(name).unwrap(),
+            qos: QoS::AtMostOnce,
+        };
+        let mut manager = SessionManager::new(NonZeroUsize::new(1).unwrap());
+        let (_handle, _rx) = manager
+            .start(
+                p.clone(),
+                SecretConnectOptions::default(),
+                limits(),
+                vec![filter("old")],
+            )
+            .unwrap();
+        ready.await.unwrap();
+        manager.stop(id).await.unwrap();
+        let (mut handle, _rx) = manager
+            .start(
+                p,
+                SecretConnectOptions::default(),
+                limits(),
+                vec![filter("new")],
+            )
+            .unwrap();
+        while handle.status.borrow().state != State::Connected {
+            handle.status.changed().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        manager.stop(id).await.unwrap();
+        broker.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_resume_without_local_state_stops_retrying() {
+    timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile = profile(listener.local_addr().unwrap().port());
+        profile.protocol = ProtocolVersion::V5;
+        profile.clean_start = false;
+        profile.session_expiry_seconds = Some(60);
+        let mut manager = SessionManager::new(NonZeroUsize::new(1).unwrap());
+        let (mut handle, _rx) = manager
+            .start(profile, SecretConnectOptions::default(), limits(), vec![])
+            .unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(packet(&mut socket).await.0, 0x10);
+        socket.write_all(&[0x20, 3, 1, 0, 0]).await.unwrap();
+        while handle.status.borrow().state != State::Stopped {
+            handle.status.changed().await.unwrap();
+        }
+        assert!(handle.status.borrow().persistent_session_unavailable);
+        assert_eq!(handle.status.borrow().connection_attempts, 1);
+        assert!(
+            timeout(Duration::from_millis(250), listener.accept())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn live_subscription_changes_are_replayed_on_a_new_broker_session() {
+    timeout(Duration::from_secs(10), async {
+        for protocol in [ProtocolVersion::V311, ProtocolVersion::V5] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (connected, ready) = tokio::sync::oneshot::channel();
+            let (changed, wait_changed) = tokio::sync::oneshot::channel();
+            let (replayed, wait_replayed) = tokio::sync::oneshot::channel();
+            let broker = tokio::spawn(async move {
+                let (mut first, _) = listener.accept().await.unwrap();
+                assert_eq!(packet(&mut first).await.0, 0x10);
+                let connack: &[u8] = match protocol {
+                    ProtocolVersion::V311 => &[0x20, 2, 0, 0],
+                    ProtocolVersion::V5 => &[0x20, 3, 0, 0, 0],
+                };
+                first.write_all(connack).await.unwrap();
+                connected.send(()).unwrap();
+                let (header, sub) = packet(&mut first).await;
+                assert_eq!(header, 0x82);
+                let pos = if protocol == ProtocolVersion::V5 {
+                    5
+                } else {
+                    4
+                };
+                assert_eq!(&sub[pos..sub.len() - 1], b"live/new");
+                let suback = if protocol == ProtocolVersion::V5 {
+                    vec![0x90, 4, sub[0], sub[1], 0, 1]
+                } else {
+                    vec![0x90, 3, sub[0], sub[1], 1]
+                };
+                first.write_all(&suback).await.unwrap();
+                wait_changed.await.unwrap();
+                drop(first);
+                let (mut second, _) = listener.accept().await.unwrap();
+                assert_eq!(packet(&mut second).await.0, 0x10);
+                second.write_all(connack).await.unwrap();
+                let (header, sub) = packet(&mut second).await;
+                assert_eq!(header, 0x82);
+                assert_eq!(&sub[pos..sub.len() - 1], b"live/new");
+                let suback = if protocol == ProtocolVersion::V5 {
+                    vec![0x90, 4, sub[0], sub[1], 0, 1]
+                } else {
+                    vec![0x90, 3, sub[0], sub[1], 1]
+                };
+                second.write_all(&suback).await.unwrap();
+                replayed.send(()).unwrap();
+                assert_eq!(packet(&mut second).await.0, 0xe0);
+            });
+            let mut p = profile(port);
+            p.protocol = protocol;
+            let id = p.id;
+            let mut manager = SessionManager::new(NonZeroUsize::new(1).unwrap());
+            let (handle, _rx) = manager
+                .start(p, SecretConnectOptions::default(), limits(), vec![])
+                .unwrap();
+            ready.await.unwrap();
+            handle
+                .subscribe(Subscription {
+                    filter: TopicFilter::new("live/new").unwrap(),
+                    qos: QoS::AtLeastOnce,
+                })
+                .await
+                .unwrap();
+            changed.send(()).unwrap();
+            wait_replayed.await.unwrap();
+            manager.stop(id).await.unwrap();
+            broker.await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_authentication_stops_until_explicit_retry() {
+    timeout(Duration::from_secs(10), async {
+        for protocol in [ProtocolVersion::V311, ProtocolVersion::V5] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let broker = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(packet(&mut stream).await.0, 0x10);
+                let refusal: &[u8] = match protocol {
+                    ProtocolVersion::V311 => &[0x20, 2, 0, 5],
+                    ProtocolVersion::V5 => &[0x20, 3, 0, 0x87, 0],
+                };
+                stream.write_all(refusal).await.unwrap();
+                drop(stream);
+                assert!(
+                    timeout(Duration::from_millis(300), listener.accept())
+                        .await
+                        .is_err()
+                );
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(packet(&mut stream).await.0, 0x10);
+                let connack: &[u8] = match protocol {
+                    ProtocolVersion::V311 => &[0x20, 2, 0, 0],
+                    ProtocolVersion::V5 => &[0x20, 3, 0, 0, 0],
+                };
+                stream.write_all(connack).await.unwrap();
+                assert_eq!(packet(&mut stream).await.0, 0xe0);
+            });
+            let mut p = profile(port);
+            p.protocol = protocol;
+            let id = p.id;
+            let mut manager = SessionManager::new(NonZeroUsize::new(1).unwrap());
+            let (mut handle, _rx) = manager
+                .start(p.clone(), SecretConnectOptions::default(), limits(), vec![])
+                .unwrap();
+            loop {
+                handle.status.changed().await.unwrap();
+                let state = handle.status.borrow().state;
+                assert_ne!(
+                    state,
+                    State::Connected,
+                    "a rejected CONNACK cannot establish a session"
+                );
+                if state == State::Stopped {
+                    break;
+                }
+            }
+            assert!(handle.status.borrow().authentication_rejected);
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let (mut retry, _rx) = manager
+                .start(p, SecretConnectOptions::default(), limits(), vec![])
+                .unwrap();
+            while retry.status.borrow().state != State::Connected {
+                retry.status.changed().await.unwrap();
+            }
+            assert!(!retry.status.borrow().authentication_rejected);
+            manager.stop(id).await.unwrap();
+            broker.await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn temporary_server_refusal_still_retries() {
+    timeout(Duration::from_secs(10), async {
+        for protocol in [ProtocolVersion::V311, ProtocolVersion::V5] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let broker = tokio::spawn(async move {
+                let (mut first, _) = listener.accept().await.unwrap();
+                assert_eq!(packet(&mut first).await.0, 0x10);
+                let unavailable: &[u8] = match protocol {
+                    ProtocolVersion::V311 => &[0x20, 2, 0, 3],
+                    ProtocolVersion::V5 => &[0x20, 3, 0, 0x88, 0],
+                };
+                first.write_all(unavailable).await.unwrap();
+                drop(first);
+                let (mut second, _) = listener.accept().await.unwrap();
+                assert_eq!(packet(&mut second).await.0, 0x10);
+                let success: &[u8] = match protocol {
+                    ProtocolVersion::V311 => &[0x20, 2, 0, 0],
+                    ProtocolVersion::V5 => &[0x20, 3, 0, 0, 0],
+                };
+                second.write_all(success).await.unwrap();
+                assert_eq!(packet(&mut second).await.0, 0xe0);
+            });
+            let mut p = profile(port);
+            p.protocol = protocol;
+            let id = p.id;
+            let mut manager = SessionManager::new(NonZeroUsize::new(1).unwrap());
+            let (mut handle, _rx) = manager
+                .start(p, SecretConnectOptions::default(), limits(), vec![])
+                .unwrap();
+            while handle.status.borrow().state != State::Connected {
+                handle.status.changed().await.unwrap();
+            }
+            assert!(!handle.status.borrow().authentication_rejected);
+            assert!(handle.status.borrow().connection_attempts >= 2);
+            manager.stop(id).await.unwrap();
+            broker.await.unwrap();
+        }
     })
     .await
     .unwrap();
@@ -391,14 +682,14 @@ async fn incoming_occupancy_tracks_queue_and_envelope_lifetime() {
             tokio::task::yield_now().await;
         }
         assert_eq!(handle.incoming_queue_capacity(), 1);
-        assert_eq!(handle.incoming_occupancy(), (1, 3));
+        assert_eq!(handle.incoming_occupancy(), (1, 4));
         let envelope = rx.recv().await.unwrap();
-        assert_eq!(handle.incoming_occupancy(), (0, 3));
+        assert_eq!(handle.incoming_occupancy(), (0, 4));
         envelope.acknowledge().await.unwrap();
         assert_eq!(handle.incoming_occupancy(), (0, 0));
         let status = handle.status.borrow().clone();
         assert_eq!(status.queue_high_water, 1);
-        assert_eq!(status.inflight_bytes_high_water, 3);
+        assert_eq!(status.inflight_bytes_high_water, 4);
         manager.stop(id).await.unwrap();
         broker.await.unwrap();
     })

@@ -85,6 +85,7 @@ impl Comparison {
 #[derive(Clone, Copy)]
 pub(super) struct DiffTarget {
     reference: MessageId,
+    reference_bytes: u64,
     selected_is_latest: bool,
 }
 
@@ -99,6 +100,8 @@ pub(super) struct ValueComparison {
     pub(super) json_lines: Option<usize>,
     pub(super) source: ValueSource,
     pub(super) fallback: Option<ValueFallback>,
+    /// Match chart actions to the decoded value on screen while a reload runs.
+    pub(super) chart_compression: Compression,
     overrides: VecDeque<((ConnectionId, String), Compression)>,
     highlight_theme: Option<SharedString>,
     task: Option<Task<()>>,
@@ -120,6 +123,7 @@ impl ValueComparison {
             json_lines: None,
             source: ValueSource::Original,
             fallback: None,
+            chart_compression: Compression::Auto,
             overrides: VecDeque::new(),
             highlight_theme: None,
             task: None,
@@ -134,6 +138,7 @@ impl ValueComparison {
         self.json_lines = None;
         self.source = ValueSource::Original;
         self.fallback = None;
+        self.chart_compression = Compression::Auto;
     }
 
     pub(super) fn set_json(
@@ -184,13 +189,15 @@ impl ValueComparison {
 
 impl Explorer {
     pub(super) fn value_compression(&self) -> Compression {
+        self.topic_compression(&self.selected_topic_name)
+    }
+
+    pub(super) fn topic_compression(&self, path: &str) -> Compression {
         self.value_comparison
             .overrides
             .iter()
             .find_map(|((connection, topic), mode)| {
-                (self.selected_connection == Some(*connection)
-                    && self.selected_topic_name == *topic)
-                    .then_some(*mode)
+                (self.selected_connection == Some(*connection) && path == topic).then_some(*mode)
             })
             .unwrap_or_default()
     }
@@ -214,6 +221,9 @@ impl Explorer {
                 }
                 overrides.push_back(((connection, topic.clone()), mode));
             }
+            // The inline chart's newest message ID can stay the same even when
+            // it needs a new set of values under a different decoding mode.
+            self.scalar_chart = Default::default();
         } else if self.value_comparison.fallback.is_none() {
             return;
         }
@@ -272,6 +282,7 @@ impl Explorer {
             } else {
                 Ok(DiffTarget {
                     reference: reference.id,
+                    reference_bytes: reference.payload_len,
                     selected_is_latest,
                 })
             }
@@ -283,12 +294,13 @@ impl Explorer {
         };
         let revision = self.decode_revision;
         let compression = self.value_compression();
+        let wire_bytes = meta.payload_len;
         // Keep the last complete value on screen until its replacement (including
         // its diff, markers and caption) can be installed in one GPUI update.
         self.value_comparison.task = Some(cx.spawn_in(window, async move |view, cx| {
             let ready = PreparedValue::load(
                 core,
-                id,
+                (id, wire_bytes),
                 format,
                 compression,
                 target,
@@ -308,6 +320,7 @@ impl Explorer {
                 comparison.chart_fields = Rc::default();
                 comparison.source = ready.source;
                 comparison.fallback = ready.fallback;
+                comparison.chart_compression = compression;
                 let scalar = matches!(ready.plain, ChartablePayload::Scalar);
                 if matches!(comparison.status, Comparison::Changes { .. }) {
                     comparison.chart_fields = ready.fields.into();
@@ -350,7 +363,7 @@ struct PreparedValue {
 impl PreparedValue {
     async fn load(
         core: CoreHandle,
-        id: MessageId,
+        (id, wire_bytes): (MessageId, u64),
         format: Format,
         compression: Compression,
         target: Option<Result<DiffTarget, Comparison>>,
@@ -388,6 +401,7 @@ impl PreparedValue {
                 match result {
                     Ok(value) => {
                         selected_size = value_size(&value);
+                        chartable = chartable_preview(&value, wire_bytes);
                         let ValuePreview {
                             preview,
                             source,
@@ -395,13 +409,6 @@ impl PreparedValue {
                             fallback,
                         } = value;
                         selected_truncated = preview.truncated;
-                        // Chart history reads original bytes. Do not advertise a
-                        // chart it cannot populate from compressed samples yet.
-                        chartable = fallback.is_none()
-                            && source == ValueSource::Original
-                            && !preview.truncated
-                            && matches!(format, Format::Utf8 | Format::Json)
-                            && preview.total_input_bytes <= MAX_NUMERIC_PAYLOAD_BYTES;
                         ready.text = match preview.content {
                             Content::Text(text) => text,
                             Content::Bytes(bytes) => bytes
@@ -444,34 +451,21 @@ impl PreparedValue {
                         {
                             ready.status = Comparison::TooLarge;
                         }
-                        (
-                            Ok(target),
-                            Some(ValuePreview {
-                                preview:
-                                    app_core::Preview {
-                                        content: Content::Text(reference),
-                                        total_input_bytes,
-                                        ..
-                                    },
-                                fallback: None,
-                                source,
-                                ..
-                            }),
-                        ) => {
-                            ready.selected_is_latest = target.selected_is_latest;
-                            let (older, newer, markers) = if target.selected_is_latest {
-                                (reference.as_str(), ready.text.as_str(), chartable)
+                        (Ok(target), Some(reference)) if reference.fallback.is_none() => {
+                            let reference_chartable =
+                                chartable_preview(&reference, target.reference_bytes);
+                            if let Content::Text(reference) = reference.preview.content {
+                                ready.selected_is_latest = target.selected_is_latest;
+                                let (older, newer, markers) = if target.selected_is_latest {
+                                    (reference.as_str(), ready.text.as_str(), chartable)
+                                } else {
+                                    (ready.text.as_str(), reference.as_str(), reference_chartable)
+                                };
+                                (ready.status, ready.files, ready.fields) =
+                                    compare_values(older, newer, format, markers);
                             } else {
-                                (
-                                    ready.text.as_str(),
-                                    reference.as_str(),
-                                    source == ValueSource::Original
-                                        && matches!(format, Format::Utf8 | Format::Json)
-                                        && total_input_bytes <= MAX_NUMERIC_PAYLOAD_BYTES,
-                                )
-                            };
-                            (ready.status, ready.files, ready.fields) =
-                                compare_values(older, newer, format, markers);
+                                ready.status = Comparison::Unavailable;
+                            }
                         }
                         _ => ready.status = Comparison::Unavailable,
                     }
@@ -492,6 +486,14 @@ fn value_size(value: &ValuePreview) -> usize {
     }
 }
 
+fn chartable_preview(value: &ValuePreview, wire_bytes: u64) -> bool {
+    value.fallback.is_none()
+        && !value.preview.truncated
+        && matches!(value.format, Format::Utf8 | Format::Json)
+        && wire_bytes <= MAX_NUMERIC_PAYLOAD_BYTES as u64
+        && value_size(value) <= MAX_NUMERIC_PAYLOAD_BYTES
+}
+
 fn compare_values(
     older: &str,
     newer: &str,
@@ -503,10 +505,8 @@ fn compare_values(
     // line. The Value copy action still uses the decoded preview, not these rows.
     if matches!(format, Format::Utf8 | Format::Json) && language == "json" {
         let pretty = |text: &str| {
-            let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
-            (value.is_object() || value.is_array())
-                .then(|| serde_json::to_string_pretty(&value).ok())
-                .flatten()
+            let value = super::json_entries::structured(text)?;
+            serde_json::to_string_pretty(&value).ok()
         };
         if chartable
             && let ChartablePayload::Json {
@@ -636,6 +636,92 @@ mod tests {
             compare(&"x\n".repeat(513), "short", "text").0,
             Comparison::TooLarge
         ));
+    }
+
+    #[test]
+    fn duplicate_json_keys_are_preserved_and_compared_in_both_views() {
+        let (status, _, _) =
+            compare_values(r#"{"x":1,"x":2}"#, r#"{"x":3,"x":2}"#, Format::Utf8, true);
+        assert!(matches!(
+            status,
+            Comparison::Changes {
+                added: 1,
+                removed: 1,
+                ..
+            }
+        ));
+        let older = r#"{"x":1,"x":2,"nested":{"v":3,"v":4},"safe":5}"#;
+        let newer = r#"{"x":9,"x":2,"nested":{"v":8,"v":4},"safe":5}"#;
+        for chartable in [false, true] {
+            let (status, files, fields) = compare_values(older, newer, Format::Json, chartable);
+            assert!(matches!(
+                status,
+                Comparison::Changes {
+                    added: 2,
+                    removed: 2,
+                    ..
+                }
+            ));
+            assert_eq!(files.len(), 1);
+            if chartable {
+                assert_eq!(
+                    fields.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+                    ["safe"]
+                );
+            } else {
+                assert!(fields.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_value_keeps_numeric_field_markers_in_plain_and_diff_views() {
+        use super::{
+            ChartField, ChartablePayload, Content, MAX_NUMERIC_PAYLOAD_BYTES, ValuePreview,
+            ValueSource, chart_fields, chartable_preview,
+        };
+        let text = r#"{"info":{"alarmCnt":0,"sign":31},"seq":14548,"time":1795404103}"#;
+        let mut preview = ValuePreview {
+            preview: app_core::Preview {
+                content: Content::Text(text.into()),
+                total_input_bytes: text.len(),
+                truncated: false,
+            },
+            source: ValueSource::Decompressed {
+                codec: app_core::Codec::Lz4Block,
+                bytes: text.len() + 1,
+            },
+            format: Format::Utf8,
+            fallback: None,
+        };
+        assert!(chartable_preview(&preview, 111));
+        let paths = |fields: Vec<ChartField>| {
+            fields
+                .into_iter()
+                .map(|field| field.path)
+                .collect::<Vec<_>>()
+        };
+        let ChartablePayload::Json { fields, .. } = chart_fields::inspect(text) else {
+            panic!("expected chartable JSON");
+        };
+        let expected = ["info.alarmCnt", "info.sign", "seq", "time"];
+        assert_eq!(paths(fields), expected);
+        let (_, _, fields) = compare_values(
+            &text.replace("14548", "14547"),
+            text,
+            preview.format,
+            chartable_preview(&preview, 111),
+        );
+        assert_eq!(paths(fields), expected);
+        assert!(!chartable_preview(
+            &preview,
+            MAX_NUMERIC_PAYLOAD_BYTES as u64 + 1
+        ));
+        preview.source = ValueSource::Decompressed {
+            codec: app_core::Codec::Lz4Block,
+            bytes: MAX_NUMERIC_PAYLOAD_BYTES + 1,
+        };
+        assert!(!chartable_preview(&preview, 111));
     }
 
     #[test]

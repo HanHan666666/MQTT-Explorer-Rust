@@ -229,7 +229,10 @@ impl Explorer {
         let request = self.tree_request;
         let generation = self.tree_generation;
         let start = self.snapshot.as_ref().map_or(0, |s| s.topic_start);
+        let measure = std::env::var_os("MQTT_NEXT_TOPIC_TIMING").is_some();
+        let clicked = measure.then(std::time::Instant::now);
         cx.spawn(async move |view, cx| {
+            let requested = clicked.map(|_| std::time::Instant::now());
             let result = core
                 .expand_filtered_topic_rows_at(connection, id, expanded, start, search)
                 .await;
@@ -238,6 +241,14 @@ impl Explorer {
                     return;
                 }
                 this.tree_expanding = false;
+                this.expansion_timing = clicked.zip(requested).map(|(clicked, requested)| {
+                    eprintln!(
+                        "topic-perf ui spawn_us={} reply_us={}",
+                        requested.duration_since(clicked).as_micros(),
+                        requested.elapsed().as_micros()
+                    );
+                    std::time::Instant::now()
+                });
                 match result {
                     Ok(result) => this.apply_topic_window(result),
                     Err(error) => this.error = Some(error.to_string()),
@@ -312,6 +323,7 @@ mod tests {
             subtree_messages: 0,
             last_received_at: None,
             preview: None,
+            preview_message: None,
             depth,
             has_children: children,
             expanded,
