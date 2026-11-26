@@ -1,0 +1,18 @@
+# Topic Tree expansion with a large archive
+
+The classic Electron source batches received messages on an idle callback scheduled from a 300 ms timer (`backend/src/Model/Tree.ts`). Tree refreshes have a separate adaptive throttle (`app/src/components/Tree/index.tsx`). A click changes the branch's local expansion state, and an expanded branch first mounts ten children, then mounts more on idle callbacks (`app/src/components/Tree/TreeNode/TreeNodeSubnodes.tsx`). This is staged rendering: it eventually mounts the expanded branch. Each topic's default history is a bounded in-memory ring (`backend/src/Model/TreeNode.ts`).
+
+Next already virtualizes visible rows. Branch expansion and the history reads triggered by selecting a branch share the application worker. This change removes unused broker-wide history reads from desktop refreshes when no topic is selected. Selected-topic queries resolve the persistent topic ID before seeking into the existing topic/time index. The first page and cursor page use separate prepared queries; the cursor still orders by receive time and message ID. In-memory history merges visit only messages not yet committed to the archive, using the existing pending-message index. No schema migration is needed.
+
+The test archive had 500,000 messages, two offline profiles, 628 topics and 128-byte payloads. For a read-only SQL probe in Docker Linux, link against the workspace's bundled SQLite 3.54.1. Select one of the two profiles (250,000 messages), then run `EXPLAIN QUERY PLAN` and time 11 warm executions of each query. The old selected-topic query scanned the profile portion of `archived_topic_time` and used a temporary sort, even with a limit of four. The prototype that resolves the exact topic in a scalar subquery sought directly on both profile and topic ID without a sort. The median went from 63.1 ms to 0.004 ms on an existing topic, and from 63.8 ms to 0.001 ms on a branch without its own archived messages. The old broker-wide query took 72.8 ms for up to 201 rows. These are query timings, not click timings.
+
+The desktop comparison ran two Linux debug builds on the same Xvfb/Openbox display with software OpenGL and a fresh copy of the same archive per build. In a 1200 × 780 window, the test opened the saved workspace offline, then alternated opening and closing the `qa` branch. After warm-up it sampled 24 clicks per action, with a seeded 60–420 ms interval before each click. XTest generated each click; pixel sampling detected when the first child row appeared or disappeared. Values are milliseconds.
+
+| Action | Before median / p95 | After median / p95 |
+| --- | ---: | ---: |
+| Expand | 68.9 / 115.6 | 70.3 / 90.5 |
+| Collapse | 55.6 / 68.8 | 56.4 / 102.0 |
+
+This single offline comparison showed a lower expansion p95, a similar median, and no consistent improvement in collapse. It does not establish expansion performance during sustained ingestion. The next measurement should separate worker queue time, archive flush and retention, visible-index updates, and painting while a disposable local broker sends both updates to known topics and new topic paths. See the [before samples](../../dist/windows-large-topic-tree/before-results.log) and [after samples](../../dist/windows-large-topic-tree/after-results.log).
+
+Windows and Docker Linux passed formatting, locked workspace checks, 159 workspace tests, strict all-target Clippy, and desktop startup checks with disposable data. The [Windows release executable](../../dist/windows-large-topic-tree/MQTT-Explorer-Next.exe) also passed startup and shutdown. SHA-256: `5A518778085883994F36879525246D7344C3790191380A4D1DB194126F7E3D7A`.
