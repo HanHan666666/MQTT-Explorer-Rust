@@ -1,8 +1,9 @@
-//! Compression is a Value-view transform, independent of the display format.
+//! Payload compression detection and decoding, independent of display or export format.
 
-use std::io::Read as _;
-
+use flate2::bufread::MultiGzDecoder;
 use lz4_flex::{block, frame::FrameDecoder};
+use ruzstd::decoding::{StreamingDecoder, errors::FrameDecoderError};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{DecodeError, Format, Limits, Preview, decode};
@@ -16,8 +17,17 @@ const MANUAL_OUTPUT: usize = 16 * MIB;
 // lz4_flex can use three 4 MiB block buffers and a 64 KiB linked-block window.
 const LZ4_FRAME_SCRATCH: usize = 12 * MIB + 64 * KIB;
 const LZ4_MAGIC: &[u8] = &[0x04, 0x22, 0x4d, 0x18];
+// Gzip's optional header fields and DEFLATE workspace are bounded independently of output.
+const GZIP_SCRATCH: usize = 512 * KIB;
+const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b, 0x08];
+// Bound the history window separately from the output. A small streaming frame
+// may declare a large window even when it expands to only a handful of bytes.
+const ZSTD_WINDOW: usize = 16 * MIB;
+// Allow for the window, ring-buffer growth slack and per-block decode tables.
+const ZSTD_SCRATCH: usize = ZSTD_WINDOW + 2 * MIB;
+const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Compression {
     #[default]
     Auto,
@@ -25,10 +35,18 @@ pub enum Compression {
     Codec(Codec),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+impl Compression {
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Codec {
     Lz4Frame,
     Lz4Block,
+    Gzip,
+    Zstd,
 }
 
 struct CodecSpec {
@@ -42,7 +60,23 @@ struct CodecSpec {
 
 // Future signature-based codecs go here. A codec without a signature is
 // manual-only unless it is explicitly chosen as the single bounded probe.
-const CODECS: [CodecSpec; 2] = [
+const CODECS: [CodecSpec; 4] = [
+    CodecSpec {
+        id: Codec::Gzip,
+        name: "Gzip",
+        magic: Some(GZIP_MAGIC),
+        auto_limit: AUTO_FRAME_OUTPUT,
+        scratch: GZIP_SCRATCH,
+        decode: gzip,
+    },
+    CodecSpec {
+        id: Codec::Zstd,
+        name: "Zstandard (zstd)",
+        magic: Some(ZSTD_MAGIC),
+        auto_limit: AUTO_FRAME_OUTPUT,
+        scratch: ZSTD_SCRATCH,
+        decode: zstd,
+    },
     CodecSpec {
         id: Codec::Lz4Frame,
         name: "LZ4 Frame",
@@ -83,8 +117,14 @@ impl Codec {
 pub enum CompressionError {
     #[error("invalid, incomplete, or unsupported compressed data")]
     Invalid,
+    #[error("this frame requires an external dictionary")]
+    DictionaryRequired,
+    #[error("this frame requires a window larger than {mib} MiB")]
+    WindowLimit { mib: usize },
     #[error("decompressed data exceeds the {mib} MiB limit")]
     OutputLimit { mib: usize },
+    #[error("decompressed data exceeds the {bytes} byte limit")]
+    OutputByteLimit { bytes: usize },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -121,8 +161,8 @@ enum Attempt {
     },
 }
 
-fn attempt(payload: &[u8], mode: Compression) -> Attempt {
-    match mode {
+fn attempt(payload: &[u8], mode: Compression, max_expanded: usize) -> Attempt {
+    let choice = match mode {
         Compression::Original => Attempt::Original,
         Compression::Codec(codec) => Attempt::Decode {
             codec,
@@ -150,6 +190,14 @@ fn attempt(payload: &[u8], mode: Compression) -> Attempt {
                 Attempt::Original
             }
         }
+    };
+    match choice {
+        Attempt::Decode { codec, cap, probe } => Attempt::Decode {
+            codec,
+            cap: cap.min(max_expanded),
+            probe,
+        },
+        Attempt::Original => Attempt::Original,
     }
 }
 
@@ -168,9 +216,10 @@ pub(super) fn reserve(
     format: Format,
     mode: Compression,
     limits: Limits,
+    max_expanded: usize,
 ) -> Result<u32, DecodeError> {
     check_input(payload, limits)?;
-    let (expanded, scratch, probe) = match attempt(payload, mode) {
+    let (expanded, scratch, probe) = match attempt(payload, mode, max_expanded) {
         Attempt::Original => (0, 0, false),
         Attempt::Decode { codec, cap, probe } => (cap, codec.spec().scratch, probe),
     };
@@ -196,49 +245,88 @@ pub(super) fn reserve(
         .ok_or(DecodeError::InvalidBudget)
 }
 
-pub(super) fn preview_value(
+struct ExpandedPayload {
+    codec: Codec,
+    bytes: Vec<u8>,
+    text_len: usize,
+}
+
+fn expand(
+    payload: &[u8],
+    mode: Compression,
+    max_expanded: usize,
+    text_output: bool,
+) -> Result<Option<ExpandedPayload>, (Codec, CompressionError)> {
+    let Attempt::Decode { codec, cap, probe } = attempt(payload, mode, max_expanded) else {
+        return Ok(None);
+    };
+    if probe && is_text(payload) {
+        return Ok(None);
+    }
+    let bytes = match (codec.spec().decode)(payload, cap) {
+        Ok(bytes) => bytes,
+        // A signatureless probe is not evidence of compression.
+        Err(_) if probe => return Ok(None),
+        Err(error) => return Err((codec, error)),
+    };
+    // Some publishers compress a C string with its final NUL. Omit it from
+    // textual output only when the remainder is a complete JSON object or array.
+    let json_without_nul = (probe || text_output)
+        .then(|| {
+            bytes
+                .strip_suffix(&[0])
+                .filter(|text| is_structured_json(text))
+        })
+        .flatten();
+    if probe && json_without_nul.is_none() && !is_structured_json(&bytes) {
+        return Ok(None);
+    }
+    let text_len = json_without_nul.map_or(bytes.len(), <[u8]>::len);
+    Ok(Some(ExpandedPayload {
+        codec,
+        bytes,
+        text_len,
+    }))
+}
+
+/// Expand one payload on a blocking export worker using the Value detection
+/// rules and per-codec limits. The result is complete, including non-text bytes.
+pub fn expand_for_export(
+    payload: &[u8],
+    mode: Compression,
+) -> Result<Option<(Codec, Vec<u8>)>, CompressionError> {
+    let expanded = expand(payload, mode, MANUAL_OUTPUT, true).map_err(|(_, error)| error)?;
+    Ok(expanded.map(|mut value| {
+        value.bytes.truncate(value.text_len);
+        (value.codec, value.bytes)
+    }))
+}
+
+/// Synchronous bounded transform for callers that already own a blocking lane.
+pub fn preview_value(
     payload: &[u8],
     format: Format,
     mode: Compression,
     limits: Limits,
+    max_expanded: usize,
 ) -> Result<ValuePreview, DecodeError> {
     check_input(payload, limits)?;
-    let mut decoded = None;
-    let mut source = ValueSource::Original;
-    let mut fallback = None;
-    if let Attempt::Decode { codec, cap, probe } = attempt(payload, mode)
-        && (!probe || !is_text(payload))
-    {
-        match (codec.spec().decode)(payload, cap) {
-            Ok(bytes) => {
-                // Some publishers compress a C string with its final NUL. Only
-                // remove one byte, and only when it leaves a complete JSON value.
-                let normalized = if probe || matches!(format, Format::Utf8 | Format::Json) {
-                    bytes
-                        .strip_suffix(&[0])
-                        .filter(|text| is_structured_json(text))
-                } else {
-                    None
-                };
-                if !probe || normalized.is_some() || is_structured_json(&bytes) {
-                    let length = normalized.map_or(bytes.len(), <[u8]>::len);
-                    source = ValueSource::Decompressed {
-                        codec,
-                        bytes: bytes.len(),
-                    };
-                    decoded = Some((bytes, length));
-                }
-            }
-            Err(error) if !probe => {
-                fallback = Some(ValueFallback::Compression { codec, error });
-            }
-            Err(_) => {} // A signatureless probe is not evidence of compression.
-        }
-    }
+    let text_output = matches!(format, Format::Utf8 | Format::Json);
+    let (decoded, mut fallback) = match expand(payload, mode, max_expanded, text_output) {
+        Ok(decoded) => (decoded, None),
+        Err((codec, error)) => (None, Some(ValueFallback::Compression { codec, error })),
+    };
+    let source =
+        decoded
+            .as_ref()
+            .map_or(ValueSource::Original, |value| ValueSource::Decompressed {
+                codec: value.codec,
+                bytes: value.bytes.len(),
+            });
     let mut effective = format;
     let data = match &decoded {
-        Some((bytes, len)) if matches!(format, Format::Utf8 | Format::Json) => &bytes[..*len],
-        Some((bytes, _)) => bytes,
+        Some(value) if text_output => &value.bytes[..value.text_len],
+        Some(value) => &value.bytes,
         None => payload,
     };
     if fallback.is_some() {
@@ -304,7 +392,11 @@ fn lz4_block(input: &[u8], cap: usize) -> Result<Vec<u8>, CompressionError> {
 }
 
 fn output_limit(cap: usize) -> CompressionError {
-    CompressionError::OutputLimit { mib: cap / MIB }
+    if cap.is_multiple_of(MIB) {
+        CompressionError::OutputLimit { mib: cap / MIB }
+    } else {
+        CompressionError::OutputByteLimit { bytes: cap }
+    }
 }
 
 fn lz4_frame(input: &[u8], cap: usize) -> Result<Vec<u8>, CompressionError> {
@@ -313,10 +405,78 @@ fn lz4_frame(input: &[u8], cap: usize) -> Result<Vec<u8>, CompressionError> {
     check_frame_end(input, cap)?;
     let mut decoder = FrameDecoder::new(input);
     let mut output = Vec::new();
+    read_bounded(&mut decoder, &mut output, cap)?;
+    if !decoder.get_ref().is_empty() {
+        return Err(CompressionError::Invalid);
+    }
+    Ok(output)
+}
+
+fn gzip(input: &[u8], cap: usize) -> Result<Vec<u8>, CompressionError> {
+    // One MQTT payload may contain multiple gzip members. Read through EOF to
+    // validate every member's trailer, even when the output fits exactly.
+    let mut output = Vec::new();
+    read_bounded(&mut MultiGzDecoder::new(input), &mut output, cap)?;
+    Ok(output)
+}
+
+fn zstd(mut input: &[u8], cap: usize) -> Result<Vec<u8>, CompressionError> {
+    let mut output = Vec::new();
+    loop {
+        // Accept concatenated standard frames, but never treat arbitrary trailing
+        // data or skippable frames as a successful decode.
+        if !input.starts_with(ZSTD_MAGIC) {
+            return Err(CompressionError::Invalid);
+        }
+        let descriptor = *input
+            .get(ZSTD_MAGIC.len())
+            .ok_or(CompressionError::Invalid)?;
+        if descriptor & 0x08 != 0 {
+            return Err(CompressionError::Invalid); // Reserved bit in the frame header.
+        }
+        let mut decoder = StreamingDecoder::new_with_max_window_size(input, ZSTD_WINDOW as u64)
+            .map_err(|error| match error {
+                FrameDecoderError::DictNotProvided { .. } => CompressionError::DictionaryRequired,
+                FrameDecoderError::WindowSizeTooBig { .. } => CompressionError::WindowLimit {
+                    mib: ZSTD_WINDOW / MIB,
+                },
+                _ => CompressionError::Invalid,
+            })?;
+        let before = output.len();
+        let declared = decoder.decoder.content_size();
+        if declared > (cap - before) as u64 {
+            return Err(output_limit(cap));
+        }
+        read_bounded(&mut decoder, &mut output, cap)?;
+        // ruzstd reports these values; the streaming Read API does not compare them.
+        // A single-segment flag or a nonzero size flag means the size is present.
+        let has_size = descriptor & 0xe0 != 0;
+        if (has_size && declared != (output.len() - before) as u64)
+            || decoder
+                .decoder
+                .get_checksum_from_data()
+                .is_some_and(|expected| decoder.decoder.get_calculated_checksum() != Some(expected))
+        {
+            return Err(CompressionError::Invalid);
+        }
+        input = decoder.into_inner();
+        if input.is_empty() {
+            return Ok(output);
+        }
+    }
+}
+
+fn read_bounded(
+    decoder: &mut impl std::io::Read,
+    output: &mut Vec<u8>,
+    cap: usize,
+) -> Result<(), CompressionError> {
     let mut chunk = [0; 32 * KIB];
     loop {
+        // Allow one byte beyond the cap to distinguish exact fit from overflow.
+        let size = chunk.len().min((cap - output.len()).saturating_add(1));
         let count = decoder
-            .read(&mut chunk)
+            .read(&mut chunk[..size])
             .map_err(|_| CompressionError::Invalid)?;
         if count == 0 {
             break;
@@ -332,10 +492,7 @@ fn lz4_frame(input: &[u8], cap: usize) -> Result<Vec<u8>, CompressionError> {
         }
         output.extend_from_slice(&chunk[..count]);
     }
-    if !decoder.get_ref().is_empty() {
-        return Err(CompressionError::Invalid);
-    }
-    Ok(output)
+    Ok(())
 }
 
 fn check_frame_end(input: &[u8], cap: usize) -> Result<(), CompressionError> {
@@ -398,6 +555,15 @@ mod tests {
     use crate::{Content, DecoderPool};
     use std::io::Write as _;
 
+    fn preview_value(
+        payload: &[u8],
+        format: Format,
+        mode: Compression,
+        limits: Limits,
+    ) -> Result<ValuePreview, DecodeError> {
+        super::preview_value(payload, format, mode, limits, usize::MAX)
+    }
+
     const LIMITS: Limits = Limits {
         max_input_bytes: 16 * MIB,
         max_output_bytes: MIB,
@@ -407,6 +573,157 @@ mod tests {
         let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
         encoder.write_all(data).unwrap();
         encoder.finish().unwrap()
+    }
+
+    fn encode_gzip(data: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::GzBuilder::new()
+            .filename("fixture.json")
+            .write(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn encode_zstd(data: &[u8]) -> Vec<u8> {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        compress_to_vec(data, CompressionLevel::Fastest)
+    }
+
+    #[test]
+    fn gzip_and_zstd_detect_mixed_formats_and_keep_original_bytes_on_failure() {
+        let text = b"{\"reading\":22}";
+        for (wire, codec, second) in [
+            (encode_gzip(text), Codec::Gzip, encode_gzip(b"\n")),
+            (encode_zstd(text), Codec::Zstd, encode_zstd(b"\n")),
+        ] {
+            let expected = Some((codec, text.to_vec()));
+            assert_eq!(
+                expand_for_export(&wire, Compression::Auto).unwrap(),
+                expected
+            );
+            assert_eq!(
+                expand_for_export(&wire, Compression::Codec(codec)).unwrap(),
+                expected
+            );
+            assert_eq!(
+                expand_for_export(&wire, Compression::Original).unwrap(),
+                None
+            );
+            let value = preview_value(&wire, Format::Json, Compression::Auto, LIMITS).unwrap();
+            assert_eq!(
+                value.source,
+                ValueSource::Decompressed {
+                    codec,
+                    bytes: text.len()
+                }
+            );
+            assert_eq!(
+                value.preview.content,
+                Content::Text("{\n  \"reading\": 22\n}".into())
+            );
+            assert!(value.fallback.is_none());
+            assert_eq!(
+                expand_for_export(&[wire.as_slice(), &second].concat(), Compression::Auto).unwrap(),
+                Some((codec, [text.as_slice(), b"\n"].concat()))
+            );
+            for invalid in [
+                &wire[..wire.len() - 1],
+                &[wire.as_slice(), b"garbage"].concat(),
+            ] {
+                let value =
+                    preview_value(invalid, Format::Utf8, Compression::Auto, LIMITS).unwrap();
+                assert_eq!(value.source, ValueSource::Original);
+                assert_eq!(value.format, Format::Hex);
+                assert_eq!(
+                    value.fallback,
+                    Some(ValueFallback::Compression {
+                        codec,
+                        error: CompressionError::Invalid
+                    })
+                );
+            }
+        }
+        let gz = encode_gzip(text);
+        assert_eq!(
+            expand_for_export(&gz, Compression::Codec(Codec::Zstd)),
+            Err(CompressionError::Invalid)
+        );
+    }
+
+    #[test]
+    fn validates_gzip_trailer_and_zstd_checksum_size_and_window() {
+        let mut gzip = encode_gzip(b"hello");
+        let crc = gzip.len() - 8;
+        gzip[crc] ^= 1;
+        assert_eq!(
+            expand_for_export(&gzip, Compression::Auto),
+            Err(CompressionError::Invalid)
+        );
+
+        // A standard single-segment raw block for "a", with an XXH64 checksum.
+        let mut zstd = b"\x28\xb5\x2f\xfd\x24\x01\x09\x00\x00a\x5b\x6e\x8c\xa9".to_vec();
+        assert_eq!(
+            expand_for_export(&zstd, Compression::Auto).unwrap(),
+            Some((Codec::Zstd, b"a".to_vec()))
+        );
+        zstd[13] ^= 1;
+        assert_eq!(
+            expand_for_export(&zstd, Compression::Auto),
+            Err(CompressionError::Invalid)
+        );
+        let wrong_size = b"\x28\xb5\x2f\xfd\x20\x02\x09\x00\x00a";
+        assert_eq!(
+            expand_for_export(wrong_size, Compression::Auto),
+            Err(CompressionError::Invalid)
+        );
+        let dict = b"\x28\xb5\x2f\xfd\x21\x07\x01\x09\x00\x00a";
+        assert_eq!(
+            expand_for_export(dict, Compression::Auto),
+            Err(CompressionError::DictionaryRequired)
+        );
+        let large_window = b"\x28\xb5\x2f\xfd\x00\x78\x09\x00\x00a";
+        assert_eq!(
+            expand_for_export(large_window, Compression::Auto),
+            Err(CompressionError::WindowLimit { mib: 16 })
+        );
+    }
+
+    #[test]
+    fn gzip_and_zstd_expansion_limits_apply_to_all_members_and_frames() {
+        const CAP: usize = 4096;
+        let text = vec![b'x'; CAP];
+        let codecs = [
+            (Codec::Gzip, encode_gzip as fn(&[u8]) -> Vec<u8>),
+            (Codec::Zstd, encode_zstd),
+        ];
+        for (codec, encode) in codecs {
+            let mode = Compression::Codec(codec);
+            let exact = encode(&text);
+            let preview =
+                |wire: &[u8]| super::preview_value(wire, Format::Utf8, mode, LIMITS, CAP).unwrap();
+            assert_eq!(
+                preview(&exact).source,
+                ValueSource::Decompressed { codec, bytes: CAP }
+            );
+            let two = [exact, encode(b"x")].concat();
+            assert_eq!(
+                preview(&two).fallback,
+                Some(ValueFallback::Compression {
+                    codec,
+                    error: output_limit(CAP)
+                })
+            );
+
+            let large = vec![b'x'; AUTO_FRAME_OUTPUT + 1];
+            let wire = encode(&large);
+            assert_eq!(
+                expand_for_export(&wire, Compression::Auto),
+                Err(output_limit(AUTO_FRAME_OUTPUT))
+            );
+            assert_eq!(
+                expand_for_export(&wire, mode).unwrap(),
+                Some((codec, large))
+            );
+        }
     }
 
     #[test]
@@ -503,6 +820,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chart_sized_expansion_rejects_oversized_blocks_and_frames() {
+        let cap = 4 * KIB;
+        let pool = DecoderPool::new(1, 16 * MIB as u32).unwrap();
+        let limits = Limits {
+            max_input_bytes: cap,
+            max_output_bytes: cap,
+        };
+        for size in [cap, cap + 1] {
+            let text = vec![b'x'; size];
+            for (wire, codec) in [
+                (block::compress(&text), Codec::Lz4Block),
+                (encode_frame(&text), Codec::Lz4Frame),
+            ] {
+                assert!(wire.len() < cap);
+                let preview = pool
+                    .preview_bounded_value(
+                        wire.into(),
+                        Format::Utf8,
+                        Compression::Codec(codec),
+                        limits,
+                        cap,
+                    )
+                    .await
+                    .unwrap();
+                if size == cap {
+                    assert!(!preview.preview.truncated);
+                    assert_eq!(preview.preview.total_input_bytes, cap);
+                    assert_eq!(
+                        preview.source,
+                        ValueSource::Decompressed { codec, bytes: cap }
+                    );
+                } else {
+                    assert_eq!(
+                        preview.fallback,
+                        Some(ValueFallback::Compression {
+                            codec,
+                            error: output_limit(cap)
+                        })
+                    );
+                    assert_eq!(preview.source, ValueSource::Original);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn manual_expansion_exceeds_auto_and_preview_budgets_but_stops_at_hard_limit() {
         let bytes = vec![b'x'; AUTO_FRAME_OUTPUT + 1];
         let frame = bytes::Bytes::from(encode_frame(&bytes));
@@ -536,9 +899,18 @@ mod tests {
         );
         assert!(manual.preview.truncated);
         assert!(matches!(manual.preview.content, Content::Text(text) if text.len() == MIB));
+        let frame = encode_frame(&bytes);
+        assert_eq!(
+            expand_for_export(&frame, Compression::Auto),
+            Err(output_limit(AUTO_FRAME_OUTPUT))
+        );
+        assert_eq!(
+            expand_for_export(&frame, Compression::Codec(Codec::Lz4Frame)).unwrap(),
+            Some((Codec::Lz4Frame, bytes))
+        );
         let oversized = block::compress(&vec![b'x'; MANUAL_OUTPUT + 1]);
         assert_eq!(
-            lz4_block(&oversized, MANUAL_OUTPUT),
+            expand_for_export(&oversized, Compression::Codec(Codec::Lz4Block)),
             Err(output_limit(MANUAL_OUTPUT))
         );
     }

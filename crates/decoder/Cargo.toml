@@ -6,7 +6,10 @@ edition.workspace = true
 [dependencies]
 base64 = "0.22.1"
 bytes.workspace = true
+flate2 = "=1.1.11"
 lz4_flex = "=0.14.2"
+ruzstd = "=0.9.1"
+serde.workspace = true
 serde-transcode = "1.1.1"
 serde_json.workspace = true
 thiserror.workspace = true

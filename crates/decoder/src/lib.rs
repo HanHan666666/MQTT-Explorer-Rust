@@ -7,6 +7,7 @@
 mod compression;
 pub use compression::{
     Codec, Compression, CompressionError, ValueFallback, ValuePreview, ValueSource, codecs,
+    expand_for_export, preview_value as preview_bounded_value,
 };
 
 use std::{
@@ -239,9 +240,22 @@ impl DecoderPool {
         compression: Compression,
         limits: Limits,
     ) -> Result<ValuePreview, DecodeError> {
-        let reserve = compression::reserve(&payload, format, compression, limits)?;
+        self.preview_bounded_value(payload, format, compression, limits, usize::MAX)
+            .await
+    }
+
+    /// Apply a caller's tighter expansion ceiling before allocating or decoding.
+    pub async fn preview_bounded_value(
+        &self,
+        payload: bytes::Bytes,
+        format: Format,
+        compression: Compression,
+        limits: Limits,
+        max_expanded: usize,
+    ) -> Result<ValuePreview, DecodeError> {
+        let reserve = compression::reserve(&payload, format, compression, limits, max_expanded)?;
         self.run(reserve, move || {
-            compression::preview_value(&payload, format, compression, limits)
+            compression::preview_value(&payload, format, compression, limits, max_expanded)
         })
         .await?
     }
