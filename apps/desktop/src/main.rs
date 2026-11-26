@@ -1,3 +1,10 @@
+// Let Windows launch the release app without allocating a console first.
+// Development builds and explicit console builds keep terminal diagnostics.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions), not(feature = "console")),
+    windows_subsystem = "windows"
+)]
+
 mod instance;
 use app_core::CoreHandle;
 use gpui_kit::{

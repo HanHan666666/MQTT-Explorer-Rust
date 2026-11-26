@@ -1,6 +1,7 @@
 /target/
 /local-data/
 /dist/
+/apps/desktop/resources/app.ico
 *.db
 *.db-shm
 *.db-wal

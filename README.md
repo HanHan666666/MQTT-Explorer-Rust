@@ -27,6 +27,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Dependency versions are pinned through `Cargo.lock`. History is stored locally in plaintext. Credentials use the operating system credential service; native keychain behavior still needs platform validation. Archive quota is a soft physical-disk target, and the configured memory budgets do not limit total process RSS. See [application core](docs/core/app-core.md) and [configuration](docs/core/config.md) for details.
 
+On Windows, standard release builds launch without a console. Development builds keep the console, and `cargo run --locked -p desktop --release --features console` keeps it in an optimized build for troubleshooting. See the [Windows packaging guide](packaging/windows/README.md) for release verification.
+
+To customize the executable and window icon for a local Windows build, place an authorized `.ico` at `apps/desktop/resources/app.ico` before building. This file is ignored by Git. Without it the build uses the Windows default icon. The Windows SDK resource compiler embeds the file; `embed-resource`, already pinned for GPUI, runs it during the build. No runtime files or dependencies are added.
+
 The [controlled MQTT fixture](scripts/mqtt-fixture/README.md) provides local broker and proxy endpoints for opt-in transport and application-core probes. See the [MQTT spike report](docs/spikes/mqtt.md) and [session notes](docs/core/sessions.md) for commands, observed results and limitations. Keep generated private keys in local data, outside version control.
 
 ## Project documentation
