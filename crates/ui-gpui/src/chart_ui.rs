@@ -240,6 +240,35 @@ fn short_value(value: f64) -> String {
     unreachable!("the unscaled branch handles all remaining finite values")
 }
 
+/// Increase precision only when compact labels would hide distinct ticks.
+fn axis_labels(ticks: &[f64]) -> Vec<String> {
+    let distinct = |labels: &[String]| labels.windows(2).all(|pair| pair[0] != pair[1]);
+    let compact: Vec<_> = ticks.iter().map(|&value| short_value(value)).collect();
+    if distinct(&compact) {
+        return compact;
+    }
+    for precision in 4..=15 {
+        let labels: Vec<_> = ticks
+            .iter()
+            .map(|&value| {
+                let (scale, suffix) = [(1e12, "t"), (1e9, "b"), (1e6, "m"), (1e3, "k"), (1.0, "")]
+                    .into_iter()
+                    .find(|(scale, suffix)| value.abs() >= *scale || suffix.is_empty())
+                    .unwrap_or((1.0, ""));
+                let decimal = format!("{:.*}", precision, value / scale);
+                format!(
+                    "{}{suffix}",
+                    decimal.trim_end_matches('0').trim_end_matches('.')
+                )
+            })
+            .collect();
+        if distinct(&labels) {
+            return labels;
+        }
+    }
+    ticks.iter().map(f64::to_string).collect()
+}
+
 struct Plot {
     start: SystemTime,
     end: SystemTime,
@@ -335,8 +364,15 @@ impl Plot {
     }
 }
 
-fn plot_frame(bounds: Bounds<Pixels>, miniature: bool, cx: &App) -> Bounds<Pixels> {
-    let left = ui_px(if miniature { 44. } else { 45. }, cx).min(bounds.size.width * 0.40);
+fn plot_frame(
+    bounds: Bounds<Pixels>,
+    miniature: bool,
+    label_width: Pixels,
+    cx: &App,
+) -> Bounds<Pixels> {
+    let left = ui_px(if miniature { 44. } else { 45. }, cx)
+        .max(label_width + ui_px(9., cx))
+        .min(bounds.size.width * 0.40);
     let right = ui_px(11., cx);
     let top = ui_px(10., cx);
     let bottom = ui_px(if miniature { 10. } else { 17. }, cx);
@@ -420,9 +456,10 @@ fn paint_plot(
             .shape_line(text.into(), font_size, &[run], None)
     };
     let ticks = value_ticks(plot.min, plot.max);
+    let labels = axis_labels(&ticks);
     let mut previous_y: Option<Pixels> = None;
     let mut previous_label = String::new();
-    for value in ticks {
+    for (value, text) in ticks.into_iter().zip(labels) {
         let y = project((
             0.0,
             value_fraction(value, plot.min, plot.max).clamp(0.0, 1.0) as f32,
@@ -436,9 +473,7 @@ fn paint_plot(
             rect(left - ui_px(4., cx), y, plot_width + ui_px(4., cx), stroke),
             grid,
         ));
-        let text = short_value(value);
-        // The compact formatter can merge nearby large values. Keep the grid,
-        // but do not print the same rounded label at two different heights.
+        // Keep the grid even if two values cannot be represented distinctly.
         if text == previous_label {
             continue;
         }
@@ -536,9 +571,26 @@ fn plot_canvas(
     cx: &App,
 ) -> impl IntoElement {
     let line = series_color(options, cx);
+    let labels = axis_labels(&value_ticks(plot.min, plot.max));
     canvas(
-        move |bounds, _, cx| {
-            let frame = plot_frame(bounds, miniature, cx);
+        move |bounds, window, cx| {
+            let font = font(cx.theme().font_family.clone());
+            let font_size = ui_px(10., cx);
+            let label_width = labels
+                .iter()
+                .map(|text| {
+                    let run = TextRun {
+                        len: text.len(),
+                        font: font.clone(),
+                        ..Default::default()
+                    };
+                    window
+                        .text_system()
+                        .shape_line(text.clone().into(), font_size, &[run], None)
+                        .width()
+                })
+                .fold(px(0.), Pixels::max);
+            let frame = plot_frame(bounds, miniature, label_width, cx);
             if let Some(measured) = measured {
                 measured.set(Some(frame));
             }
@@ -727,8 +779,8 @@ pub fn render_chart<V: ChartInteraction>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ChartOptions, ChartPoint, MessageId, Plot, SystemTime, monotone_controls, nearest_index,
-        short_value, value_ticks,
+        ChartOptions, ChartPoint, MessageId, Plot, SystemTime, axis_labels, monotone_controls,
+        nearest_index, short_value, value_ticks,
     };
 
     #[test]
@@ -755,6 +807,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plot.positions, [(0.25, -0.5), (0.5, 0.5), (1.0, 1.75)]);
+    }
+
+    #[test]
+    fn close_large_ticks_keep_distinct_labels_without_changing_compact_labels() {
+        assert_eq!(
+            axis_labels(&[1250.0, 1260.0, 1270.0, 1280.0, 1290.0, 1300.0]),
+            ["1.25k", "1.26k", "1.27k", "1.28k", "1.29k", "1.3k"]
+        );
+        assert_eq!(
+            axis_labels(&[1250.1, 1250.2, 1250.3]),
+            ["1.2501k", "1.2502k", "1.2503k"]
+        );
     }
 
     #[test]
