@@ -89,6 +89,13 @@ fn message_previews_are_bounded_ordered_and_respect_retention() {
     assert_eq!(rows[1], None);
     assert_eq!(rows[2].as_ref().unwrap().prefix, [0, 255, 1]);
     assert_eq!(rows[3].as_ref().unwrap().prefix, "é".as_bytes());
+    let ids = [latest.meta.id, missing];
+    let inputs = repo.preview_inputs(&ids, 4096).unwrap();
+    assert_eq!(inputs[0].as_ref().unwrap().prefix, latest.payload.as_ref());
+    assert_eq!(inputs[1], None);
+    let below = repo.preview_inputs(&ids, 4095).unwrap();
+    assert_eq!(below[0].as_ref().unwrap().prefix, newest.prefix);
+    assert!(repo.preview_inputs(&ids, 16 * 1024 + 1).is_err());
     assert!(repo.message_previews(&vec![missing; 501]).is_err());
     repo.prune(RetentionPolicy {
         max_messages: Some(1),
@@ -196,6 +203,27 @@ fn mixed_profiles_and_topics_are_counted_and_preserve_binary_payloads() {
     assert_eq!(r.topic_count(second, &shared).unwrap(), 2);
     assert_eq!(r.topic_count(first, &other).unwrap(), 1);
     assert_eq!(r.topic_count(second, &other).unwrap(), 1);
+    let page = r
+        .query_page(first, &shared, TopicId(999), None, 10)
+        .unwrap();
+    assert_eq!(page.messages.len(), 3);
+    assert!(
+        page.messages
+            .iter()
+            .all(|m| m.meta.connection_id == first && m.meta.topic_id == TopicId(999))
+    );
+    assert!(
+        r.query_page(
+            second,
+            &TopicName::new("absent").unwrap(),
+            TopicId(999),
+            None,
+            10
+        )
+        .unwrap()
+        .messages
+        .is_empty()
+    );
     assert_eq!(r.logical_bytes().unwrap(), 13);
     let connection = rusqlite::Connection::open(&db.0).unwrap();
     let profiles: i64 = connection
@@ -417,6 +445,45 @@ fn retention_tombstones_and_clear_are_observable() {
     r.clear_connection(conn).unwrap();
     assert_eq!(r.payload(first.meta.id).unwrap(), PayloadLookup::Unknown);
     assert_eq!(r.payload(second.meta.id).unwrap(), PayloadLookup::Unknown);
+}
+
+#[test]
+fn bulk_clear_keeps_aggregate_maintenance_for_new_messages() {
+    let db = Db::new();
+    let connection = ConnectionId::new();
+    let old = record(connection, MessageId::new(), Bytes::from_static(b"old"));
+    let new = record(connection, MessageId::new(), Bytes::from_static(b"\0\xff"));
+    let mut archive = Repository::open(&db.0).unwrap();
+    archive.append_batch(std::slice::from_ref(&old)).unwrap();
+    archive.clear_all().unwrap();
+    // The existing writer must pick up the restored trigger after the clear.
+    archive.append_batch(std::slice::from_ref(&new)).unwrap();
+    assert_eq!(archive.topic_count(connection, &new.topic).unwrap(), 1);
+    drop(archive);
+
+    let mut archive = Repository::open(&db.0).unwrap();
+    assert_eq!(
+        archive.payload(old.meta.id).unwrap(),
+        PayloadLookup::Unknown
+    );
+    assert_eq!(
+        archive.payload(new.meta.id).unwrap(),
+        PayloadLookup::Present(new.payload)
+    );
+    archive
+        .prune(RetentionPolicy {
+            max_logical_bytes: None,
+            max_messages: Some(0),
+            before: None,
+            max_tombstones: 10,
+        })
+        .unwrap();
+    let aggregate = archive
+        .topic_aggregates(connection, None, 1)
+        .unwrap()
+        .remove(0);
+    assert_eq!(aggregate.count, 0);
+    assert_eq!(aggregate.latest, None);
 }
 #[test]
 fn sixteen_mib_single_record_is_lossless_and_large_batch_rejected() {

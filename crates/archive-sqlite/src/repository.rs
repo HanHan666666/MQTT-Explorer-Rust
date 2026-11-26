@@ -17,6 +17,22 @@ const SINGLE_BYTES: usize = 16 * 1024 * 1024;
 const BATCH_ROWS: usize = 500;
 const PREVIEW_BYTES: usize = 129;
 
+// Resolve the archive's topic ID first. A join on topic name alone lets SQLite
+// scan the entire profile and sort it, even when the caller only wants two rows.
+const TOPIC_PAGE_SQL: &str =
+    "SELECT m.id,m.received_at_ns,m.qos,m.retain,m.dup,m.payload_len,m.properties_json
+    FROM archived_messages m
+    WHERE m.profile_id=?1 AND m.topic_id=(SELECT id FROM topics WHERE profile_id=?1 AND topic=?2)";
+const TOPIC_PAGE_ORDER: &str = " ORDER BY m.received_at_ns DESC,m.id DESC LIMIT ?3";
+const TOPIC_PAGE_CURSOR: &str = " AND (m.received_at_ns,m.id) < (?4,?5)";
+
+const CREATE_AGGREGATE_DELETE_TRIGGER: &str = "CREATE TRIGGER archived_aggregate_delete AFTER DELETE ON archived_messages BEGIN
+    UPDATE topics SET message_count=message_count-1,
+        latest_at_ns=CASE WHEN latest_id=OLD.id THEN (SELECT received_at_ns FROM archived_messages WHERE profile_id=OLD.profile_id AND topic_id=OLD.topic_id ORDER BY received_at_ns DESC,id DESC LIMIT 1) ELSE latest_at_ns END,
+        latest_id=CASE WHEN latest_id=OLD.id THEN (SELECT id FROM archived_messages WHERE profile_id=OLD.profile_id AND topic_id=OLD.topic_id ORDER BY received_at_ns DESC,id DESC LIMIT 1) ELSE latest_id END
+    WHERE id=OLD.topic_id AND profile_id=OLD.profile_id;
+END;";
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error(transparent)]
@@ -145,6 +161,9 @@ impl Repository {
             return Err(Error::InvalidData("WAL unavailable"));
         }
         connection.pragma_update(None, "synchronous", "NORMAL")?;
+        // Reuse index pages across archive batches. This is a per-connection
+        // target, and SQLite allocates pages as needed rather than up front.
+        connection.pragma_update(None, "cache_size", -65_536)?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > 2 {
             return Err(Error::SchemaVersion(version));
@@ -176,14 +195,9 @@ impl Repository {
                         latest_id=CASE WHEN latest_at_ns IS NULL OR NEW.received_at_ns > latest_at_ns OR (NEW.received_at_ns = latest_at_ns AND NEW.id > latest_id) THEN NEW.id ELSE latest_id END,
                         latest_at_ns=CASE WHEN latest_at_ns IS NULL OR NEW.received_at_ns > latest_at_ns THEN NEW.received_at_ns ELSE latest_at_ns END
                     WHERE id=NEW.topic_id AND profile_id=NEW.profile_id;
-                END;
-                CREATE TRIGGER archived_aggregate_delete AFTER DELETE ON archived_messages BEGIN
-                    UPDATE topics SET message_count=message_count-1,
-                        latest_at_ns=CASE WHEN latest_id=OLD.id THEN (SELECT received_at_ns FROM archived_messages WHERE profile_id=OLD.profile_id AND topic_id=OLD.topic_id ORDER BY received_at_ns DESC,id DESC LIMIT 1) ELSE latest_at_ns END,
-                        latest_id=CASE WHEN latest_id=OLD.id THEN (SELECT id FROM archived_messages WHERE profile_id=OLD.profile_id AND topic_id=OLD.topic_id ORDER BY received_at_ns DESC,id DESC LIMIT 1) ELSE latest_id END
-                    WHERE id=OLD.topic_id AND profile_id=OLD.profile_id;
-                END;
-                PRAGMA user_version=2;")?;
+                END;")?;
+            tx.execute_batch(CREATE_AGGREGATE_DELETE_TRIGGER)?;
+            tx.pragma_update(None, "user_version", 2)?;
             tx.commit()?;
         }
         Ok(Self { connection, path })
@@ -299,41 +313,41 @@ impl Repository {
         if limit == 0 || limit > 1000 {
             return Err(Error::InvalidData("page size must be 1..=1000"));
         }
-        let mut statement = self.connection.prepare("SELECT m.id,m.topic_id,m.received_at_ns,m.qos,m.retain,m.dup,m.payload_len,m.properties_json FROM archived_messages m JOIN topics t ON t.id=m.topic_id WHERE m.profile_id=?1 AND t.topic=?2 AND (?3 IS NULL OR m.received_at_ns < ?3 OR (m.received_at_ns=?3 AND m.id < ?4)) ORDER BY m.received_at_ns DESC,m.id DESC LIMIT ?5")?;
-        let rows = statement.query_map(
-            params![
-                connection.0.to_string(),
-                topic.as_str(),
-                cursor.map(|c| c.received_at_ns),
-                cursor.map(|c| c.id.0.to_string()),
-                (limit + 1) as i64
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, bool>(4)?,
-                    r.get::<_, bool>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                ))
+        let mut statement = self.connection.prepare_cached(&format!(
+            "{TOPIC_PAGE_SQL}{}{TOPIC_PAGE_ORDER}",
+            if cursor.is_some() {
+                TOPIC_PAGE_CURSOR
+            } else {
+                ""
             },
-        )?;
+        ))?;
+        let profile = connection.0.to_string();
+        let count = (limit + 1) as i64;
+        let mut rows = match cursor {
+            Some(c) => statement.query(params![
+                profile,
+                topic.as_str(),
+                count,
+                c.received_at_ns,
+                c.id.0.to_string()
+            ])?,
+            None => statement.query(params![profile, topic.as_str(), count])?,
+        };
         let mut messages = Vec::new();
-        for row in rows {
-            let (id, _persistent_topic_id, ns, quality, retain, duplicate, len, properties) = row?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let len: i64 = row.get(5)?;
+            let properties: Option<String> = row.get(6)?;
             messages.push(ArchivedMessage {
                 topic: topic.clone(),
                 meta: MessageMeta {
                     id: MessageId(Uuid::parse_str(&id)?),
                     connection_id: connection,
                     topic_id: runtime_topic_id,
-                    received_at: time(ns)?,
-                    qos: parse_qos(quality)?,
-                    retain,
-                    duplicate,
+                    received_at: time(row.get(1)?)?,
+                    qos: parse_qos(row.get(2)?)?,
+                    retain: row.get(3)?,
+                    duplicate: row.get(4)?,
                     payload_len: u64::try_from(len)
                         .map_err(|_| Error::InvalidData("payload length"))?,
                     properties: properties
@@ -463,8 +477,23 @@ impl Repository {
     /// Looks up at most 500 messages, preserving input order. Each lookup uses
     /// the primary key and returns only the first 129 payload bytes.
     pub fn message_previews(&self, ids: &[MessageId]) -> Result<Vec<Option<TopicPreview>>, Error> {
+        self.preview_inputs(ids, PREVIEW_BYTES)
+    }
+
+    /// Read small messages whole for decoding. Larger BLOBs still return only
+    /// the ordinary prefix, without materializing the full payload in SQLite.
+    pub fn preview_inputs(
+        &self,
+        ids: &[MessageId],
+        whole_payload_limit: usize,
+    ) -> Result<Vec<Option<TopicPreview>>, Error> {
         if ids.len() > 500 {
             return Err(Error::InvalidData("preview batch exceeds 500 messages"));
+        }
+        if !(PREVIEW_BYTES..=16 * 1024).contains(&whole_payload_limit) {
+            return Err(Error::InvalidData(
+                "preview read limit outside supported range",
+            ));
         }
         // The CASE expression only touches the payload column for short values.
         // Using substr on a large BLOB would still materialize it inside SQLite;
@@ -477,7 +506,8 @@ impl Repository {
         for id in ids {
             // Keep the row cursor open until the prefix is read so the rowid
             // and BLOB come from the same SQLite read snapshot.
-            let mut rows = statement.query(params![id.0.to_string(), PREVIEW_BYTES as i64])?;
+            let mut rows =
+                statement.query(params![id.0.to_string(), whole_payload_limit as i64])?;
             let Some(row) = rows.next()? else {
                 result.push(None);
                 continue;
@@ -485,7 +515,7 @@ impl Repository {
             let len: i64 = row.get(2)?;
             let payload_len =
                 u64::try_from(len).map_err(|_| Error::InvalidData("payload length"))?;
-            let prefix = if payload_len > PREVIEW_BYTES as u64 {
+            let prefix = if payload_len > whole_payload_limit as u64 {
                 let mut prefix = vec![0; PREVIEW_BYTES];
                 self.connection
                     .blob_open(MAIN_DB, c"archived_messages", c"payload", row.get(0)?, true)?
@@ -635,9 +665,27 @@ impl Repository {
     /// Clear the entire local archive in one transaction. These profile rows
     /// own archived topics and messages; connection settings are stored separately.
     pub fn clear_all(&mut self) -> Result<(), Error> {
-        let tx = self.connection.transaction()?;
-        tx.execute("DELETE FROM tombstones", [])?;
-        tx.execute("DELETE FROM profiles", [])?;
+        // SQLite can clear whole table/index trees instead of deleting records
+        // individually when neither foreign keys nor triggers require per-row
+        // work. Turn off foreign keys only on this short-lived connection:
+        // the ordinary archive writer retains its constraint settings even
+        // if opening, deleting or committing fails.
+        let mut clear =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        clear.pragma_update(None, "foreign_keys", false)?;
+        clear.pragma_update(None, "synchronous", "NORMAL")?;
+        let tx = clear.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Aggregates are being cleared too. Recreate the aggregate trigger in
+        // this transaction so rollback preserves both the archive and its schema.
+        // Delete children before parents; all four tables belong to this archive.
+        tx.execute_batch(
+            "DROP TRIGGER archived_aggregate_delete;
+            DELETE FROM tombstones;
+            DELETE FROM archived_messages;
+            DELETE FROM topics;
+            DELETE FROM profiles;",
+        )?;
+        tx.execute_batch(CREATE_AGGREGATE_DELETE_TRIGGER)?;
         tx.commit()?;
         Ok(())
     }

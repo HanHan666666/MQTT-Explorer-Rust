@@ -7,6 +7,8 @@
 use bytes::Bytes;
 use domain::{ConnectionId, MessageId, MessageMeta, PayloadState, TopicId, UnavailableReason};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
+use std::time::SystemTime;
 use thiserror::Error;
 
 /// Byte limits apply to logical payload length, not total process RSS.
@@ -86,11 +88,17 @@ struct ActiveBatch {
     sequences: Vec<u64>,
 }
 
+type TopicKey = (ConnectionId, TopicId);
+type PendingKey = (SystemTime, MessageId, u64);
+
 pub struct HotStore {
     policy: StoragePolicy,
     entries: BTreeMap<u64, Entry>,
     // Includes pending entries until their archive transaction is committed.
     unarchived: BTreeSet<u64>,
+    // History needs timestamp order even if the wall clock moves backwards.
+    // Keep sequence order separately for oldest-insertion-first archive writes.
+    pending_by_topic: HashMap<TopicKey, BTreeSet<PendingKey>>,
     ids: HashMap<MessageId, u64>,
     next_sequence: u64,
     next_batch: u64,
@@ -116,6 +124,7 @@ impl HotStore {
             policy,
             entries: BTreeMap::new(),
             unarchived: BTreeSet::new(),
+            pending_by_topic: HashMap::new(),
             ids: HashMap::new(),
             next_sequence: 0,
             next_batch: 0,
@@ -186,6 +195,10 @@ impl HotStore {
         self.hot_bytes += payload.len();
         self.ids.insert(meta.id, sequence);
         self.unarchived.insert(sequence);
+        self.pending_by_topic
+            .entry((meta.connection_id, meta.topic_id))
+            .or_default()
+            .insert((meta.received_at, meta.id, sequence));
         self.entries.insert(
             sequence,
             Entry {
@@ -198,6 +211,22 @@ impl HotStore {
 
     /// Prepare one oldest-first batch. A large item is alone, never truncated.
     pub fn prepare_archive(&mut self) -> Result<Option<ArchiveBatch>, StoreError> {
+        self.prepare_archive_up_to(
+            self.policy.archive_batch_count,
+            self.policy.archive_batch_bytes,
+        )
+    }
+
+    /// Allows interactive callers to yield between smaller transactions. The
+    /// storage policy remains the upper bound, including for shutdown flushes.
+    pub fn prepare_archive_up_to(
+        &mut self,
+        count: usize,
+        bytes: usize,
+    ) -> Result<Option<ArchiveBatch>, StoreError> {
+        if count == 0 || bytes == 0 {
+            return Err(StoreError::InvalidPolicy);
+        }
         if self.active.is_some() {
             return Err(StoreError::BatchInFlight);
         }
@@ -207,6 +236,8 @@ impl HotStore {
             .ok_or(StoreError::SequenceExhausted)?;
         let mut records = Vec::new();
         let mut sequences = Vec::new();
+        let count_limit = count.min(self.policy.archive_batch_count);
+        let byte_limit = bytes.min(self.policy.archive_batch_bytes);
         let mut bytes = 0usize;
         for &sequence in &self.unarchived {
             let entry = self
@@ -215,10 +246,7 @@ impl HotStore {
                 .expect("unarchived entry exists");
             debug_assert_eq!(entry.meta.payload_state, PayloadState::Hot);
             let payload = entry.payload.as_ref().expect("hot payload exists");
-            if !records.is_empty()
-                && (records.len() >= self.policy.archive_batch_count
-                    || payload.len() > self.policy.archive_batch_bytes.saturating_sub(bytes))
-            {
+            if !records.is_empty() && payload.len() > byte_limit.saturating_sub(bytes) {
                 break;
             }
             bytes += payload.len();
@@ -228,9 +256,7 @@ impl HotStore {
                 payload: payload.clone(),
             });
             sequences.push(sequence);
-            if bytes >= self.policy.archive_batch_bytes
-                || records.len() >= self.policy.archive_batch_count
-            {
+            if bytes >= byte_limit || records.len() >= count_limit {
                 break;
             }
         }
@@ -256,6 +282,7 @@ impl HotStore {
             let payload = entry.payload.take().expect("pending payload exists");
             self.hot_bytes -= payload.len();
             entry.meta.payload_state = PayloadState::Archived;
+            Self::remove_pending_topic(&mut self.pending_by_topic, sequence, &entry.meta);
         }
         Ok(())
     }
@@ -354,6 +381,46 @@ impl HotStore {
             visitor(&entry.meta);
         }
     }
+    /// Visit only messages whose archive transaction has not committed yet.
+    /// History reads merge these with SQLite results, so archived entries must
+    /// not add work even if their metadata is still retained in memory.
+    pub fn visit_unarchived_metadata(&self, mut visitor: impl FnMut(&MessageMeta)) {
+        for sequence in &self.unarchived {
+            visitor(&self.entries[sequence].meta);
+        }
+    }
+
+    /// Visit a single topic's pending history in newest-first keyset order.
+    /// Both hot and pending-archive data remain visible until commit succeeds.
+    pub fn visit_unarchived_topic(
+        &self,
+        connection: ConnectionId,
+        topic: TopicId,
+        before: Option<(SystemTime, MessageId)>,
+        limit: usize,
+        mut visitor: impl FnMut(&MessageMeta),
+    ) {
+        if let Some(entries) = self.pending_by_topic.get(&(connection, topic)) {
+            let end = before.map_or(Unbounded, |(at, id)| Excluded((at, id, 0)));
+            for &(_, _, sequence) in entries.range((Unbounded, end)).rev().take(limit) {
+                visitor(&self.entries[&sequence].meta);
+            }
+        }
+    }
+
+    fn remove_pending_topic(
+        index: &mut HashMap<TopicKey, BTreeSet<PendingKey>>,
+        sequence: u64,
+        meta: &MessageMeta,
+    ) {
+        let topic = (meta.connection_id, meta.topic_id);
+        let entries = index.get_mut(&topic).expect("uncommitted topic is indexed");
+        let removed = entries.remove(&(meta.received_at, meta.id, sequence));
+        debug_assert!(removed);
+        if entries.is_empty() {
+            index.remove(&topic);
+        }
+    }
     pub fn counters(&self) -> Counters {
         self.counters
     }
@@ -412,7 +479,9 @@ impl HotStore {
             .collect();
         for seq in &sequences {
             let entry = self.entries.remove(seq).expect("selected entry");
-            self.unarchived.remove(seq);
+            if self.unarchived.remove(seq) {
+                Self::remove_pending_topic(&mut self.pending_by_topic, *seq, &entry.meta);
+            }
             self.hot_bytes -= entry.payload.as_ref().map_or(0, Bytes::len);
             self.ids.remove(&entry.meta.id);
             self.remove_cached(entry.meta.id);
@@ -531,6 +600,58 @@ mod tests {
         assert!(store.hot_payload(first.id).is_none());
         store.insert(rejected.meta, rejected.payload).unwrap();
         assert_eq!(store.metadata_len(), 2);
+    }
+
+    #[test]
+    fn pending_topic_pages_survive_write_failure_and_exclude_commits() {
+        use std::time::Duration;
+
+        let mut store = HotStore::new(StoragePolicy {
+            hot_bytes: 100,
+            metadata_count: 10,
+            ..policy()
+        })
+        .unwrap();
+        let connection = ConnectionId::new();
+        let unrelated = ConnectionId::new();
+        let topic = TopicId(1);
+        let first = meta(connection, topic, 1);
+        let mut newest = meta(connection, topic, 1);
+        newest.received_at += Duration::from_secs(2);
+        let mut middle = meta(connection, topic, 1);
+        middle.received_at += Duration::from_secs(1);
+        let other_profile = meta(unrelated, topic, 1);
+        let other_topic = meta(connection, TopicId(2), 1);
+        for item in [&first, &newest, &middle, &other_profile, &other_topic] {
+            store
+                .insert(item.clone(), Bytes::from_static(b"x"))
+                .unwrap();
+        }
+        let collect = |store: &HotStore, before, limit| {
+            let mut result = Vec::new();
+            store.visit_unarchived_topic(connection, topic, before, limit, |m| result.push(m.id));
+            result
+        };
+        assert_eq!(collect(&store, None, 2), [newest.id, middle.id]);
+        let cursor = Some((middle.received_at, middle.id));
+        assert_eq!(collect(&store, cursor, 2), [first.id]);
+
+        let batch = store.prepare_archive_up_to(1, 1).unwrap().unwrap();
+        assert_eq!(ids(&batch), [first.id]);
+        assert_eq!(collect(&store, cursor, 2), [first.id]);
+        store.fail_archive(batch.token, &[first.id]).unwrap();
+        assert_eq!(collect(&store, cursor, 2), [first.id]);
+        assert_eq!(store.hot_payload(first.id), Some(Bytes::from_static(b"x")));
+
+        let batch = store.prepare_archive_up_to(1, 1).unwrap().unwrap();
+        store.commit_archive(batch.token, &[first.id]).unwrap();
+        assert!(collect(&store, cursor, 2).is_empty());
+        assert_eq!(store.clear_connection(connection), Ok(4));
+        assert!(collect(&store, None, 2).is_empty());
+        assert_eq!(
+            store.hot_payload(other_profile.id),
+            Some(Bytes::from_static(b"x"))
+        );
     }
 
     #[test]
@@ -756,7 +877,11 @@ mod tests {
         let batch = store.prepare_archive().unwrap().unwrap();
         assert_eq!(ids(&batch), vec![next.id]);
         assert_eq!(store.unarchived_count(), 1);
+        let mut visited = Vec::new();
+        store.visit_unarchived_metadata(|meta| visited.push((meta.id, meta.payload_state.clone())));
+        assert_eq!(visited, [(next.id, PayloadState::PendingArchive)]);
         store.commit_archive(batch.token, &ids(&batch)).unwrap();
         assert!(store.unarchived.is_empty());
+        store.visit_unarchived_metadata(|_| panic!("committed metadata must not be visited"));
     }
 }

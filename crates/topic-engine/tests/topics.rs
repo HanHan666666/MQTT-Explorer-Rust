@@ -152,6 +152,34 @@ fn one_hundred_thousand_topics_remain_searchable() {
 }
 
 #[test]
+fn maximum_length_deep_path_can_be_revealed_iteratively() {
+    // The reported path repeats the same one-character segment at the MQTT
+    // UTF-8 field limit. Looking it up must retain every level.
+    let mut t = trie(100_001, 100_000, 8 * 1024 * 1024);
+    let path = "a/".repeat(32_767) + "a";
+    let leaf = record(&mut t, &path);
+    let mut view = VisibleRowIndex::new(&t);
+    assert_eq!(view.rows().len(), 1);
+    let index = view.reveal(&t, leaf).unwrap();
+    assert_eq!(index, 32_767);
+    assert_eq!(view.rows()[index].depth, 32_767);
+    assert_eq!(t.topic(leaf).as_deref(), Some(path.as_str()));
+    assert_eq!(t.find(&TopicName::new(path).unwrap()), Some(leaf));
+}
+
+#[test]
+fn repeated_leaf_labels_resolve_by_path_and_only_reveal_the_requested_branch() {
+    let mut t = trie(100, 100, 1000);
+    let living = record(&mut t, "livingroom/lamps/lamp");
+    let kitchen = record(&mut t, "kitchen/lamps/lamp");
+    let mut view = VisibleRowIndex::new(&t);
+    let index = view.reveal(&t, kitchen).unwrap();
+    assert_ne!(living, kitchen);
+    assert_eq!(view.rows()[index].id, kitchen);
+    assert!(!view.rows().iter().any(|row| row.id == living));
+}
+
+#[test]
 fn visible_index_rejects_another_trie_even_when_ids_overlap() {
     let mut a = trie(20, 20, 100);
     let mut b = trie(20, 20, 100);

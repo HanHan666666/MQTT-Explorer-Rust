@@ -496,6 +496,28 @@ impl RowOrder {
 }
 
 impl VisibleRowIndex {
+    /// Open only the selected topic's ancestors. Rebuild at most once, even
+    /// when a search result is several levels below the ordinary viewport.
+    pub fn reveal(&mut self, trie: &TopicTrie, id: TopicId) -> Result<usize, Error> {
+        if !Arc::ptr_eq(&self.owner, &trie.owner) {
+            return Err(Error::WrongTrie);
+        }
+        let mut parent = trie.node(id).ok_or(Error::UnknownTopic)?.parent;
+        let mut changed = false;
+        while let Some(branch) = parent.filter(|&branch| branch != TopicId(0)) {
+            self.auto_considered.insert(branch);
+            changed |= self.expanded.insert(branch);
+            parent = trie.node(branch).and_then(|node| node.parent);
+        }
+        if changed {
+            self.refresh(trie)?;
+        }
+        self.rows
+            .iter()
+            .position(|row| row.id == id)
+            .ok_or(Error::UnknownTopic)
+    }
+
     pub fn expand(&mut self, trie: &TopicTrie, id: TopicId) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.owner, &trie.owner) {
             return Err(Error::WrongTrie);
