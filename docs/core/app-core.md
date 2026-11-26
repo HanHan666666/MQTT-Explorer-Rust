@@ -18,6 +18,8 @@ Selected-topic history seeks directly into a per-connection/topic pending index 
 
 Physical DB/WAL/SHM quota checks use snapshots and an estimated incoming batch size. SQLite metadata, WAL and VACUUM can temporarily use additional disk; these checks are not a strict filesystem quota. Retention and maintenance can be slow. The core attempts to flush for up to five seconds between SQLite operations; the desktop's GPUI quit deadline can interrupt that wait sooner. A single blocking operation cannot be preempted and neither a successful MQTT acknowledgement nor a clean process exit establishes durability. Full production backpressure, fault recovery, accessibility and cross-platform performance remain under validation.
 
+After quota pruning, the worker checkpoints the WAL and measures the archive files again. With at least one eighth of the budget free, SQLite keeps freed pages for future inserts. Under tighter quota pressure the worker compacts the database, then rechecks the file sizes. This reduces rewrites on flash-backed data directories. See the [quota maintenance measurements](../benchmarks/2026-11-26-archive-flash-writes.md).
+
 ## JSONL and CSV payloads
 
 Each JSON object has one of two payload representations. `payload_len` always counts original wire bytes.

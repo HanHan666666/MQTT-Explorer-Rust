@@ -11,3 +11,5 @@ The [SQLite spike](../spikes/sqlite.md) has a simplified schema and measures onl
 The [integrated app-core loopback probe](core-probe.md) exercises ingestion and archive writes with a bounded local fixture. It documents the counters it can and cannot observe.
 
 The [compact memory study](2026-11-26-compact-memory.md) compares peak receiver RSS and byte-exact archive readback under constrained Linux memory, and measures an idle GPUI window separately.
+
+The [flash-write study](2026-11-26-archive-flash-writes.md) measures storage writes, file sizes and process RSS when reusing freed SQLite pages after a quota prune.

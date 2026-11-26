@@ -1648,13 +1648,7 @@ impl Worker {
                 .iter()
                 .try_fold(0u64, |n, v| n.checked_add(v.payload.len() as u64))
                 .ok_or(CoreError::Storage)?;
-            if sizes
-                .database
-                .saturating_add(sizes.wal)
-                .saturating_add(sizes.shm)
-                .saturating_add(batch_bytes)
-                > self.settings.archive_bytes
-            {
+            if sizes.total().saturating_add(batch_bytes) > self.settings.archive_bytes {
                 if self.export_slot.available_permits() == 0 {
                     return Err(CoreError::Storage);
                 }
@@ -1677,17 +1671,11 @@ impl Worker {
                 if stats.messages > 0 {
                     self.rehydrate_loaded_aggregates()?;
                 }
-                self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
-                self.archive.vacuum().map_err(|_| CoreError::Storage)?;
-                self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
-                let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
-                if sizes
-                    .database
-                    .saturating_add(sizes.wal)
-                    .saturating_add(sizes.shm)
-                    .saturating_add(batch_bytes)
-                    > self.settings.archive_bytes
-                {
+                let sizes = self
+                    .archive
+                    .reclaim_after_prune(self.settings.archive_bytes.saturating_sub(batch_bytes))
+                    .map_err(|_| CoreError::Storage)?;
+                if sizes.total().saturating_add(batch_bytes) > self.settings.archive_bytes {
                     return Err(CoreError::Storage);
                 }
             }
@@ -1740,10 +1728,7 @@ impl Worker {
     }
     fn enforce_quota(&mut self) -> Result<(), CoreError> {
         let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
-        let physical = sizes
-            .database
-            .saturating_add(sizes.wal)
-            .saturating_add(sizes.shm);
+        let physical = sizes.total();
         if physical <= self.settings.archive_bytes {
             return Ok(());
         }
@@ -1771,16 +1756,11 @@ impl Worker {
         if pruned.messages > 0 {
             self.rehydrate_loaded_aggregates()?;
         }
-        self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
-        self.archive.vacuum().map_err(|_| CoreError::Storage)?;
-        self.archive.checkpoint().map_err(|_| CoreError::Storage)?;
-        let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
-        if sizes
-            .database
-            .saturating_add(sizes.wal)
-            .saturating_add(sizes.shm)
-            > self.settings.archive_bytes
-        {
+        let sizes = self
+            .archive
+            .reclaim_after_prune(self.settings.archive_bytes)
+            .map_err(|_| CoreError::Storage)?;
+        if sizes.total() > self.settings.archive_bytes {
             return Err(CoreError::Storage);
         }
         Ok(())

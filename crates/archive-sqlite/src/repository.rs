@@ -116,6 +116,13 @@ pub struct FileSizes {
     pub wal: u64,
     pub shm: u64,
 }
+impl FileSizes {
+    pub fn total(&self) -> u64 {
+        self.database
+            .saturating_add(self.wal)
+            .saturating_add(self.shm)
+    }
+}
 pub struct Repository {
     connection: Connection,
     path: PathBuf,
@@ -722,6 +729,19 @@ impl Repository {
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?)
+    }
+    /// After a quota prune, keep reusable pages when the checkpoint alone
+    /// leaves room to grow. Near the limit, compact to return space to the
+    /// filesystem and avoid repeating maintenance on the next small write.
+    pub fn reclaim_after_prune(&self, file_budget: u64) -> Result<FileSizes, Error> {
+        self.checkpoint()?;
+        let sizes = self.file_sizes()?;
+        if sizes.total() <= file_budget - file_budget / 8 {
+            return Ok(sizes);
+        }
+        self.vacuum()?;
+        self.checkpoint()?;
+        self.file_sizes()
     }
     /// Explicit, potentially expensive space reclamation; call during idle on the blocking worker.
     pub fn vacuum(&self) -> Result<(), Error> {

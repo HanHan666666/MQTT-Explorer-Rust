@@ -534,3 +534,123 @@ fn physical_file_sizes_and_checkpoint_are_reported_separately_from_retention() {
     // Pruning does not promise that SQLite has returned pages to the filesystem.
     assert!(after.database >= 32 * 1024);
 }
+
+fn reclaim_after_prune_preserves_data(file_budget: u64, expect_compaction: bool) {
+    let db = Db::new();
+    let affected = ConnectionId::new();
+    let unrelated = ConnectionId::new();
+    let mut deleted = record(
+        affected,
+        MessageId::new(),
+        Bytes::from(vec![0xa5; 1024 * 1024]),
+    );
+    deleted.meta.received_at = UNIX_EPOCH + Duration::from_secs(1);
+    let mut refused = record(affected, MessageId::new(), Bytes::from_static(b"refused\0"));
+    refused.meta.received_at = UNIX_EPOCH + Duration::from_secs(2);
+    let mut retained = record(affected, MessageId::new(), Bytes::from_static(&[0, 255, 1]));
+    retained.meta.received_at = UNIX_EPOCH + Duration::from_secs(3);
+    let mut other = record(
+        unrelated,
+        MessageId::new(),
+        Bytes::from_static(&[255, 0, 2]),
+    );
+    other.meta.received_at = UNIX_EPOCH + Duration::from_secs(4);
+    let policy = RetentionPolicy {
+        max_logical_bytes: None,
+        max_messages: None,
+        before: Some(UNIX_EPOCH + Duration::from_secs(3)),
+        max_tombstones: 10,
+    };
+
+    let mut repo = Repository::open(&db.0).unwrap();
+    repo.append_batch(&[
+        deleted.clone(),
+        refused.clone(),
+        retained.clone(),
+        other.clone(),
+    ])
+    .unwrap();
+    assert_eq!(repo.checkpoint().unwrap().0, 0);
+    {
+        let connection = rusqlite::Connection::open(&db.0).unwrap();
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_prune BEFORE DELETE ON archived_messages \
+                 WHEN OLD.id = '{}' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                refused.meta.id.0
+            ))
+            .unwrap();
+    }
+    // The second deletion fails after the first has been attempted in the same transaction.
+    assert!(repo.prune(policy).is_err());
+    drop(repo);
+    let mut repo = Repository::open(&db.0).unwrap();
+    for item in [&deleted, &refused, &retained, &other] {
+        assert_eq!(
+            repo.payload(item.meta.id).unwrap(),
+            PayloadLookup::Present(item.payload.clone())
+        );
+    }
+    {
+        let connection = rusqlite::Connection::open(&db.0).unwrap();
+        connection
+            .execute_batch("DROP TRIGGER refuse_prune")
+            .unwrap();
+    }
+    assert_eq!(repo.prune(policy).unwrap().messages, 2);
+    let free_before: i64 = {
+        let connection = rusqlite::Connection::open(&db.0).unwrap();
+        connection
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))
+            .unwrap()
+    };
+    assert!(free_before > 0);
+    let size_before = repo.file_sizes().unwrap().database;
+    let sizes = repo.reclaim_after_prune(file_budget).unwrap();
+    assert_eq!(sizes.wal, 0);
+    let free_after: i64 = {
+        let connection = rusqlite::Connection::open(&db.0).unwrap();
+        connection
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))
+            .unwrap()
+    };
+    if expect_compaction {
+        assert_eq!(free_after, 0);
+        assert!(sizes.database < size_before);
+    } else {
+        assert_eq!(free_after, free_before);
+        assert_eq!(sizes.database, size_before);
+    }
+    drop(repo);
+    let reopened = Repository::open(&db.0).unwrap();
+    assert_eq!(
+        reopened.payload(deleted.meta.id).unwrap(),
+        PayloadLookup::Expired
+    );
+    assert_eq!(
+        reopened.payload(refused.meta.id).unwrap(),
+        PayloadLookup::Expired
+    );
+    for item in [&retained, &other] {
+        assert_eq!(
+            reopened.payload(item.meta.id).unwrap(),
+            PayloadLookup::Present(item.payload.clone())
+        );
+        assert_eq!(
+            reopened
+                .topic_count(item.meta.connection_id, &item.topic)
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn reclaim_after_prune_keeps_free_pages_with_headroom() {
+    reclaim_after_prune_preserves_data(u64::MAX, false);
+}
+
+#[test]
+fn reclaim_after_prune_compacts_when_over_budget() {
+    reclaim_after_prune_preserves_data(0, true);
+}
