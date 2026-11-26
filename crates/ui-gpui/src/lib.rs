@@ -290,6 +290,7 @@ pub struct Explorer {
     workspace_focus: FocusHandle,
     tree_focus: FocusHandle,
     tree_collapsed: bool,
+    topic_press: Option<topic_viewport::TopicPress>,
     tree_generation: u64,
     tree_request: u64,
     tree_revision: u64,
@@ -434,6 +435,11 @@ impl Explorer {
             search_subscription,
             topic_search_subscription,
             workspace_subscription,
+            cx.observe_window_activation(window, |this, window, _| {
+                if !window.is_window_active() {
+                    this.topic_press = None;
+                }
+            }),
         ];
         // Use input submit events so Enter on a menu or focused button keeps
         // its own action and cannot also start a broker connection.
@@ -626,6 +632,7 @@ impl Explorer {
             workspace_focus,
             tree_focus: cx.focus_handle(),
             tree_collapsed: false,
+            topic_press: None,
             tree_generation: 0,
             tree_request: 0,
             tree_revision: 0,
@@ -2378,6 +2385,8 @@ impl Render for Explorer {
             .aria_keyshortcuts("Control+L")
             .track_focus(&self.tree_focus)
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.wheel_motion = None))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_topic_press))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.topic_press = None))
             .tab_stop(true)
             .on_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|{
                 if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt && !event.keystroke.modifiers.platform
@@ -2501,12 +2510,14 @@ impl Render for Explorer {
                                         .when(active, |d| d.bg(accent))
                                         .cursor_default()
                                         .when(!active,|d|d.hover(|style|style.bg(surface)))
+                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                                            this.topic_press = Some(topic_viewport::TopicPress::new(id, event.position));
+                                        }))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.tree_focus.focus(window,cx);
-                                            this.select_topic(id, window, cx);
-                                            // Desktop MQTT Explorer selects and toggles a branch
-                                            // from its entire row, including its inline metadata.
-                                            if has_children {this.change_topic_expansion(id,None,cx);}
+                                            // A normal row click is handled here. Only a release
+                                            // without that click needs the list-level fallback.
+                                            this.topic_press = None;
+                                            this.activate_topic_row(id, window, cx);
                                         }))
                                         .when(accessible, |row| {
                                             let focus_view=cx.weak_entity();
@@ -2628,6 +2639,7 @@ impl Render for Explorer {
             .role(Role::Group)
             .aria_label("MQTT Explorer workspace")
             .track_focus(&self.workspace_focus)
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.topic_press = None))
             .on_action(
                 cx.listener(|this, _: &accessibility_ui::FocusSearch, window, cx| {
                     if !this.editing && !window.has_active_dialog(cx) {
@@ -2712,6 +2724,11 @@ impl Render for Explorer {
                     .update(cx, |menu, cx| menu.open(2, window, cx))
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.topic_press.is_some_and(|press| {
+                    !event.dragging() || !press.is_near(event.position)
+                }) {
+                    this.topic_press = None;
+                }
                 if this.chart_dragging {
                     if !event.dragging() {
                         this.chart_dragging = false;

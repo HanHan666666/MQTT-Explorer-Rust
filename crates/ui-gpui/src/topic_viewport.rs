@@ -10,10 +10,10 @@ use std::{
 use app_core::{Compression, ListPreviewKey, TOPIC_WINDOW_SIZE, TopicRow, TopicRows};
 use domain::TopicId;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Div, Font, FontWeight, Hsla, IntoElement as _,
+    AnyElement, App, Bounds, Context, Div, Font, FontWeight, Hsla, IntoElement as _, MouseUpEvent,
     ParentElement as _, Pixels, Point, ScrollDelta, ScrollEvent, ScrollStrategy, Styled as _,
-    TextRun, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px, rgb,
+    TextRun, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window,
+    component::WindowExt as _, div, prelude::FluentBuilder as _, px, rgb,
 };
 
 use super::{Explorer, list_preview::ListPreviews, ui_px};
@@ -29,6 +29,28 @@ pub(super) const TOPIC_FONT_WEIGHT: FontWeight = if cfg!(target_os = "windows") 
 } else {
     FontWeight::NORMAL
 };
+
+#[derive(Clone, Copy)]
+pub(super) struct TopicPress {
+    id: TopicId,
+    origin: Point<Pixels>,
+}
+
+impl TopicPress {
+    pub(super) fn new(id: TopicId, origin: Point<Pixels>) -> Self {
+        Self { id, origin }
+    }
+
+    pub(super) fn is_near(self, position: Point<Pixels>) -> bool {
+        // Allow small pointer jitter without interpreting a drag as a click
+        // on a row which has moved away from the pointer.
+        (position - self.origin).magnitude() <= 4.
+    }
+
+    fn released_at(self, position: Point<Pixels>) -> Option<TopicId> {
+        self.is_near(position).then_some(self.id)
+    }
+}
 
 pub(super) fn topic_label(path: &str) -> Cow<'_, str> {
     let label = path
@@ -345,6 +367,49 @@ fn window_start(visible: &Range<usize>, total: usize) -> usize {
 }
 
 impl Explorer {
+    pub(super) fn activate_topic_row(
+        &mut self,
+        id: TopicId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing || self.tree_collapsed || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(row) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.topics.iter().find(|row| row.id == id))
+        else {
+            return;
+        };
+        let has_children = row.has_children;
+        self.tree_focus.focus(window, cx);
+        self.select_topic(id, window, cx);
+        // The whole row, including its triangle and metadata, toggles once.
+        if has_children {
+            self.change_topic_expansion(id, None, cx);
+        }
+    }
+
+    pub(super) fn finish_topic_press(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // GPUI cancels a row's click if a live sort moves its hitbox between
+        // press and release. Keep the pressed ID instead of resolving the
+        // row currently under the pointer. A viewport reset drops the press.
+        if let Some(id) = self
+            .topic_press
+            .take()
+            .and_then(|press| press.released_at(event.position))
+        {
+            self.activate_topic_row(id, window, cx);
+        }
+    }
+
     fn topic_summary_key(&self, row: &TopicRow) -> Option<ListPreviewKey> {
         let original = row.preview.as_deref()?;
         let compression = self.topic_compression(&row.name);
@@ -390,6 +455,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.topic_press = None;
         if !matches!(event.delta, ScrollDelta::Lines(lines) if lines.y != 0. && lines.x == 0.)
             || cx.reduce_motion()
         {
@@ -463,6 +529,7 @@ impl Explorer {
     }
 
     pub(super) fn reset_topic_viewport(&mut self) {
+        self.topic_press = None;
         self.wheel_motion = None;
         self.topic_activity = TopicActivity::default();
         self.tree_previews.clear();
@@ -655,6 +722,28 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::point;
+
+    #[test]
+    fn stationary_release_targets_the_pressed_topic_after_a_reorder() {
+        let first_row = point(px(60.), px(115.));
+        let target = TopicId(24);
+        let press = TopicPress::new(target, first_row);
+
+        // A new row above the original topic changes the row at first_row,
+        // but a release at that position still activates the saved ID.
+        assert_eq!(press.released_at(first_row), Some(target));
+        assert_eq!(
+            press.released_at(point(px(62.), px(116.))),
+            Some(target),
+            "small pointer jitter must not cancel the click"
+        );
+        assert_eq!(
+            press.released_at(point(px(60.), px(135.))),
+            None,
+            "moving to another row is not a stationary release"
+        );
+    }
 
     #[test]
     fn activity_fades_from_the_first_snapshot_and_does_not_restart_on_refresh() {
