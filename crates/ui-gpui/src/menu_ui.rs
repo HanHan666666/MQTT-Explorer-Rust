@@ -351,7 +351,13 @@ impl Explorer {
         cx.notify();
     }
     pub(super) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.open_alert_dialog(cx, |alert,_,_| alert.title("MQTT Explorer Next").description("Independent native MQTT client built with Rust and GPUI. Version 0.1.0. Layout and interactions follow MQTT Explorer; this application does not include Electron or Chromium."));
+        window.open_alert_dialog(cx, |alert, _, _| {
+            alert.title("MQTT Explorer Next").description(concat!(
+                "Independent native MQTT client built with Rust and GPUI. Version ",
+                env!("CARGO_PKG_VERSION"),
+                ". Layout and interactions follow MQTT Explorer."
+            ))
+        });
     }
     pub(super) fn show_dev_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A native client has no browser DOM or JavaScript console. Show real
