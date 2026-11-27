@@ -119,6 +119,51 @@ impl UniformListDecoration for HistoryViewport {
     }
 }
 
+fn history_preview(summary: &str, window: &Window, cx: &App) -> impl IntoElement {
+    let text = SharedString::from(summary.to_owned());
+    let font_size = ui_px(12., cx);
+    let line_height = window.pixel_snap(phi().to_pixels(font_size.into(), window.rem_size()));
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(font_size)
+        .line_height(line_height)
+        .cursor_text()
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    // Ellipsize at the actual row width before building SelectableText.
+                    // Using `.truncate()` would shorten its glyph layout but leave its
+                    // selection run pointing at the original, longer string.
+                    let style = window.text_style();
+                    let runs = [style.to_run(text.len())];
+                    let width = bounds.size.width;
+                    let displayed = if window
+                        .text_system()
+                        .shape_line(text.clone(), font_size, &runs, None)
+                        .width()
+                        <= width
+                    {
+                        text
+                    } else {
+                        cx.text_system()
+                            .line_wrapper(style.font(), font_size)
+                            .truncate_line(text, width, "…", &runs, TruncateFrom::End)
+                            .0
+                    };
+                    let mut preview = SelectableText::new("preview", displayed).into_any();
+                    preview.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                    preview
+                },
+                |_, mut preview, window, cx| preview.paint(window, cx),
+            )
+            .w_full()
+            .h(line_height),
+        )
+}
+
 impl Explorer {
     pub(super) fn load_topic_head(&mut self, cx: &mut Context<Self>, window: &mut Window) {
         let (Some(core), Some(connection), Some(topic)) = (
@@ -301,15 +346,7 @@ impl Explorer {
                                         .child(div().min_w_0().truncate().child(timestamp))
                                         .child(div().flex_shrink_0().child(meta)),
                                 )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_size(ui_px(12., cx))
-                                        .cursor_text()
-                                        .child(SelectableText::new("preview", summary.to_owned())),
-                                )
+                                .child(history_preview(summary, window, cx))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     // Route Copy away from the previously focused editor;
                                     // the window's selection layer owns preview text.
