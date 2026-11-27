@@ -4,6 +4,7 @@ Status as of 2026-11-20: functional alpha, with full v1 acceptance still open. T
 
 ## Current application and core
 
+- On Windows and Docker Linux Xvfb, a disposable archive verified that right-clicking an LZ4-decoded Value opens its menu and **Copy value** copies the decoded JSON. Dragging over a History preview narrowed to an ellipsis copied exactly `1234` on both platforms; the previous Linux build left the clipboard unchanged. Linux also verified **Copy** and **Select All** in the Value menu, UTF-8 History selection, clicking to load an older message, and independent History scrolling. Both platforms passed 190 workspace tests, strict all-target Clippy, and startup smoke checks. One Linux workspace run failed the existing export-refusal test; the full repeat passed.
 - The [Windows and Docker local verification checklist](validation/local-verification-plan.md) records tests with EMQX 6.2.0, Mosquitto 2.0.22 and ActiveMQ Classic 6.1.7, native Windows input and portable profile persistence, and a one-hour desktop run. The Linux replay reproduced a lost Topic Tree click during live reordering; the corrected desktop passed the same replay. The checklist lists the remaining certificate trust, platform and endurance conditions.
 - The [compact memory study](benchmarks/2026-11-26-compact-memory.md) records 120,000 exact messages at 1,000/s in both profiles, receiver RSS and desktop RSS, and the missing deliveries at higher QoS 0 rates in a 512 MiB Linux container. Raspberry Pi hardware validation remains open.
 

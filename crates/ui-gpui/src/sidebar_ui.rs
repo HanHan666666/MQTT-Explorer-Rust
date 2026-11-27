@@ -7,7 +7,8 @@ use gpui_kit::component::{
     Icon, Sizable as _,
     button::ButtonRounded,
     diff::{Diff, DiffHunkSeparator},
-    menu::PopupMenu,
+    input::{Copy, SelectAll},
+    menu::{ContextMenuExt as _, PopupMenu},
     theme::Theme,
 };
 use value_diff::Comparison;
@@ -678,9 +679,12 @@ impl Explorer {
                 .hunk_separator(DiffHunkSeparator::Simple)
                 .bg(editor_surface(cx))
                 .border_0();
+            let model = self.value_comparison.model.clone();
+            let preview = self.fields.preview.clone();
             // GPUI's diff scales the monospace size by the window rem size.
             let row_px = f32::from(cx.theme().mono_font_size) * 1.6;
             div()
+                .id("value-code")
                 // Show the whole short payload, and let the diff scroll when it gets longer.
                 .h(ui_px(
                     lines.clamp(1, 10) as f32 * row_px + if changed { 2. } else { 0. },
@@ -688,6 +692,31 @@ impl Explorer {
                 ))
                 .min_w_0()
                 .child(self.diff_chart_markers(changes, cx))
+                // Both comparisons and JSON with chart markers use Diff, which
+                // has no editor context menu of its own.
+                .context_menu(move |menu, _, cx| {
+                    let model = model.read(cx);
+                    // Capture what the user opened the menu on. Clicking a menu
+                    // item can clear the window text selection before it runs.
+                    let selected = model.selected_text(cx);
+                    let value = preview.read(cx).value();
+                    menu.action_context(model.focus_handle(cx))
+                        .item(
+                            PopupMenuItem::new("Copy")
+                                .action(Box::new(Copy))
+                                .disabled(selected.is_empty())
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        selected.clone(),
+                                    ));
+                                }),
+                        )
+                        .menu("Select All", Box::new(SelectAll))
+                        .separator()
+                        .item(PopupMenuItem::new("Copy value").on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+                        }))
+                })
                 .into_any_element()
         } else if meta.payload_len == 0 && fallback.is_none() {
             div()
