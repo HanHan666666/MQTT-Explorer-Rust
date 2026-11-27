@@ -15,6 +15,7 @@ mod publish_payload;
 mod settings_ui;
 mod sidebar_ui;
 mod syntax_ui;
+mod text_menu;
 mod time_ui;
 mod toolbar_ui;
 mod topic_viewport;
@@ -34,7 +35,7 @@ use gpui_kit::{
         ActiveTheme, WindowExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
-        input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
+        input::{EditorState, InputEvent, InputState, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
     },
     prelude::FluentBuilder as _,

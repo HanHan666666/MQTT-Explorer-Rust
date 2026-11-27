@@ -19,7 +19,9 @@ fn field(label: &'static str, state: &Entity<InputState>, cx: &App) -> AnyElemen
             div()
                 .border_b_1()
                 .border_color(cx.theme().border)
-                .child(Input::new(state).appearance(false).aria_label(label)),
+                .child(text_menu::input(state, |input| {
+                    input.appearance(false).aria_label(label)
+                })),
         )
         .into_any_element()
 }
@@ -852,10 +854,9 @@ impl Explorer {
                                 .child(div().text_xs().text_color(muted).child("Password"))
                                 .child(
                                     div().border_b_1().border_color(rgb(0xbdbdbd)).child(
-                                        Input::new(&self.fields.password)
-                                            .appearance(false)
-                                            .mask_toggle()
-                                            .aria_label("Password"),
+                                        text_menu::input(&self.fields.password, |input| {
+                                            input.appearance(false).mask_toggle().aria_label("Password")
+                                        }),
                                     ),
                                 )
                                 .when(self.original_profile.as_ref().is_some_and(|p| p.password.is_some()), |column| {

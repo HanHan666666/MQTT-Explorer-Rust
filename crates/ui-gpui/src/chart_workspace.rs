@@ -3,7 +3,7 @@
 use crate::{
     chart_data::{self, ChartData},
     chart_ui::{self, ChartIcon, ChartInteraction, ChartOptions, chart_button},
-    ui_px,
+    text_menu, ui_px,
 };
 use app_core::{
     Compression, CoreHandle,
@@ -16,7 +16,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         ActiveTheme, Icon, WindowExt as _,
-        input::{Input, InputState},
+        input::InputState,
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
@@ -817,7 +817,7 @@ fn edit_axis(kind: AxisSetting, card: WeakEntity<ChartCard>, window: &mut Window
                     .flex_col()
                     .gap_1()
                     .child(div().text_xs().child(label))
-                    .child(Input::new(input).aria_label(label))
+                    .child(text_menu::input(input, |input| input.aria_label(label)))
             };
             let text = if second.is_some() {
                 "Leave either bound blank to use the data range."

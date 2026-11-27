@@ -699,7 +699,6 @@ impl Explorer {
                     // Capture what the user opened the menu on. Clicking a menu
                     // item can clear the window text selection before it runs.
                     let selected = model.selected_text(cx);
-                    let value = preview.read(cx).value();
                     menu.action_context(model.focus_handle(cx))
                         .item(
                             PopupMenuItem::new("Copy")
@@ -713,9 +712,7 @@ impl Explorer {
                         )
                         .menu("Select All", Box::new(SelectAll))
                         .separator()
-                        .item(PopupMenuItem::new("Copy value").on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
-                        }))
+                        .item(text_menu::copy_value_item(preview.read(cx).value()))
                 })
                 .into_any_element()
         } else if meta.payload_len == 0 && fallback.is_none() {
@@ -728,6 +725,15 @@ impl Explorer {
                 .child("Empty payload (0 bytes)")
                 .into_any_element()
         } else {
+            let editor = text_menu::value_preview(&self.fields.preview, |editor| {
+                editor
+                    .xsmall()
+                    .appearance(false)
+                    .text_size(ui_px(12., cx))
+                    .line_height(ui_px(16., cx))
+                    .h(ui_px(8. + self.preview_lines as f32 * 16., cx))
+                    .aria_label("Message payload preview")
+            });
             div()
                 .flex()
                 .bg(editor_surface(cx))
@@ -738,18 +744,7 @@ impl Explorer {
                         .flex_shrink_0()
                         .bg(gutter_surface(cx)),
                 )
-                .child(
-                    div().flex_1().min_w_0().overflow_hidden().child(
-                        Editor::new(&self.fields.preview)
-                            .xsmall()
-                            .appearance(false)
-                            .readonly(true)
-                            .text_size(ui_px(12., cx))
-                            .line_height(ui_px(16., cx))
-                            .h(ui_px(8. + self.preview_lines as f32 * 16., cx))
-                            .aria_label("Message payload preview"),
-                    ),
-                )
+                .child(div().flex_1().min_w_0().overflow_hidden().child(editor))
                 .into_any_element()
         };
         div()
@@ -893,12 +888,15 @@ impl Explorer {
                         .text_color(cx.theme().muted_foreground)
                         .child("MQTT 5 properties"),
                 )
-                .child(
-                    Textarea::new(&self.fields.properties_preview)
-                        .readonly(true)
-                        .h(ui_px(70., cx))
-                        .aria_label("Message MQTT 5 properties"),
-                )
+                .child(text_menu::textarea(
+                    &self.fields.properties_preview,
+                    |field| {
+                        field
+                            .readonly(true)
+                            .h(ui_px(70., cx))
+                            .aria_label("Message MQTT 5 properties")
+                    },
+                ))
             })
             .into_any_element()
     }
@@ -922,12 +920,12 @@ impl Explorer {
                     .px(ui_px(24., cx)).pt(ui_px(5., cx)).pb(ui_px(22., cx)).min_w_0().flex().flex_col()
                     .child(div().flex().flex_col().border_b_1().border_color(cx.theme().muted_foreground.opacity(0.65))
                         .child(div().text_size(ui_px(11., cx)).text_color(cx.theme().muted_foreground).child("Topic"))
-                        .child(Input::new(&self.fields.topic).appearance(false).cleanable(true).px_0()
-                            .h(ui_px(32., cx)).aria_label("Publish topic")))
+                        .child(text_menu::input(&self.fields.topic, |input| input.appearance(false).cleanable(true).px_0()
+                            .h(ui_px(32., cx)).aria_label("Publish topic"))))
                     .child(div().mt(ui_px(12., cx)).child(self.publish_mode_row(cx)))
-                    .child(Editor::new(&self.fields.payload).xsmall().appearance(false)
+                    .child(text_menu::editor(&self.fields.payload, |editor| editor.xsmall().appearance(false)
                         .bg(editor_surface(cx)).h(ui_px(200., cx)).text_size(ui_px(12., cx))
-                        .line_height(ui_px(16., cx)).aria_label("Publish payload"))
+                        .line_height(ui_px(16., cx)).aria_label("Publish payload")))
                     .child(self.publish_footer(cx))
                     .child(div().flex().items_center().mt(ui_px(16., cx)).bg(gutter_surface(cx))
                         .child(history_bar("publish-history", "Publish history", self.publish_history_open, count, false, |this, _| this.publish_history_open = !this.publish_history_open, cx)))
@@ -1226,11 +1224,14 @@ impl Explorer {
                         .text_color(cx.theme().muted_foreground)
                         .child("Optional JSON, up to 16 KiB"),
                 )
-                .child(
-                    Textarea::new(&self.fields.publish_properties)
-                        .h(ui_px(60., cx))
-                        .aria_label("MQTT 5 publish properties JSON"),
-                )
+                .child(text_menu::textarea(
+                    &self.fields.publish_properties,
+                    |field| {
+                        field
+                            .h(ui_px(60., cx))
+                            .aria_label("MQTT 5 publish properties JSON")
+                    },
+                ))
             })
             .child(
                 Button::new("subscriptions-toggle")
@@ -1363,7 +1364,9 @@ impl Explorer {
                 div().flex().gap_2().child(
                     div()
                         .flex_1()
-                        .child(Input::new(&self.fields.filter).aria_label("Subscription filter")),
+                        .child(text_menu::input(&self.fields.filter, |input| {
+                            input.aria_label("Subscription filter")
+                        })),
                 ),
             )
             .child(
@@ -1440,9 +1443,9 @@ impl Explorer {
                     ),
             )
             .when(selected.is_some(), |d| {
-                d.child(
-                    Input::new(&self.subscription_search).aria_label("Search saved subscriptions"),
-                )
+                d.child(text_menu::input(&self.subscription_search, |input| {
+                    input.aria_label("Search saved subscriptions")
+                }))
                 .children(
                     matching_subscriptions
                         .into_iter()

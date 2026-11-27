@@ -248,8 +248,8 @@ impl Explorer {
                         .child("Search…"),
                 )
             })
-            .child(
-                Input::new(&self.fields.search)
+            .child(text_menu::input(&self.fields.search, |input| {
+                input
                     .appearance(false)
                     .role(Role::SearchInput)
                     .aria_label("Search topics")
@@ -274,8 +274,8 @@ impl Explorer {
                     .px_0()
                     .pl(left_inset)
                     .text_size(ui_px(16., cx))
-                    .text_color(rgb(INK)),
-            )
+                    .text_color(rgb(INK))
+            }))
             .into_any_element()
     }
 
