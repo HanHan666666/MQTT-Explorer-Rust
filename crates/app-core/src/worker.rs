@@ -310,6 +310,58 @@ struct ProfileEdit {
     filters: Vec<Subscription>,
     clear_password: bool,
 }
+
+fn save_profile(
+    config: &mut ConfigStore,
+    vault: &impl CredentialVault,
+    mut profile: ConnectionProfile,
+    password: Option<&str>,
+    edit: Option<&ProfileEdit>,
+) -> Result<ConnectionProfile, CoreError> {
+    if let Some(edit) = edit {
+        let current = config
+            .profile(profile.id)
+            .map_err(|_| CoreError::Configuration)?;
+        let filters = config
+            .subscriptions(profile.id)
+            .map_err(|_| CoreError::Configuration)?;
+        if current != edit.original || filters != edit.original_filters {
+            return Err(CoreError::ProfileConflict);
+        }
+    }
+    let staged = if edit.is_some_and(|edit| edit.clear_password) {
+        profile.password = None;
+        None
+    } else if let Some(secret) = password.filter(|secret| !secret.is_empty()) {
+        let reference = CredentialReference(uuid::Uuid::new_v4().to_string());
+        vault
+            .set(&reference, secret)
+            .map_err(|_| CoreError::Credential)?;
+        profile.password = Some(reference.clone());
+        Some(reference)
+    } else {
+        if profile.password.is_none() {
+            profile.password = config
+                .profile(profile.id)
+                .map_err(|_| CoreError::Configuration)?
+                .and_then(|old| old.password);
+        }
+        None
+    };
+    if config
+        .save_profile(&profile, edit.map(|edit| edit.filters.as_slice()))
+        .is_err()
+    {
+        if let Some(reference) = staged
+            && vault.delete(&reference).is_err()
+        {
+            eprintln!("Could not remove an unused broker credential after a failed profile save");
+        }
+        return Err(CoreError::Configuration);
+    }
+    Ok(profile)
+}
+
 enum Request {
     Profiles(Reply<Vec<ConnectionProfile>>),
     Upsert(
@@ -2581,43 +2633,14 @@ impl Worker {
                 Request::Profiles(tx) => {
                     let _ = tx.send(self.config.profiles().map_err(|_| CoreError::Configuration));
                 }
-                Request::Upsert(mut p, password, edit, tx) => {
-                    let result = (|| {
-                        if let Some(edit) = &edit {
-                            let current = self
-                                .config
-                                .profile(p.id)
-                                .map_err(|_| CoreError::Configuration)?;
-                            let filters = self
-                                .config
-                                .subscriptions(p.id)
-                                .map_err(|_| CoreError::Configuration)?;
-                            if current != edit.original || filters != edit.original_filters {
-                                return Err(CoreError::ProfileConflict);
-                            }
-                        }
-                        if edit.as_ref().is_some_and(|edit| edit.clear_password) {
-                            p.password = None;
-                        } else if let Some(secret) = password.filter(|s| !s.is_empty()) {
-                            let reference = p.password.clone().unwrap_or_else(|| {
-                                CredentialReference(uuid::Uuid::new_v4().to_string())
-                            });
-                            OsCredentialVault
-                                .set(&reference, &secret)
-                                .map_err(|_| CoreError::Credential)?;
-                            p.password = Some(reference);
-                        } else if p.password.is_none() {
-                            p.password = self
-                                .config
-                                .profile(p.id)
-                                .map_err(|_| CoreError::Configuration)?
-                                .and_then(|old| old.password);
-                        }
-                        self.config
-                            .save_profile(&p, edit.as_ref().map(|edit| edit.filters.as_slice()))
-                            .map_err(|_| CoreError::Configuration)?;
-                        Ok(p)
-                    })();
+                Request::Upsert(profile, password, edit, tx) => {
+                    let result = save_profile(
+                        &mut self.config,
+                        &OsCredentialVault,
+                        profile,
+                        password.as_deref(),
+                        edit.as_deref(),
+                    );
                     let _ = tx.send(result);
                 }
                 Request::Delete(id, tx) => {
@@ -3237,6 +3260,129 @@ impl<'a> JsonlPayload<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::VaultError;
+    use domain::ProtocolVersion;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct TestVault(Mutex<HashMap<String, String>>);
+
+    impl CredentialVault for TestVault {
+        fn set(&self, reference: &CredentialReference, secret: &str) -> Result<(), VaultError> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(reference.0.clone(), secret.to_owned());
+            Ok(())
+        }
+
+        fn get(&self, reference: &CredentialReference) -> Result<Option<String>, VaultError> {
+            Ok(self.0.lock().unwrap().get(&reference.0).cloned())
+        }
+
+        fn delete(&self, reference: &CredentialReference) -> Result<(), VaultError> {
+            self.0.lock().unwrap().remove(&reference.0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn password_replacement_keeps_the_old_credential_if_config_refuses_the_edit() {
+        let path = std::env::temp_dir().join(format!("mqtt-password-{}.db", uuid::Uuid::new_v4()));
+        let vault = TestVault::default();
+        let old_reference = CredentialReference("old-reference".into());
+        let other_reference = CredentialReference("other-reference".into());
+        vault.set(&old_reference, "old-password").unwrap();
+        vault.set(&other_reference, "other-password").unwrap();
+        let original = ConnectionProfile {
+            id: ConnectionId::new(),
+            name: "original".into(),
+            protocol: ProtocolVersion::V5,
+            client_id: "fixture".into(),
+            transport: Transport::Tcp {
+                host: "localhost".into(),
+                port: 1883,
+            },
+            username: Some("fixture".into()),
+            password: Some(old_reference.clone()),
+            proxy: None,
+            keep_alive_seconds: 30,
+            validate_certificate: true,
+            inactive_tls: None,
+            clean_start: true,
+            session_expiry_seconds: None,
+            will: None,
+        };
+        let unrelated = ConnectionProfile {
+            id: ConnectionId::new(),
+            name: "unrelated".into(),
+            password: Some(other_reference.clone()),
+            ..original.clone()
+        };
+        let edited = ConnectionProfile {
+            name: "renamed".into(),
+            ..original.clone()
+        };
+        let edit = ProfileEdit {
+            original: Some(original.clone()),
+            original_filters: Vec::new(),
+            filters: Vec::new(),
+            clear_password: false,
+        };
+        {
+            let mut config = ConfigStore::open(&path).unwrap();
+            config.upsert_profile(&original).unwrap();
+            config.upsert_profile(&unrelated).unwrap();
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_password_edit BEFORE UPDATE ON profiles \
+                     BEGIN SELECT RAISE(ABORT, 'test refusal'); END;",
+                )
+                .unwrap();
+            assert!(matches!(
+                save_profile(
+                    &mut config,
+                    &vault,
+                    edited.clone(),
+                    Some("new-password"),
+                    Some(&edit),
+                ),
+                Err(CoreError::Configuration)
+            ));
+        }
+        {
+            let mut config = ConfigStore::open(&path).unwrap();
+            assert_eq!(config.profile(original.id).unwrap(), Some(original.clone()));
+            assert_eq!(config.profile(unrelated.id).unwrap(), Some(unrelated));
+            assert!(vault.get(&old_reference).unwrap().as_deref() == Some("old-password"));
+            assert!(vault.get(&other_reference).unwrap().as_deref() == Some("other-password"));
+            assert_eq!(
+                vault.0.lock().unwrap().len(),
+                2,
+                "discard the staged credential"
+            );
+
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TRIGGER refuse_password_edit;")
+                .unwrap();
+            let saved = save_profile(
+                &mut config,
+                &vault,
+                edited,
+                Some("new-password"),
+                Some(&edit),
+            )
+            .unwrap();
+            let saved_reference = saved.password.as_ref().unwrap();
+            assert_ne!(saved_reference, &old_reference);
+            assert!(vault.get(saved_reference).unwrap().as_deref() == Some("new-password"));
+            assert!(vault.get(&old_reference).unwrap().as_deref() == Some("old-password"));
+            assert_eq!(config.profile(saved.id).unwrap(), Some(saved));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn topic_preview_cache_is_bounded_and_scoped_to_the_archived_message() {
