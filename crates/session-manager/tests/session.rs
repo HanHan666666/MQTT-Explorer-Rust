@@ -1,11 +1,20 @@
 use domain::{
-    ConnectionId, ConnectionProfile, ProtocolVersion, QoS, Subscription, TopicFilter, Transport,
+    ConnectionId, ConnectionProfile, ProtocolVersion, QoS, Subscription, TopicFilter, TopicName,
+    Transport,
 };
-use session_manager::{Limits, SecretConnectOptions, SessionManager, State};
-use std::{num::NonZeroUsize, time::Duration};
+use session_manager::{
+    JournalSubscription, Limits, SecretConnectOptions, SessionManager, State, SubscriptionJournal,
+    SubscriptionJournalError,
+};
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
     time::timeout,
 };
 
@@ -194,6 +203,182 @@ async fn unknown_resumed_session_is_not_modified_without_ownership_evidence() {
         tokio::time::sleep(Duration::from_millis(350)).await;
         manager.stop(id).await.unwrap();
         broker.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+struct TestJournal {
+    entries: Mutex<Option<Vec<JournalSubscription>>>,
+    writes: mpsc::Sender<Vec<JournalSubscription>>,
+    refuse_writes: bool,
+}
+
+impl TestJournal {
+    fn new(
+        entries: Option<Vec<JournalSubscription>>,
+        refuse_writes: bool,
+    ) -> (Arc<Self>, mpsc::Receiver<Vec<JournalSubscription>>) {
+        let (writes, attempts) = mpsc::channel(4);
+        let journal = Self {
+            entries: Mutex::new(entries),
+            writes,
+            refuse_writes,
+        };
+        (Arc::new(journal), attempts)
+    }
+}
+
+impl SubscriptionJournal for TestJournal {
+    fn load(&self) -> Result<Option<Vec<JournalSubscription>>, SubscriptionJournalError> {
+        Ok(self.entries.lock().unwrap().clone())
+    }
+
+    fn save(&self, subscriptions: &[JournalSubscription]) -> Result<(), SubscriptionJournalError> {
+        let subscriptions = subscriptions.to_vec();
+        if !self.refuse_writes {
+            *self.entries.lock().unwrap() = Some(subscriptions.clone());
+        }
+        self.writes
+            .try_send(subscriptions)
+            .expect("test observes each expected journal write");
+        if self.refuse_writes {
+            Err(SubscriptionJournalError)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+async fn resume_persistent_session(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    assert_eq!(packet(&mut stream).await.0, 0x10);
+    stream.write_all(&[0x20, 2, 1, 0]).await.unwrap();
+    stream
+}
+
+#[tokio::test]
+async fn journal_write_refusal_prevents_subscribe_but_allows_publish() {
+    timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile = profile(listener.local_addr().unwrap().port());
+        profile.clean_start = false;
+        let id = profile.id;
+        let filter = TopicFilter::new("desired/#").unwrap();
+        let (journal, mut writes) = TestJournal::new(None, true);
+        let mut manager = SessionManager::new(NonZeroUsize::new(1).unwrap());
+        let (mut handle, _incoming) = manager
+            .start_with_subscription_journal(
+                profile,
+                SecretConnectOptions::default(),
+                limits(),
+                vec![Subscription {
+                    filter: filter.clone(),
+                    qos: QoS::AtLeastOnce,
+                }],
+                journal.clone(),
+            )
+            .unwrap();
+        let mut stream = resume_persistent_session(&listener).await;
+
+        assert_eq!(
+            writes.recv().await.unwrap(),
+            [JournalSubscription {
+                filter,
+                qos: QoS::AtLeastOnce,
+                confirmed: false,
+            }]
+        );
+        assert_eq!(
+            handle
+                .status
+                .wait_for(|status| status.subscription_errors > 0)
+                .await
+                .unwrap()
+                .subscription_errors,
+            1
+        );
+        assert_eq!(journal.load().unwrap(), None);
+        handle
+            .publish(
+                TopicName::new("check").unwrap(),
+                bytes::Bytes::from_static(b"ok"),
+                QoS::AtMostOnce,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            packet(&mut stream).await,
+            (0x30, b"\x00\x05checkok".to_vec()),
+            "the next broker packet must be PUBLISH, not SUBSCRIBE"
+        );
+        let (stopped, disconnect) = tokio::join!(manager.stop(id), packet(&mut stream));
+        stopped.unwrap();
+        assert_eq!(disconnect, (0xe0, vec![]));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_suback_restores_the_previous_confirmed_subscription() {
+    timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile = profile(listener.local_addr().unwrap().port());
+        profile.clean_start = false;
+        let id = profile.id;
+        let previous = JournalSubscription {
+            filter: TopicFilter::new("owned/#").unwrap(),
+            qos: QoS::AtMostOnce,
+            confirmed: true,
+        };
+        let (journal, mut writes) = TestJournal::new(Some(vec![previous.clone()]), false);
+        let mut manager = SessionManager::new(NonZeroUsize::new(1).unwrap());
+        let (mut handle, _incoming) = manager
+            .start_with_subscription_journal(
+                profile,
+                SecretConnectOptions::default(),
+                limits(),
+                vec![Subscription {
+                    filter: previous.filter.clone(),
+                    qos: QoS::AtLeastOnce,
+                }],
+                journal.clone(),
+            )
+            .unwrap();
+        let mut stream = resume_persistent_session(&listener).await;
+
+        let (header, subscribe) = packet(&mut stream).await;
+        assert_eq!(header, 0x82);
+        assert_eq!(&subscribe[2..], b"\x00\x07owned/#\x01");
+        let pending = vec![JournalSubscription {
+            filter: previous.filter.clone(),
+            qos: QoS::AtLeastOnce,
+            confirmed: false,
+        }];
+        assert_eq!(writes.try_recv().unwrap(), pending);
+        assert_eq!(journal.load().unwrap(), Some(pending));
+        stream
+            .write_all(&[0x90, 3, subscribe[0], subscribe[1], 0x80])
+            .await
+            .unwrap();
+
+        let restored = vec![previous];
+        assert_eq!(writes.recv().await.unwrap(), restored);
+        assert_eq!(journal.load().unwrap(), Some(restored));
+        assert_eq!(
+            handle
+                .status
+                .wait_for(|status| status.subscription_errors > 0)
+                .await
+                .unwrap()
+                .subscription_errors,
+            1
+        );
+        let (stopped, disconnect) = tokio::join!(manager.stop(id), packet(&mut stream));
+        stopped.unwrap();
+        assert_eq!(disconnect, (0xe0, vec![]));
     })
     .await
     .unwrap();
