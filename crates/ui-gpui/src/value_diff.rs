@@ -11,6 +11,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _,
         diff::{DiffFile, DiffState},
+        input::EditorState,
     },
 };
 use similar::{Algorithm, ChangeTag, TextDiff};
@@ -95,9 +96,10 @@ pub(super) struct ValueComparison {
     pub(super) status: Comparison,
     pub(super) selected_is_latest: bool,
     pub(super) model: Entity<DiffState>,
-    /// One-based source positions on the modified side (the latest message).
+    /// One-based source positions in the preview, or on the modified side of a diff.
     pub(super) chart_fields: Rc<[ChartField]>,
-    pub(super) json_lines: Option<usize>,
+    /// The selected preview before layout-only formatting for the chart gutter.
+    pub(super) copy_override: Option<SharedString>,
     pub(super) source: ValueSource,
     pub(super) fallback: Option<ValueFallback>,
     /// Match chart actions to the decoded value on screen while a reload runs.
@@ -120,7 +122,7 @@ impl ValueComparison {
                     .with_inline_unit(None)
             }),
             chart_fields: Rc::default(),
-            json_lines: None,
+            copy_override: None,
             source: ValueSource::Original,
             fallback: None,
             chart_compression: Compression::Auto,
@@ -135,35 +137,22 @@ impl ValueComparison {
         self.displayed = None;
         self.status = Comparison::None;
         self.chart_fields = Rc::default();
-        self.json_lines = None;
+        self.copy_override = None;
         self.source = ValueSource::Original;
         self.fallback = None;
         self.chart_compression = Compression::Auto;
     }
 
-    pub(super) fn set_json(
-        &mut self,
-        pretty: &str,
-        fields: Vec<ChartField>,
-        cx: &mut Context<Explorer>,
-    ) {
-        if fields.is_empty() || !comparison_size_ok(pretty) {
-            return;
-        }
-        self.json_lines = Some(pretty.lines().count());
-        self.chart_fields = fields.into();
-        self.model.update(cx, |model, cx| {
-            model.set_files(
-                [DiffFile::unchanged(VALUE_DIFF_PATH, pretty).with_language("json")],
-                cx,
-            );
-        });
+    pub(super) fn copy_value(&self, preview: &EditorState) -> SharedString {
+        self.copy_override
+            .clone()
+            .unwrap_or_else(|| preview.value())
     }
 
-    pub(super) fn visible_lines(&self) -> Option<usize> {
+    pub(super) fn diff_lines(&self) -> Option<usize> {
         match self.status {
             Comparison::Changes { lines, .. } => Some(lines),
-            _ => self.json_lines,
+            _ => None,
         }
     }
 
@@ -316,23 +305,19 @@ impl Explorer {
                 comparison.displayed = Some(id);
                 comparison.status = ready.status;
                 comparison.selected_is_latest = ready.selected_is_latest;
-                comparison.json_lines = None;
-                comparison.chart_fields = Rc::default();
+                comparison.copy_override = ready.copy_override;
+                comparison.chart_fields = ready.fields.into();
                 comparison.source = ready.source;
                 comparison.fallback = ready.fallback;
                 comparison.chart_compression = compression;
-                let scalar = matches!(ready.plain, ChartablePayload::Scalar);
                 if matches!(comparison.status, Comparison::Changes { .. }) {
-                    comparison.chart_fields = ready.fields.into();
                     comparison
                         .model
                         .update(cx, |model, cx| model.set_files(ready.files, cx));
-                } else if let ChartablePayload::Json { pretty, fields } = ready.plain {
-                    comparison.set_json(&pretty, fields, cx);
                 }
-                this.scalar_chart.eligible = scalar;
+                this.scalar_chart.eligible = ready.scalar;
                 this.sync_scalar_chart(cx);
-                this.preview_lines = ready.text.lines().take(8).count().max(1);
+                this.preview_lines = ready.preview_lines;
                 this.fields.preview.update(cx, |state, cx| {
                     if state.language_name() != ready.language {
                         state.set_highlighter(ready.language, cx);
@@ -350,7 +335,9 @@ impl Explorer {
 
 struct PreparedValue {
     text: String,
-    plain: ChartablePayload,
+    copy_override: Option<SharedString>,
+    preview_lines: usize,
+    scalar: bool,
     status: Comparison,
     selected_is_latest: bool,
     files: Vec<DiffFile>,
@@ -386,7 +373,9 @@ impl PreparedValue {
             .spawn(async move {
                 let mut ready = Self {
                     text: String::new(),
-                    plain: ChartablePayload::Other,
+                    copy_override: None,
+                    preview_lines: 1,
+                    scalar: false,
                     status: Comparison::None,
                     selected_is_latest: true,
                     files: Vec::new(),
@@ -471,11 +460,31 @@ impl PreparedValue {
                     }
                 }
                 if chartable {
-                    ready.plain = chart_fields::inspect(&ready.text);
+                    ready.prepare_chart_gutter();
                 }
+                ready.preview_lines = ready.text.lines().take(8).count().max(1);
                 ready
             })
             .await
+    }
+
+    fn prepare_chart_gutter(&mut self) {
+        match chart_fields::inspect(&self.text) {
+            ChartablePayload::Scalar => self.scalar = true,
+            ChartablePayload::Json { pretty, fields }
+                if !matches!(self.status, Comparison::Changes { .. })
+                    && !fields.is_empty()
+                    && comparison_size_ok(&pretty) =>
+            {
+                self.fields = fields;
+                // Each chart field needs its own visible row. Keep the selected
+                // preview for Copy value when it differs from the editor text.
+                if self.text != pretty {
+                    self.copy_override = Some(std::mem::replace(&mut self.text, pretty).into());
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -520,6 +529,13 @@ fn compare_values(
                 &newer,
                 language,
             );
+            // A fallback displays the selected payload, which may use a
+            // different line layout from the latest payload's diff markers.
+            let fields = if matches!(status, Comparison::Changes { .. }) {
+                fields
+            } else {
+                Vec::new()
+            };
             return (status, files, fields);
         }
         if let (Some(older), Some(newer)) = (pretty(older), pretty(newer)) {
@@ -750,5 +766,18 @@ mod tests {
                 .2
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn equal_json_comparison_does_not_supply_markers_to_the_selected_value() {
+        // The selected value exceeds the chart limit due to whitespace. It
+        // still compares equal, but cannot use the latest value's row numbers.
+        let padding = " ".repeat(super::MAX_NUMERIC_PAYLOAD_BYTES);
+        let latest = r#"{"count":11}"#;
+        let selected = format!("{padding}\n\n{latest}");
+        let (status, files, fields) = compare_values(&selected, latest, Format::Utf8, true);
+        assert!(matches!(status, Comparison::Equal));
+        assert!(files.is_empty());
+        assert!(fields.is_empty());
     }
 }

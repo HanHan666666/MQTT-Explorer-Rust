@@ -19,7 +19,7 @@ pub(super) fn input(
     field_menu(
         state,
         configure(Input::new(state)).context_menu(|menu, _, _| menu),
-        false,
+        CopyValue::Omit,
     )
 }
 
@@ -30,7 +30,7 @@ pub(super) fn textarea(
     field_menu(
         state,
         configure(Textarea::new(state)).context_menu(|menu, _, _| menu),
-        false,
+        CopyValue::Omit,
     )
 }
 
@@ -41,12 +41,13 @@ pub(super) fn editor(
     field_menu(
         state,
         configure(Editor::new(state)).context_menu(|menu, _, _| menu),
-        false,
+        CopyValue::Omit,
     )
 }
 
 pub(super) fn value_preview(
     state: &Entity<EditorState>,
+    copy_override: Option<SharedString>,
     configure: impl FnOnce(Editor) -> Editor,
 ) -> impl IntoElement {
     field_menu(
@@ -54,14 +55,20 @@ pub(super) fn value_preview(
         configure(Editor::new(state))
             .readonly(true)
             .context_menu(|menu, _, _| menu),
-        true,
+        copy_override.map_or(CopyValue::Displayed, CopyValue::Override),
     )
+}
+
+enum CopyValue {
+    Omit,
+    Displayed,
+    Override(SharedString),
 }
 
 fn field_menu<M: InputModeKind>(
     state: &Entity<InputBaseState<M>>,
     input: impl IntoElement,
-    copy_value: bool,
+    copy_value: CopyValue,
 ) -> impl IntoElement {
     let state = state.clone();
     // Leave right-click handling enabled on the field so it can position the
@@ -88,8 +95,13 @@ fn field_menu<M: InputModeKind>(
                 menu = menu.menu("Paste", Box::new(Paste)).separator();
             }
             menu = menu.menu("Select All", Box::new(SelectAll));
-            if copy_value {
-                menu = menu.separator().item(copy_value_item(field.value()));
+            let preview = match &copy_value {
+                CopyValue::Omit => None,
+                CopyValue::Displayed => Some(field.value()),
+                CopyValue::Override(preview) => Some(preview.clone()),
+            };
+            if let Some(preview) = preview {
+                menu = menu.separator().item(copy_value_item(preview));
             }
             menu
         })

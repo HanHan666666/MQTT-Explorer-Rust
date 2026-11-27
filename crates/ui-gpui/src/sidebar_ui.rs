@@ -11,7 +11,6 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, PopupMenu},
     theme::Theme,
 };
-use value_diff::Comparison;
 
 pub(super) const VALUE_CARD_INDEX: usize = 1;
 pub(super) const PUBLISH_CARD_INDEX: usize = 2;
@@ -250,7 +249,7 @@ fn history_bar(
 impl Explorer {
     pub(super) fn value_focus(&self, cx: &App) -> Option<FocusHandle> {
         if self.selected_message.is_some() {
-            if self.value_comparison.visible_lines().is_some() {
+            if self.value_comparison.diff_lines().is_some() {
                 return Some(self.value_comparison.model.focus_handle(cx));
             }
             if self
@@ -444,7 +443,9 @@ impl Explorer {
                 .disabled(meta.is_none() || self.value_comparison.loading())
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(
-                        this.fields.preview.read(cx).value().to_string(),
+                        this.value_comparison
+                            .copy_value(this.fields.preview.read(cx))
+                            .to_string(),
                     ));
                 }))
                 .into_any_element(),
@@ -666,12 +667,11 @@ impl Explorer {
             .min_w_0()
             .child(format!("QoS: {}", qos_number(meta.qos)))
             .child(div().italic().child(timestamp));
-        let changed = matches!(self.value_comparison.status, Comparison::Changes { .. });
         let summary = self
             .value_comparison
             .status
             .label(self.value_comparison.selected_is_latest);
-        let value = if let Some(lines) = self.value_comparison.visible_lines() {
+        let value = if let Some(lines) = self.value_comparison.diff_lines() {
             self.value_comparison.sync_highlighting(cx);
             let changes = Diff::new(&self.value_comparison.model)
                 .header_visible(false)
@@ -686,14 +686,10 @@ impl Explorer {
             div()
                 .id("value-code")
                 // Show the whole short payload, and let the diff scroll when it gets longer.
-                .h(ui_px(
-                    lines.clamp(1, 10) as f32 * row_px + if changed { 2. } else { 0. },
-                    cx,
-                ))
+                .h(ui_px(lines.clamp(1, 10) as f32 * row_px + 2., cx))
                 .min_w_0()
                 .child(self.diff_chart_markers(changes, cx))
-                // Both comparisons and JSON with chart markers use Diff, which
-                // has no editor context menu of its own.
+                // Diff has no editor context menu of its own.
                 .context_menu(move |menu, _, cx| {
                     let model = model.read(cx);
                     // Capture what the user opened the menu on. Clicking a menu
@@ -725,26 +721,41 @@ impl Explorer {
                 .child("Empty payload (0 bytes)")
                 .into_any_element()
         } else {
-            let editor = text_menu::value_preview(&self.fields.preview, |editor| {
-                editor
-                    .xsmall()
-                    .appearance(false)
-                    .text_size(ui_px(12., cx))
-                    .line_height(ui_px(16., cx))
-                    .h(ui_px(8. + self.preview_lines as f32 * 16., cx))
-                    .aria_label("Message payload preview")
-            });
+            let gutter_width = ui_px(32., cx);
+            let editor = text_menu::value_preview(
+                &self.fields.preview,
+                self.value_comparison.copy_override.clone(),
+                |editor| {
+                    editor
+                        .xsmall()
+                        .appearance(false)
+                        .text_size(ui_px(12., cx))
+                        .line_height(ui_px(16., cx))
+                        .h(ui_px(8. + self.preview_lines as f32 * 16., cx))
+                        .aria_label("Message payload preview")
+                },
+            );
             div()
-                .flex()
+                .relative()
+                .pl(gutter_width)
                 .bg(editor_surface(cx))
                 .min_w_0()
+                .child(div().min_w_0().overflow_hidden().child(editor))
+                // Prepaint the gutter after the editor so scrolling and resizing
+                // position the chart buttons using the current frame's rows.
                 .child(
                     div()
-                        .w(ui_px(32., cx))
-                        .flex_shrink_0()
-                        .bg(gutter_surface(cx)),
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(gutter_width)
+                        .bg(gutter_surface(cx))
+                        .overflow_hidden()
+                        .when(!self.value_comparison.chart_fields.is_empty(), |gutter| {
+                            gutter.child(self.preview_chart_markers(cx))
+                        }),
                 )
-                .child(div().flex_1().min_w_0().overflow_hidden().child(editor))
                 .into_any_element()
         };
         div()
