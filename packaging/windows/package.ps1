@@ -31,6 +31,13 @@ if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
 # CreateNew prevents an existing destination from being overwritten. Files are
 # streamed directly into the archive; no recursive temporary-directory cleanup.
 Add-Type -AssemblyName System.IO.Compression
+# Spend more time on compression once at packaging time. The ZIP still uses
+# standard Deflate, and extraction restores the original executable bytes.
+$compression = if ([Enum]::IsDefined([System.IO.Compression.CompressionLevel], 'SmallestSize')) {
+    [System.IO.Compression.CompressionLevel]::SmallestSize
+} else {
+    [System.IO.Compression.CompressionLevel]::Optimal
+}
 $stream = [System.IO.File]::Open($archive, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
 try {
     $zip = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create, $false)
@@ -41,7 +48,7 @@ try {
             @{ Source = $guide; Name = 'USER-GUIDE.md' }
         )
         foreach ($item in $items) {
-            $entry = $zip.CreateEntry($item.Name, [System.IO.Compression.CompressionLevel]::Optimal)
+            $entry = $zip.CreateEntry($item.Name, $compression)
             $inputStream = [System.IO.File]::OpenRead($item.Source)
             try {
                 $entryStream = $entry.Open()
