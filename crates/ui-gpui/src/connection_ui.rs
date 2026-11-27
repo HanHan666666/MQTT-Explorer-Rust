@@ -3,6 +3,70 @@ use button_ui::ButtonPalette;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::{button::ButtonVariants as _, switch::Switch};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum EndpointKind {
+    #[default]
+    Mqtt,
+    WebSocket,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct TransportChoice {
+    pub(super) endpoint: EndpointKind,
+    pub(super) tls: bool,
+}
+
+impl From<&Transport> for TransportChoice {
+    fn from(transport: &Transport) -> Self {
+        let (endpoint, tls) = match transport {
+            Transport::Tcp { .. } => (EndpointKind::Mqtt, false),
+            Transport::Tls { .. } => (EndpointKind::Mqtt, true),
+            Transport::WebSocket { .. } => (EndpointKind::WebSocket, false),
+            Transport::SecureWebSocket { .. } => (EndpointKind::WebSocket, true),
+        };
+        Self { endpoint, tls }
+    }
+}
+
+impl TransportChoice {
+    pub(super) fn build(
+        self,
+        host: &str,
+        port: u16,
+        basepath: &str,
+        tls: TlsOptions,
+    ) -> Result<(Transport, Option<TlsOptions>), &'static str> {
+        let (active_tls, inactive_tls) = if self.tls {
+            (Some(tls), None)
+        } else if tls.ca_certificate.is_some()
+            || tls.client_certificate.is_some()
+            || tls.client_key.is_some()
+            || tls.key_passphrase.is_some()
+        {
+            (None, Some(tls))
+        } else {
+            (None, None)
+        };
+        let transport = match self.endpoint {
+            EndpointKind::Mqtt => {
+                let host = tcp_host(host)?.to_owned();
+                match active_tls {
+                    Some(tls) => Transport::Tls { host, port, tls },
+                    None => Transport::Tcp { host, port },
+                }
+            }
+            EndpointKind::WebSocket => {
+                let url = websocket_url(host, port, basepath, self.tls)?;
+                match active_tls {
+                    Some(tls) => Transport::SecureWebSocket { url, tls },
+                    None => Transport::WebSocket { url },
+                }
+            }
+        };
+        Ok((transport, inactive_tls))
+    }
+}
+
 fn field(label: &'static str, state: &Entity<InputState>, cx: &App) -> AnyElement {
     div()
         .flex()
@@ -94,7 +158,7 @@ fn ipv6_literal(host: &str) -> Option<&str> {
     address.parse::<std::net::Ipv6Addr>().ok().map(|_| host)
 }
 
-pub(super) fn tcp_host(host: &str) -> Result<&str, &'static str> {
+fn tcp_host(host: &str) -> Result<&str, &'static str> {
     const ERROR: &str =
         "Enter only the broker hostname or IP in Host. Set Protocol and Port separately.";
     let host = host.trim();
@@ -122,12 +186,7 @@ pub(super) fn tcp_host(host: &str) -> Result<&str, &'static str> {
     }
 }
 
-pub(super) fn websocket_url(
-    host: &str,
-    port: u16,
-    path: &str,
-    tls: bool,
-) -> Result<String, &'static str> {
+fn websocket_url(host: &str, port: u16, path: &str, tls: bool) -> Result<String, &'static str> {
     let ipv6 = host.parse::<std::net::Ipv6Addr>().ok();
     let host = ipv6.map_or_else(|| host.to_owned(), |ip| format!("[{ip}]"));
     let host = url::Host::parse(&host)
@@ -308,8 +367,8 @@ impl Explorer {
             .as_ref()
             .map(|s| s.profiles.clone())
             .unwrap_or_default();
-        let tls = self.transport % 2 == 1;
-        let ws = self.transport >= 2;
+        let TransportChoice { endpoint, tls } = self.transport;
+        let ws = endpoint == EndpointKind::WebSocket;
         let host = self.fields.host.read(cx).value();
         let port = self.fields.port.read(cx).value();
         let current_uri = if host.is_empty() {
@@ -796,7 +855,7 @@ impl Explorer {
                             "Encryption (tls)",
                             tls,
                             None,
-                            |this, checked| this.transport = (this.transport / 2) * 2 + usize::from(checked),
+                            |this, checked| this.transport.tls = checked,
                             cx,
                         ).w(ui_px(130., cx))),
                 )
@@ -814,20 +873,20 @@ impl Explorer {
                                 .child(
                                     Button::new("modal-transport")
                                         .ghost()
-                                        .label(if self.transport < 2 {
-                                            "mqtt ▾"
-                                        } else {
+                                        .label(if ws {
                                             "ws ▾"
+                                        } else {
+                                            "mqtt ▾"
                                         })
                                         .accessibility_label("Protocol")
                                         .dropdown_menu(move |menu, _, _| {
-                                            [("mqtt:// (Standard)", false), ("ws:// (WebSocket)", true)].into_iter().fold(menu, |menu, (label, websocket)| {
+                                            [("mqtt:// (Standard)", EndpointKind::Mqtt, ""), ("ws:// (WebSocket)", EndpointKind::WebSocket, "ws")].into_iter().fold(menu, |menu, (label, choice, basepath)| {
                                                 let view = protocol_view.clone();
-                                                menu.item(PopupMenuItem::new(label).checked(websocket == ws).on_click(move |_, window, cx| {
+                                                menu.item(PopupMenuItem::new(label).checked(choice == endpoint).on_click(move |_, window, cx| {
                                                     let _ = view.update(cx, |this, cx| {
-                                                        if websocket != (this.transport >= 2) {
-                                                            this.transport = usize::from(websocket) * 2 + this.transport % 2;
-                                                            this.fields.basepath.update(cx, |state, cx| state.set_value(if websocket { "ws" } else { "" }, window, cx));
+                                                        if choice != this.transport.endpoint {
+                                                            this.transport.endpoint = choice;
+                                                            this.fields.basepath.update(cx, |state, cx| state.set_value(basepath, window, cx));
                                                             cx.notify();
                                                         }
                                                     });
@@ -1068,7 +1127,80 @@ impl Explorer {
 
 #[cfg(test)]
 mod tests {
-    use super::{tcp_host, uri_host, websocket_fields, websocket_url};
+    use super::{
+        EndpointKind, TlsOptions, Transport, TransportChoice, tcp_host, uri_host, websocket_fields,
+        websocket_url,
+    };
+
+    #[test]
+    fn transport_choice_round_trips_each_protocol_and_tls_combination() {
+        let tls = TlsOptions {
+            ca_certificate: Some("fixture-ca.pem".into()),
+            client_certificate: Some("fixture-cert.pem".into()),
+            client_key: Some("fixture-key.pem".into()),
+            key_passphrase: Some(domain::CredentialReference("fixture-reference".into())),
+        };
+        let host = "broker.example";
+        let port = 1884;
+        let basepath = "mqtt?version=2";
+        for (endpoint, encrypted, expected) in [
+            (
+                EndpointKind::Mqtt,
+                false,
+                Transport::Tcp {
+                    host: host.into(),
+                    port,
+                },
+            ),
+            (
+                EndpointKind::Mqtt,
+                true,
+                Transport::Tls {
+                    host: host.into(),
+                    port,
+                    tls: tls.clone(),
+                },
+            ),
+            (
+                EndpointKind::WebSocket,
+                false,
+                Transport::WebSocket {
+                    url: "ws://broker.example:1884/mqtt?version=2".into(),
+                },
+            ),
+            (
+                EndpointKind::WebSocket,
+                true,
+                Transport::SecureWebSocket {
+                    url: "wss://broker.example:1884/mqtt?version=2".into(),
+                    tls: tls.clone(),
+                },
+            ),
+        ] {
+            let choice = TransportChoice {
+                endpoint,
+                tls: encrypted,
+            };
+            assert_eq!(TransportChoice::from(&expected), choice);
+            let (transport, inactive_tls) =
+                choice.build(host, port, basepath, tls.clone()).unwrap();
+            assert_eq!(transport, expected);
+            assert_eq!(inactive_tls.as_ref(), (!encrypted).then_some(&tls));
+        }
+        let empty_tls = TlsOptions {
+            ca_certificate: None,
+            client_certificate: None,
+            client_key: None,
+            key_passphrase: None,
+        };
+        assert_eq!(
+            TransportChoice::default()
+                .build(host, port, basepath, empty_tls)
+                .unwrap()
+                .1,
+            None
+        );
+    }
 
     #[test]
     fn stored_websocket_urls_round_trip_through_the_classic_form() {

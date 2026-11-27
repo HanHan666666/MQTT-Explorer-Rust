@@ -24,6 +24,7 @@ mod value_chart;
 mod value_diff;
 
 use app_core::{CoreHandle, Format, Snapshot};
+use connection_ui::TransportChoice;
 use domain::{
     ConnectionId, ConnectionProfile, MessageId, MessageMeta, ProtocolVersion, ProxyKind,
     ProxyOptions, PublishProperties, QoS, TlsOptions, TopicFilter, TopicId, TopicName, Transport,
@@ -317,7 +318,7 @@ pub struct Explorer {
     chart_fraction: f32,
     chart_dragging: bool,
     protocol: ProtocolVersion,
-    transport: usize,
+    transport: TransportChoice,
     validate_certificate: bool,
     editor_subscription_qos: QoS,
     proxy_kind: usize,
@@ -654,7 +655,7 @@ impl Explorer {
             chart_fraction: 0.42,
             chart_dragging: false,
             protocol: ProtocolVersion::V5,
-            transport: 0,
+            transport: TransportChoice::default(),
             validate_certificate: true,
             editor_subscription_qos: QoS::AtMostOnce,
             proxy_kind: 0,
@@ -1822,20 +1823,6 @@ impl Explorer {
                 return;
             }
         };
-        let address = if self.transport >= 2 {
-            let basepath = self.fields.basepath.read(cx).value();
-            connection_ui::websocket_url(&host, port, &basepath, self.transport % 2 == 1)
-        } else {
-            connection_ui::tcp_host(&host).map(str::to_owned)
-        };
-        let address = match address {
-            Ok(address) => address,
-            Err(error) => {
-                self.error = Some(error.into());
-                cx.notify();
-                return;
-            }
-        };
         let id = self.edit_id.unwrap_or_default();
         let old = self.original_profile.as_ref();
         let path = |state: &Entity<InputState>| {
@@ -1850,24 +1837,14 @@ impl Explorer {
                 .and_then(ConnectionProfile::saved_tls)
                 .and_then(|tls| tls.key_passphrase.clone()),
         };
-        let inactive_tls = (self.transport.is_multiple_of(2)
-            && (tls.ca_certificate.is_some()
-                || tls.client_certificate.is_some()
-                || tls.client_key.is_some()
-                || tls.key_passphrase.is_some()))
-        .then(|| tls.clone());
-        let transport = match self.transport {
-            0 => Transport::Tcp {
-                host: address,
-                port,
-            },
-            1 => Transport::Tls {
-                host: address,
-                port,
-                tls,
-            },
-            2 => Transport::WebSocket { url: address },
-            _ => Transport::SecureWebSocket { url: address, tls },
+        let basepath = self.fields.basepath.read(cx).value();
+        let (transport, inactive_tls) = match self.transport.build(&host, port, &basepath, tls) {
+            Ok(transport) => transport,
+            Err(error) => {
+                self.error = Some(error.into());
+                cx.notify();
+                return;
+            }
         };
         let proxy_host = self.fields.proxy_host.read(cx).value().trim().to_owned();
         let proxy = if proxy_host.is_empty() {
@@ -2151,21 +2128,17 @@ impl Explorer {
                 cert = path(&tls.client_certificate);
                 key = path(&tls.client_key);
             }
-            let (host, port, transport) = match p.transport {
-                Transport::Tcp { host, port } => (host, port.to_string(), 0),
-                Transport::Tls { host, port, .. } => (host, port.to_string(), 1),
-                Transport::WebSocket { url } => {
-                    let (host, port, path) = connection_ui::websocket_fields(url);
-                    basepath = path;
-                    (host, port, 2)
+            self.transport = TransportChoice::from(&p.transport);
+            let (host, port) = match p.transport {
+                Transport::Tcp { host, port } | Transport::Tls { host, port, .. } => {
+                    (host, port.to_string())
                 }
-                Transport::SecureWebSocket { url, .. } => {
+                Transport::WebSocket { url } | Transport::SecureWebSocket { url, .. } => {
                     let (host, port, path) = connection_ui::websocket_fields(url);
                     basepath = path;
-                    (host, port, 3)
+                    (host, port)
                 }
             };
-            self.transport = transport;
             (
                 p.name,
                 host,
@@ -2175,7 +2148,7 @@ impl Explorer {
             )
         } else {
             self.protocol = ProtocolVersion::V5;
-            self.transport = 0;
+            self.transport = TransportChoice::default();
             self.validate_certificate = true;
             self.proxy_kind = 0;
             self.clean_start = true;
