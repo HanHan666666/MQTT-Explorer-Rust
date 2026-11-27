@@ -3,7 +3,7 @@ use bytes::Bytes;
 use domain::{
     ConnectionId, MessageId, MessageMeta, PayloadState, PublishProperties, QoS, TopicId, TopicName,
 };
-use rusqlite::{Connection, MAIN_DB, OptionalExtension, params};
+use rusqlite::{Connection, MAIN_DB, OptionalExtension, Transaction, params};
 use std::{
     collections::HashMap,
     num::NonZeroU16,
@@ -674,12 +674,35 @@ impl Repository {
     }
     pub fn clear_connection(&mut self, id: ConnectionId) -> Result<(), Error> {
         let tx = self.connection.transaction()?;
-        let id = id.0.to_string();
-        tx.execute("DELETE FROM tombstones WHERE profile_id=?1", [&id])?;
-        tx.execute("DELETE FROM profiles WHERE id=?1", [&id])?;
+        Self::delete_profile_rows(&tx, "main", id)?;
         tx.commit()?;
         Ok(())
     }
+
+    /// Delete one profile's archive in the caller's transaction without
+    /// committing it. The connection must have foreign keys enabled and an
+    /// initialized archive attached as `history`.
+    pub fn clear_attached_connection(tx: &Transaction<'_>, id: ConnectionId) -> Result<(), Error> {
+        Self::delete_profile_rows(tx, "history", id)
+    }
+
+    fn delete_profile_rows(
+        tx: &Transaction<'_>,
+        schema: &'static str,
+        id: ConnectionId,
+    ) -> Result<(), Error> {
+        let key = id.0.to_string();
+        tx.execute(
+            &format!("DELETE FROM {schema}.tombstones WHERE profile_id=?1"),
+            [&key],
+        )?;
+        tx.execute(
+            &format!("DELETE FROM {schema}.profiles WHERE id=?1"),
+            [&key],
+        )?;
+        Ok(())
+    }
+
     /// Clear the entire local archive in one transaction. These profile rows
     /// own archived topics and messages; connection settings are stored separately.
     pub fn clear_all(&mut self) -> Result<(), Error> {

@@ -2658,10 +2658,7 @@ impl Worker {
                             .config
                             .begin_profile_deletion(id)
                             .map_err(|_| CoreError::Configuration)?;
-                        let key = id.0.to_string();
-                        tx.execute("DELETE FROM history.tombstones WHERE profile_id=?1", [&key])
-                            .map_err(|_| CoreError::Storage)?;
-                        tx.execute("DELETE FROM history.profiles WHERE id=?1", [&key])
+                        Repository::clear_attached_connection(&tx, id)
                             .map_err(|_| CoreError::Storage)?;
                         tx.commit().map_err(|_| CoreError::Storage)?;
                         self.settings

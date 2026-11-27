@@ -1561,47 +1561,104 @@ async fn deleting_profile_removes_its_committed_archive_and_keeps_other_profiles
 
 #[tokio::test]
 async fn failed_profile_deletion_preserves_config_and_history_after_reopen() {
+    use archive_sqlite::repository::RetentionPolicy;
+    use std::time::Duration;
+
     for database in ["config.sqlite", "history.sqlite"] {
         let path = temp_path();
-        let profile = profile();
+        let target = profile();
+        let unrelated = profile();
         let core = CoreHandle::open(path.clone()).unwrap();
-        core.upsert_profile_with_password(profile.clone(), None)
+        core.upsert_profile_with_password(target.clone(), None)
+            .await
+            .unwrap();
+        core.upsert_profile_with_password(unrelated.clone(), None)
             .await
             .unwrap();
         core.shutdown().await.unwrap();
-        let message = MessageId::new();
+        let target_message = MessageId::new();
+        let unrelated_message = MessageId::new();
+        let expired_message = MessageId::new();
+        let target_payload = Bytes::from_static(b"target\0\xff");
+        let unrelated_payload = Bytes::from_static(b"unrelated\0\x80");
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let record = |connection_id, id, received_at, payload: Bytes| ArchiveRecord {
+            topic: TopicName::new("deletion/test").unwrap(),
+            meta: MessageMeta {
+                id,
+                connection_id,
+                topic_id: TopicId(1),
+                received_at,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                duplicate: false,
+                payload_len: payload.len() as u64,
+                properties: None,
+                payload_state: PayloadState::PendingArchive,
+            },
+            payload,
+        };
         {
             let mut archive = Repository::open(path.join("history.sqlite")).unwrap();
             archive
-                .append_batch(&[ArchiveRecord {
-                    topic: TopicName::new("deletion/test").unwrap(),
-                    meta: MessageMeta {
-                        id: message,
-                        connection_id: profile.id,
-                        topic_id: TopicId(1),
-                        received_at: SystemTime::now(),
-                        qos: QoS::AtMostOnce,
-                        retain: false,
-                        duplicate: false,
-                        payload_len: 1,
-                        properties: None,
-                        payload_state: PayloadState::PendingArchive,
-                    },
-                    payload: Bytes::from_static(b"x"),
-                }])
+                .append_batch(&[
+                    record(target.id, target_message, at(3), target_payload.clone()),
+                    record(
+                        unrelated.id,
+                        unrelated_message,
+                        at(3),
+                        unrelated_payload.clone(),
+                    ),
+                    record(
+                        target.id,
+                        expired_message,
+                        at(1),
+                        Bytes::from_static(b"expired"),
+                    ),
+                ])
                 .unwrap();
+            let pruned = archive
+                .prune(RetentionPolicy {
+                    max_logical_bytes: None,
+                    max_messages: None,
+                    before: Some(at(2)),
+                    max_tombstones: 10,
+                })
+                .unwrap();
+            assert_eq!(pruned.messages, 1);
         }
-        rusqlite::Connection::open(path.join(database)).unwrap().execute_batch(
-            "CREATE TRIGGER refuse_delete BEFORE DELETE ON profiles BEGIN SELECT RAISE(ABORT,'test refusal'); END;"
-        ).unwrap();
+        rusqlite::Connection::open(path.join(database))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_delete BEFORE DELETE ON profiles WHEN OLD.id = '{}' \
+                 BEGIN SELECT RAISE(ABORT,'test refusal'); END;",
+                target.id.0
+            ))
+            .unwrap();
         let core = CoreHandle::open(path.clone()).unwrap();
-        assert!(core.delete_profile(profile.id).await.is_err());
+        assert!(core.delete_profile(target.id).await.is_err());
         core.shutdown().await.unwrap();
         let reopened = CoreHandle::open(path.clone()).unwrap();
-        assert_eq!(reopened.profiles().await.unwrap(), [profile]);
-        assert!(
-            matches!(reopened.payload(message).await.unwrap(), app_core::PayloadLookup::Present(bytes) if bytes.as_ref() == b"x"),
-            "payload lost after {database} refused deletion"
+        let profiles = reopened.profiles().await.unwrap();
+        assert_eq!(
+            profiles.len(),
+            2,
+            "profile count after {database} refused deletion"
+        );
+        assert!(profiles.contains(&target));
+        assert!(profiles.contains(&unrelated));
+        for (id, payload) in [
+            (target_message, target_payload),
+            (unrelated_message, unrelated_payload),
+        ] {
+            assert_eq!(
+                reopened.payload(id).await.unwrap(),
+                app_core::PayloadLookup::Present(payload)
+            );
+        }
+        assert_eq!(
+            reopened.payload(expired_message).await.unwrap(),
+            app_core::PayloadLookup::Expired
         );
         reopened.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(path);
