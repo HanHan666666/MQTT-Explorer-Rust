@@ -61,7 +61,7 @@ impl Explorer {
         let (Some(core), Some(connection), Some(topic)) = (
             self.core.clone(),
             self.selected_connection,
-            self.selected_topic,
+            self.selection.topic(),
         ) else {
             return;
         };
@@ -87,6 +87,7 @@ impl Explorer {
         }
         chart.requested_at = Some(Instant::now());
         let previous = chart.data.clone();
+        let revision = self.selection.topic_revision();
         chart.task = Some(cx.spawn(async move |view, cx| {
             let result = chart_data::load_chart_cached(
                 core,
@@ -99,8 +100,7 @@ impl Explorer {
             )
             .await;
             let _ = view.update(cx, |this, cx| {
-                if this.selected_connection != Some(connection)
-                    || this.selected_topic != Some(topic)
+                if this.selection.topic_revision() != revision
                     || !this.value_open
                     || !this.history_open
                     || !this.scalar_chart.eligible
@@ -166,13 +166,14 @@ impl Explorer {
     }
 
     fn pin_value_chart(&mut self, path: Option<String>, cx: &mut Context<Self>) {
-        let (Some(connection_id), Some(_)) = (self.selected_connection, self.selected_topic) else {
+        let (Some(connection_id), Some(_)) = (self.selected_connection, self.selection.topic())
+        else {
             return;
         };
         self.chart_preview = None;
         let chart = SavedChart {
             connection_id,
-            topic: self.selected_topic_name.clone(),
+            topic: self.selection.topic_path().to_owned(),
             path,
             compression: self.value_comparison.chart_compression,
             interpolation: Default::default(),
@@ -216,11 +217,11 @@ impl Explorer {
         let (Some(core), Some(connection), Some(topic)) = (
             self.core.clone(),
             self.selected_connection,
-            self.selected_topic,
+            self.selection.topic(),
         ) else {
             return;
         };
-        let revision = self.decode_revision;
+        let revision = self.selection.value_revision();
         let compression = self.value_comparison.chart_compression;
         let query_path = path.clone();
         let task = cx.spawn(async move |view, cx| {
@@ -237,7 +238,7 @@ impl Explorer {
             )
             .await;
             let _ = view.update(cx, |this, cx| {
-                if this.decode_revision == revision
+                if this.selection.value_revision() == revision
                     && this.value_open
                     && let Some(preview) = &mut this.chart_preview
                     && preview.path == query_path
@@ -347,7 +348,7 @@ impl Explorer {
         cx: &App,
     ) -> AnyElement {
         let path = &field.path;
-        let revision = self.decode_revision;
+        let revision = self.selection.value_revision();
         let has_history = self.history.rows.len() > 1;
         // Only the marker under the pointer builds the chart overlay.
         let preview = self
@@ -411,7 +412,7 @@ impl Explorer {
             })
             .on_hover(move |hovered, _, cx| {
                 let _ = hover_view.update(cx, |this, cx| {
-                    if this.decode_revision != revision {
+                    if this.selection.value_revision() != revision {
                         return;
                     }
                     if *hovered && has_history {
@@ -429,7 +430,7 @@ impl Explorer {
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 let _ = click_view.update(cx, |this, cx| {
-                    if this.decode_revision == revision {
+                    if this.selection.value_revision() == revision {
                         this.pin_value_chart(Some(click_path.clone()), cx);
                     }
                 });

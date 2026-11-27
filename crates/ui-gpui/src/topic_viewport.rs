@@ -324,7 +324,7 @@ impl UniformListDecoration for TopicViewport {
                                 .and_then(|i| snapshot.topics.get(i))
                                 .is_some_and(|row| {
                                     view.topic_activity
-                                        .age(row.id, view.selected_topic, now)
+                                        .age(row.id, view.selection.topic(), now)
                                         .is_some()
                                 })
                         })
@@ -588,7 +588,10 @@ impl Explorer {
         if self.search == search {
             return;
         }
-        let reveal = search.is_empty().then_some(self.selected_topic).flatten();
+        let reveal = search
+            .is_empty()
+            .then_some(self.selection.topic())
+            .flatten();
         self.search = search;
         self.tree_collapsed = false;
         self.reset_topic_viewport();
@@ -609,7 +612,7 @@ impl Explorer {
                     }
                     this.tree_window_pending = false;
                     match result {
-                        Ok((index, rows)) if this.selected_topic == Some(topic) => {
+                        Ok((index, rows)) if this.selection.topic() == Some(topic) => {
                             this.apply_topic_window(rows);
                             // Do not reselect: preserve the user's Value and History state.
                             this.list_scroll
@@ -632,9 +635,9 @@ impl Explorer {
             if let Some(row) = rows
                 .rows
                 .iter()
-                .find(|row| Some(row.id) == self.selected_topic)
+                .find(|row| Some(row.id) == self.selection.topic())
             {
-                self.selected_topic_stats = Some(row.into());
+                self.selection.set_topic_stats(Some(row.into()));
             }
             self.topic_activity
                 .sync(&rows.rows, SystemTime::now(), Instant::now());

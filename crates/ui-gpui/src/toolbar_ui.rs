@@ -63,7 +63,7 @@ impl Explorer {
                     .iter()
                     .any(|chart| Some(chart.connection_id) == self.selected_connection)
             });
-        let pause = if self.paused {
+        let pause = if self.selection.paused() {
             "Resume live updates"
         } else {
             "Pause live updates"
@@ -104,11 +104,11 @@ impl Explorer {
             .child(
                 tool("live-toggle", pause, cx)
                     .tooltip(pause)
-                    .toggled(self.paused)
-                    .when(self.paused, |button| {
+                    .toggled(self.selection.paused())
+                    .when(self.selection.paused(), |button| {
                         button.child(Icon::new(IconName::Play).size(ui_px(20., cx)))
                     })
-                    .when(!self.paused, |button| {
+                    .when(!self.selection.paused(), |button| {
                         button.child(
                             div()
                                 .size(ui_px(20., cx))
@@ -280,24 +280,15 @@ impl Explorer {
     }
 
     fn toggle_live_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.paused = !self.paused;
+        self.selection.toggle_pause();
         self.history_loading = false;
         self.revision = self.revision.wrapping_add(1);
         self.history_cursor = None;
-        if !self.paused {
+        if !self.selection.paused() {
             self.history.scroll_to_latest();
-            self.selected_message = None;
-            self.decode_revision = self.decode_revision.wrapping_add(1);
-            self.value_comparison.reset();
-            self.chart_preview = None;
+            self.clear_message_view(window, cx);
             self.scalar_chart.eligible = false;
             self.sync_scalar_chart(cx);
-            self.fields
-                .preview
-                .update(cx, |state, cx| state.set_value("", window, cx));
-            self.fields
-                .properties_preview
-                .update(cx, |state, cx| state.set_value("", window, cx));
         }
         cx.notify();
     }

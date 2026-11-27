@@ -133,7 +133,7 @@ impl Explorer {
         if let Some(index) = self.snapshot.as_ref().and_then(|s| {
             s.topics
                 .iter()
-                .position(|row| Some(row.id) == self.selected_topic)
+                .position(|row| Some(row.id) == self.selection.topic())
                 .map(|i| s.topic_start + i)
         }) {
             self.list_scroll
@@ -158,7 +158,7 @@ impl Explorer {
         let current = snapshot
             .topics
             .iter()
-            .position(|row| Some(row.id) == self.selected_topic);
+            .position(|row| Some(row.id) == self.selection.topic());
         let start = snapshot.topic_start;
         let end = start + snapshot.topics.len();
         let jump = match key {
@@ -196,7 +196,7 @@ impl Explorer {
             }
             TreeCommand::Expand(index, expanded) => {
                 let id = snapshot.topics[index].id;
-                if self.selected_topic != Some(id) {
+                if self.selection.topic() != Some(id) {
                     self.select_topic(id, window, cx);
                 }
                 self.set_topic_expanded(id, expanded, cx);

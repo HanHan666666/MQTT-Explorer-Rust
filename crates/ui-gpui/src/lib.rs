@@ -12,6 +12,7 @@ mod list_preview;
 mod menu_ui;
 pub use menu_ui::{NewWindow, QuitApplication};
 mod publish_payload;
+mod selection;
 mod settings_ui;
 mod sidebar_ui;
 mod syntax_ui;
@@ -265,9 +266,7 @@ pub struct Explorer {
     clearing_all_history: bool,
     retained_clear: Option<RetainedClear>,
     selected_connection: Option<ConnectionId>,
-    selected_topic: Option<TopicId>,
-    selected_topic_name: String,
-    selected_message: Option<MessageId>,
+    selection: selection::Selection,
     published: Vec<PublishedEntry>,
     publish_generation: HashMap<ConnectionId, u64>,
     saved_subscriptions: Vec<domain::Subscription>,
@@ -299,7 +298,6 @@ pub struct Explorer {
     tree_expanding: bool,
     tree_window_pending: bool,
     tree_jump: Option<usize>,
-    selected_topic_stats: Option<app_core::TopicStats>,
     topic_selection_revision: u64,
     status_focus: FocusHandle,
     settings_focus: FocusHandle,
@@ -349,14 +347,12 @@ pub struct Explorer {
     history_open: bool,
     publish_history_open: bool,
     settings: Option<app_core::config::AppSettings>,
-    paused: bool,
     topic_head_task: Option<Task<()>>,
     history_loading: bool,
     history_cursor: Option<app_core::HistoryCursor>,
     search: String,
     search_debounce: Option<Task<()>>,
     revision: u64,
-    decode_revision: u64,
     preview_lines: usize,
     detail_scroll: ScrollHandle,
     value_comparison: value_diff::ValueComparison,
@@ -536,7 +532,7 @@ impl Explorer {
                         (
                             core,
                             view.selected_connection,
-                            view.selected_topic,
+                            view.selection.topic(),
                             view.search.clone(),
                             view.revision,
                             view.tree_revision,
@@ -608,9 +604,7 @@ impl Explorer {
             clearing_all_history: false,
             retained_clear: None,
             selected_connection: None,
-            selected_topic: None,
-            selected_topic_name: String::new(),
-            selected_message: None,
+            selection: Default::default(),
             published: Vec::new(),
             publish_generation: HashMap::new(),
             saved_subscriptions: Vec::new(),
@@ -641,7 +635,6 @@ impl Explorer {
             tree_expanding: false,
             tree_window_pending: false,
             tree_jump: None,
-            selected_topic_stats: None,
             topic_selection_revision: 0,
             status_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
@@ -684,7 +677,6 @@ impl Explorer {
             history_open: false,
             publish_history_open: false,
             settings: None,
-            paused: false,
             topic_head_task: None,
             history_loading: false,
             history_cursor: None,
@@ -698,7 +690,6 @@ impl Explorer {
             search: String::new(),
             search_debounce: None,
             revision: 0,
-            decode_revision: 0,
             preview_lines: 1,
             detail_scroll: ScrollHandle::new(),
             value_comparison: value_diff::ValueComparison::new(cx),
@@ -821,19 +812,23 @@ impl Explorer {
                 }
             }
         }
-        self.selected_topic_stats = snapshot.selected_topic_stats;
-        if !self.paused && self.selected_topic.is_some() {
+        self.selection
+            .set_topic_stats(snapshot.selected_topic_stats);
+        if !self.selection.paused() && self.selection.topic().is_some() {
             // A live snapshot that wins the race already has the full page.
             self.topic_head_task = None;
             self.history
                 .replace(&snapshot.messages, snapshot.messages_truncated);
         }
-        let newest = if self.tree_jump.is_none() && self.selected_topic.is_some() && !self.paused {
+        let newest = if self.tree_jump.is_none()
+            && self.selection.topic().is_some()
+            && !self.selection.paused()
+        {
             snapshot
                 .messages
                 .first()
                 .map(|message| message.id)
-                .filter(|id| Some(*id) != self.selected_message)
+                .filter(|id| Some(*id) != self.selection.message())
         } else {
             None
         };
@@ -842,8 +837,7 @@ impl Explorer {
         self.snapshot = Some(snapshot);
         self.finish_tree_jump(window, cx);
         if let Some(id) = newest {
-            self.select_message(id, window, cx);
-            self.paused = false;
+            self.show_message(id, window, cx);
         }
         self.sync_scalar_chart(cx);
         // Opening on every disconnected snapshot would prevent offline
@@ -878,12 +872,8 @@ impl Explorer {
             }
         });
     }
-    fn select_message(&mut self, id: MessageId, window: &mut Window, cx: &mut Context<Self>) {
-        // Freeze the displayed page while inspecting a message so arrivals do
-        // not displace the selected row or move the user's scroll position.
-        self.paused = true;
-        self.selected_message = Some(id);
-        self.decode_revision = self.decode_revision.wrapping_add(1);
+    fn show_message(&mut self, id: MessageId, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection.show_message(id);
         self.chart_preview = None;
         self.load_message_value(id, window, cx);
         cx.notify();
@@ -1136,15 +1126,12 @@ impl Explorer {
             self.notice.clear();
             self.restore_chart_panel(cx);
         }
-        self.selected_topic = None;
-        self.selected_topic_name.clear();
         // The snapshot still contains the previous connection until the next poll.
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.messages.clear();
             snapshot.messages_truncated = false;
             snapshot.message_topics.clear();
         }
-        self.selected_topic_stats = None;
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
         // The composer belongs to the selected broker. Carrying a topic from
         // another profile across this switch makes accidental publish likely.
@@ -1157,7 +1144,7 @@ impl Explorer {
         self.saved_subscriptions.clear();
         self.subscription_search
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.reset_selection(window, cx);
+        self.clear_topic_selection(window, cx);
         self.refresh_subscriptions(cx);
     }
     fn refresh_subscriptions(&mut self, cx: &mut Context<Self>) {
@@ -1234,16 +1221,13 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selected_topic == Some(id) {
+        if !self.selection.select_topic(id, path.clone(), stats) {
             return;
         }
-        self.selected_topic = Some(id);
-        self.selected_topic_name = path.clone();
-        self.selected_topic_stats = stats;
         self.fields
             .topic
             .update(cx, |state, cx| state.set_value(path, window, cx));
-        self.reset_selection(window, cx);
+        self.reset_topic_details(window, cx);
         self.load_topic_head(cx, window);
     }
     /// Select a breadcrumb even when its row is outside the currently loaded
@@ -1288,16 +1272,24 @@ impl Explorer {
         })
         .detach();
     }
-    fn reset_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_topic_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection.clear_topic();
+        self.reset_topic_details(window, cx);
+    }
+
+    fn reset_topic_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scalar_chart = Default::default();
-        self.chart_preview = None;
-        self.selected_message = None;
-        self.paused = false;
         self.topic_head_task = None;
         self.history_loading = false;
         self.history_cursor = None;
         self.revision = self.revision.wrapping_add(1);
-        self.decode_revision = self.decode_revision.wrapping_add(1);
+        self.clear_message_view(window, cx);
+        self.history.clear();
+        cx.notify();
+    }
+
+    fn clear_message_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chart_preview = None;
         self.value_comparison.reset();
         self.fields
             .preview
@@ -1305,8 +1297,6 @@ impl Explorer {
         self.fields
             .properties_preview
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.history.clear();
-        cx.notify();
     }
     fn accept_history_clear(
         &mut self,
@@ -1324,10 +1314,7 @@ impl Explorer {
             snapshot.message_topics.clear();
         }
         self.reset_topic_viewport();
-        self.selected_topic = None;
-        self.selected_topic_stats = None;
-        self.selected_topic_name.clear();
-        self.reset_selection(window, cx);
+        self.clear_topic_selection(window, cx);
         self.chart_workspace
             .update(cx, |charts, cx| charts.invalidate_history(cx));
     }
@@ -1340,7 +1327,7 @@ impl Explorer {
         let (Some(core), Some(connection), Some(topic)) = (
             self.core.clone(),
             self.selected_connection,
-            self.selected_topic,
+            self.selection.topic(),
         ) else {
             return;
         };
@@ -1506,10 +1493,7 @@ impl Explorer {
                                             snapshot.message_topics.clear();
                                         }
                                         this.reset_topic_viewport();
-                                        this.selected_topic = None;
-                                        this.selected_topic_stats = None;
-                                        this.selected_topic_name.clear();
-                                        this.reset_selection(window, cx);
+                                        this.clear_topic_selection(window, cx);
                                     }
                                     this.notice = if delete_profile {
                                         "Connection deleted".into()
@@ -1534,7 +1518,7 @@ impl Explorer {
         let (Some(core), Some(id), Ok(topic)) = (
             self.core.clone(),
             self.selected_connection,
-            TopicName::new(self.selected_topic_name.clone()),
+            TopicName::new(self.selection.topic_path().to_owned()),
         ) else {
             return;
         };
@@ -1586,7 +1570,7 @@ impl Explorer {
         let (Some(core), Some(connection), Some(topic)) = (
             self.core.clone(),
             self.selected_connection,
-            self.selected_topic,
+            self.selection.topic(),
         ) else {
             return;
         };
@@ -1605,7 +1589,7 @@ impl Explorer {
         let Some(cursor) = cursor else {
             return;
         };
-        self.paused = true;
+        self.selection.pause();
         self.history_loading = true;
         let revision = self.revision;
         let remaining = history_ui::MAX_HISTORY_ROWS - self.history.rows.len();
@@ -1614,7 +1598,7 @@ impl Explorer {
                 .history(connection, topic, Some(cursor), remaining.min(200))
                 .await;
             let _ = view.update(cx, |this, cx| {
-                if revision != this.revision || !this.paused {
+                if revision != this.revision || !this.selection.paused() {
                     return;
                 }
                 this.history_loading = false;
@@ -2306,7 +2290,7 @@ impl Render for Explorer {
         let show_activity =
             !cx.reduce_motion() && self.settings.as_ref().is_none_or(|s| s.show_activity);
         let selected = self.selected_connection;
-        let selected_topic = self.selected_topic;
+        let selected_topic = self.selection.topic();
         let topics = self
             .snapshot
             .as_ref()
@@ -2533,7 +2517,7 @@ impl Render for Explorer {
                                         })
                                         .when(quick_preview, |row| row.on_hover(cx.listener(move |this, hovered, window, cx| {
                                             if *hovered
-                                                && this.selected_topic != Some(id)
+                                                && this.selection.topic() != Some(id)
                                             {
                                                 this.select_topic(id, window, cx);
                                             }
@@ -2614,7 +2598,7 @@ impl Render for Explorer {
             .unwrap_or_else(|| {
                 if self.clearing_all_history {
                     "Clearing local history…"
-                } else if self.paused {
+                } else if self.selection.paused() {
                     "Live view paused; use Resume live updates to follow new messages"
                 } else if !self.notice.is_empty() {
                     &self.notice

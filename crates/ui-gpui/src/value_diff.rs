@@ -178,7 +178,7 @@ impl ValueComparison {
 
 impl Explorer {
     pub(super) fn value_compression(&self) -> Compression {
-        self.topic_compression(&self.selected_topic_name)
+        self.topic_compression(self.selection.topic_path())
     }
 
     pub(super) fn topic_compression(&self, path: &str) -> Compression {
@@ -197,18 +197,18 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(connection), Some(_)) = (self.selected_connection, self.selected_topic) else {
+        let (Some(connection), Some(_)) = (self.selected_connection, self.selection.topic()) else {
             return;
         };
         if self.value_compression() != mode {
             let overrides = &mut self.value_comparison.overrides;
-            let topic = &self.selected_topic_name;
+            let topic = self.selection.topic_path();
             overrides.retain(|((id, path), _)| *id != connection || path != topic);
             if mode != Compression::Auto {
                 if overrides.len() >= MAX_OVERRIDES {
                     overrides.pop_front();
                 }
-                overrides.push_back(((connection, topic.clone()), mode));
+                overrides.push_back(((connection, topic.to_owned()), mode));
             }
             // The inline chart's newest message ID can stay the same even when
             // it needs a new set of values under a different decoding mode.
@@ -220,10 +220,8 @@ impl Explorer {
     }
 
     pub(super) fn reload_message_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_message {
-            let paused = self.paused;
-            self.select_message(id, window, cx);
-            self.paused = paused;
+        if let Some(id) = self.selection.message() {
+            self.show_message(id, window, cx);
         } else {
             self.value_comparison.reset();
         }
@@ -262,7 +260,8 @@ impl Explorer {
             .map(super::properties_preview)
             .unwrap_or_else(|| "No MQTT 5 properties".into());
         let reference = self
-            .selected_topic
+            .selection
+            .topic()
             .filter(|_| self.value_comparison.enabled)
             .and_then(|topic| reference_message(rows, topic, id));
         let target = reference.map(|(reference, selected_is_latest)| {
@@ -281,7 +280,7 @@ impl Explorer {
         } else {
             self.format
         };
-        let revision = self.decode_revision;
+        let revision = self.selection.value_revision();
         let compression = self.value_compression();
         let wire_bytes = meta.payload_len;
         // Keep the last complete value on screen until its replacement (including
@@ -297,7 +296,7 @@ impl Explorer {
             )
             .await;
             let _ = view.update_in(cx, |this, window, cx| {
-                if this.decode_revision != revision || this.selected_message != Some(id) {
+                if this.selection.value_revision() != revision {
                     return;
                 }
                 let comparison = &mut this.value_comparison;

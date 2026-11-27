@@ -169,18 +169,18 @@ impl Explorer {
         let (Some(core), Some(connection), Some(topic)) = (
             self.core.clone(),
             self.selected_connection,
-            self.selected_topic,
+            self.selection.topic(),
         ) else {
             return;
         };
         let generation = self.history_generation;
+        let revision = self.selection.topic_revision();
         self.topic_head_task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = core.topic_head(connection, topic, generation).await;
             let _ = view.update_in(cx, |this, window, cx| {
                 // The task is also dropped on a new selection or when a full
                 // snapshot has already supplied the page.
-                if this.selected_connection != Some(connection)
-                    || this.selected_topic != Some(topic)
+                if this.selection.topic_revision() != revision
                     || this.history_generation != generation
                 {
                     return;
@@ -192,9 +192,7 @@ impl Explorer {
                     // when the selected message ID is unchanged.
                     this.history.replace(&page.messages, page.next.is_some());
                     if let Some(message) = page.messages.first() {
-                        let was_paused = this.paused;
-                        this.select_message(message.id, window, cx);
-                        this.paused = was_paused;
+                        this.show_message(message.id, window, cx);
                     }
                 }
                 // If the worker is busy or the topic has just been cleared, the
@@ -212,10 +210,11 @@ impl Explorer {
         self.history
             .scroll
             .scroll_to_item(index, ScrollStrategy::Nearest);
-        if self.selected_message == Some(id) && self.paused {
+        if self.selection.message() == Some(id) && self.selection.paused() {
             cx.notify();
         } else {
-            self.select_message(id, window, cx);
+            self.selection.pause();
+            self.show_message(id, window, cx);
         }
     }
 
@@ -249,7 +248,7 @@ impl Explorer {
                 let rows = &this.history.rows;
                 let current = rows
                     .iter()
-                    .position(|row| Some(row.id) == this.selected_message);
+                    .position(|row| Some(row.id) == this.selection.message());
                 let index = match event.keystroke.key.as_str() {
                     "up" => current.unwrap_or(0).saturating_sub(1),
                     "down" => current.map_or(0, |i| i + 1),
@@ -280,7 +279,7 @@ impl Explorer {
                         .filter_map(|i| this.history.rows.get(i).map(|row| (i, row)))
                         .map(|(index, row)| {
                             let id = row.id;
-                            let picked = Some(id) == this.selected_message;
+                            let picked = Some(id) == this.selection.message();
                             let timestamp = display_time(row.received_at, time);
                             let meta = format!(
                                 "QoS {} · {} B{}",

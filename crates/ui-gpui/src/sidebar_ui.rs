@@ -56,7 +56,7 @@ fn decode_item(
             .checked(mode == current)
             .on_click(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    if this.selected_connection.zip(this.selected_topic) == selection {
+                    if this.selected_connection.zip(this.selection.topic()) == selection {
                         this.set_value_compression(mode, window, cx);
                     }
                 });
@@ -248,16 +248,13 @@ fn history_bar(
 
 impl Explorer {
     pub(super) fn value_focus(&self, cx: &App) -> Option<FocusHandle> {
-        if self.selected_message.is_some() {
+        if self.selection.message().is_some() {
             if self.value_comparison.diff_lines().is_some() {
                 return Some(self.value_comparison.model.focus_handle(cx));
             }
-            if self
-                .history
-                .rows
-                .iter()
-                .any(|message| self.selected_message == Some(message.id) && message.payload_len > 0)
-            {
+            if self.history.rows.iter().any(|message| {
+                self.selection.message() == Some(message.id) && message.payload_len > 0
+            }) {
                 return Some(self.fields.preview.focus_handle(cx));
             }
         }
@@ -308,13 +305,13 @@ impl Explorer {
     }
 
     fn topic_details(&self, connected: bool, cx: &mut Context<Self>) -> AnyElement {
-        let path = &self.selected_topic_name;
+        let path = self.selection.topic_path();
         let tools = [
             icon_button("copy-topic", IconName::Copy, "Copy topic", cx)
                 .disabled(path.is_empty())
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(
-                        this.selected_topic_name.clone(),
+                        this.selection.topic_path().to_owned(),
                     ));
                 }))
                 .into_any_element(),
@@ -378,7 +375,7 @@ impl Explorer {
                         .flex_wrap()
                         .items_center()
                         .gap(ui_px(4., cx))
-                        .when(self.selected_topic.is_some(), |d| {
+                        .when(self.selection.topic().is_some(), |d| {
                             d.children(chunks.into_iter().enumerate().map(
                                 |(index, (part, end))| {
                                     let path = path[..end].to_owned();
@@ -488,7 +485,7 @@ impl Explorer {
                                 )
                             },
                         )
-                        .when(self.selected_topic.is_some(), |d| {
+                        .when(self.selection.topic().is_some(), |d| {
                             d.child(
                                 div()
                                     .flex()
@@ -543,7 +540,7 @@ impl Explorer {
         let format = self.format;
         let view = cx.weak_entity();
         let compression = self.value_compression();
-        let selection = self.selected_connection.zip(self.selected_topic);
+        let selection = self.selected_connection.zip(self.selection.topic());
         let format_menu = icon_button("value-format", IconName::Ellipsis, "Value format", cx)
             .h(ui_px(36., cx))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
@@ -1506,7 +1503,7 @@ impl Explorer {
                         .flex()
                         .flex_col()
                         .gap(ui_px(8., cx))
-                        .when_some(self.selected_topic_stats, |d, topic| {
+                        .when_some(self.selection.topic_stats(), |d, topic| {
                             d.child(
                                 div()
                                     .pt(ui_px(3., cx))
