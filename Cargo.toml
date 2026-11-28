@@ -7,6 +7,7 @@ default-members = ["crates/app-core"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98.1"
+license = "CC-BY-ND-4.0"
 publish = false
 
 [workspace.dependencies]

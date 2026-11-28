@@ -3,6 +3,7 @@ name = "archive-sqlite"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 domain = { path = "../domain" }
