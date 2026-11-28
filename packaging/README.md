@@ -13,6 +13,16 @@ The [packaging workflow](../.github/workflows/packaging.yml) builds and checks t
 
 A runnable package needs the target's desktop and graphics stack. Match the architecture and Linux libc; the glibc artifacts are not Alpine or Void musl builds. The older [Windows portable ZIP](windows/README.md) is a separate local recipe.
 
+## Publishing a tested build
+
+After reviewing the notices and getting successful **Desktop validation** and **Desktop packaging** push runs for the same `master` commit, dispatch the [release workflow](../.github/workflows/release.yml):
+
+```sh
+gh workflow run release.yml --ref master -f validation_run=VALIDATION_RUN_ID -f packaging_run=PACKAGING_RUN_ID
+```
+
+The workflow checks the run provenance, artifact contents and SHA-256 digests, and uses the version in the tested commit. It uploads a draft first, checks the uploaded assets, and creates the version tag at the tested commit before publication. It never overwrites an existing tag or release. If publication fails after creating a draft, inspect that draft and any tag before retrying. No package store is contacted.
+
 ## What the smoke checks cover
 
 The checks exercise the package on the listed runner or container: install, mount, or extract it as appropriate, then check version or startup and exit, depending on the job. Linux graphical smoke uses Xvfb; the Void CI check currently verifies installation and version. See [observed validation results](../docs/VALIDATION.md) for what has actually run.
@@ -29,4 +39,10 @@ Before claiming desktop compatibility, test the installed package on the target 
 
 The project's original work is under [CC BY-ND 4.0](../LICENSE); third-party components retain their own licenses. [Generate and review third-party notices](licenses/README.md) before distribution. Catalogs that require a free or open-source software license may not accept a NoDerivatives license. Check each catalog's current eligibility and distribution terms before proposing a submission.
 
-Future references: [WinGet](https://learn.microsoft.com/en-us/windows/package-manager/package/), [Homebrew Cask](https://docs.brew.sh/Acceptable-Casks), [AUR](https://wiki.archlinux.org/title/AUR_submission_guidelines), [Linyaps Store](https://linyaps.org.cn/en/guide/publishing/uab.html), and [Snap Store](https://snapcraft.io/docs/releasing-your-app/). The current Flatpak recipe is for standalone bundles, not [Flathub submission](https://docs.flathub.org/docs/for-app-authors/submission). [Flathub's policy](https://docs.flathub.org/docs/for-app-authors/requirements#generative-ai-policy) prohibits AI-generated or AI-assisted manifests; any future submission would need a human-written manifest, a human submitter, and disclosure of other included AI-generated material as required.
+Future store and catalog entry points (not submissions):
+
+- **Windows:** [Microsoft Store](https://learn.microsoft.com/en-us/windows/apps/publish/get-started) and [WinGet](https://learn.microsoft.com/en-us/windows/package-manager/package/).
+- **macOS:** [Mac App Store](https://developer.apple.com/app-store/submitting/) and [Homebrew Cask](https://docs.brew.sh/Acceptable-Casks).
+- **Linux stores and catalogs:** [Linyaps Store](https://linyaps.org.cn/en/guide/publishing/uab.html), [Deepin App Store](https://www.deepin.org/en/deliver-applications/), [Snap Store](https://snapcraft.io/docs/releasing-your-app/), and [AppImageHub](https://github.com/AppImage/appimage.github.io).
+- **Distribution repositories and recipe catalogs:** [Debian](https://mentors.debian.net/intro-maintainers/), [Fedora](https://docs.fedoraproject.org/en-US/package-maintainers/Joining_the_Package_Maintainers/), [openSUSE Build Service](https://build.opensuse.org/), [AUR](https://wiki.archlinux.org/title/AUR_submission_guidelines), [Nixpkgs](https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md), [Alpine aports](https://gitlab.alpinelinux.org/alpine/aports), [Void Packages](https://github.com/void-linux/void-packages), [SlackBuilds.org](https://www.slackbuilds.org/guidelines/), [Gentoo](https://wiki.gentoo.org/wiki/Project:GURU), and [Guix](https://guix.gnu.org/manual/en/html_node/Contributing.html).
+- **[Flathub](https://docs.flathub.org/docs/for-app-authors/submission):** the standalone bundle is not a submission. [Flathub's policy](https://docs.flathub.org/docs/for-app-authors/requirements#generative-ai-policy) prohibits AI-generated or AI-assisted manifests; any future submission would need a human-written manifest, a human submitter, and disclosure of other included AI-generated material as required.
