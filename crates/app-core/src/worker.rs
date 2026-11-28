@@ -1290,7 +1290,6 @@ impl CoreHandle {
         std::thread::Builder::new()
             .name("mqtt-export".into())
             .spawn(move || {
-                let _slot = slot;
                 let result = export_file(
                     &handle,
                     connection,
@@ -1300,6 +1299,7 @@ impl CoreHandle {
                     compression,
                     &tx,
                 );
+                drop(slot);
                 let _ = tx.send(result);
             })
             .map_err(|_| CoreError::Export)?;
