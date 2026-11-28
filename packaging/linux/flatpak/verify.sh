@@ -15,7 +15,7 @@ if [[ ! -f $bundle || ! -r $bundle ]]; then
     echo "Expected a readable Flatpak bundle: $bundle" >&2
     exit 2
 fi
-for tool in dbus-daemon dbus-run-session flatpak runuser timeout useradd userdel xauth Xvfb xvfb-run xwininfo; do
+for tool in dbus-daemon dbus-run-session flatpak id pgrep pkill runuser timeout useradd userdel xauth Xvfb xvfb-run xwininfo; do
     if ! command -v "$tool" >/dev/null; then
         echo "Missing tool in the verification environment: $tool" >&2
         exit 2
@@ -26,20 +26,55 @@ work=$(mktemp -d /tmp/mqtt-flatpak-verify.XXXXXXXX)
 account="mqtt-verify-$BASHPID"
 home="$work/home"
 created_user=false
+account_uid=
 bus_pid=
+stop_account_processes() {
+    local signal attempt result
+    if [[ ! $account_uid =~ ^[1-9][0-9]*$ || $(id -u "$account") != "$account_uid" ]]; then
+        echo "Refusing to stop processes: cannot confirm the temporary UID for $account." >&2
+        return 1
+    fi
+    for signal in TERM KILL; do
+        for attempt in {1..20}; do
+            result=0
+            pgrep -U "$account_uid" -u "$account_uid" >/dev/null || result=$?
+            case $result in
+                0) ;;
+                1) return 0 ;;
+                *) return "$result" ;;
+            esac
+            if [[ $signal == KILL || $attempt == 1 ]]; then
+                result=0
+                pkill --signal "$signal" -U "$account_uid" -u "$account_uid" || result=$?
+                if (( result > 1 )); then return "$result"; fi
+            fi
+            sleep 0.1
+        done
+    done
+    result=0
+    pgrep -U "$account_uid" -u "$account_uid" >/dev/null || result=$?
+    if (( result == 1 )); then return 0; fi
+    if (( result > 1 )); then return "$result"; fi
+    echo "Temporary UID $account_uid still has processes after cleanup." >&2
+    return 1
+}
 cleanup() {
-    status=$?
+    local status=$? cleanup_status=0
     trap - EXIT
-    if [[ -n $bus_pid ]]; then kill "$bus_pid" || status=1; fi
-    if [[ $created_user == true ]]; then userdel "$account" || status=1; fi
-    rm -rf -- "$work" || status=1
-    exit "$status"
+    if [[ -n $bus_pid ]]; then kill "$bus_pid" || cleanup_status=1; fi
+    if [[ $created_user == true ]]; then
+        if stop_account_processes; then userdel "$account" || cleanup_status=1; else cleanup_status=1; fi
+    fi
+    rm -rf -- "$work" || cleanup_status=1
+    if (( status != 0 )); then exit "$status"; fi
+    exit "$cleanup_status"
 }
 trap cleanup EXIT
 
 chmod 755 "$work"
 useradd --no-create-home --home-dir "$home" --shell /bin/sh "$account"
 created_user=true
+account_uid=$(id -u "$account")
 install -d -o "$account" -m 700 "$home" "$home/runtime"
 install -m 644 "$bundle" "$work/input.flatpak"
 
