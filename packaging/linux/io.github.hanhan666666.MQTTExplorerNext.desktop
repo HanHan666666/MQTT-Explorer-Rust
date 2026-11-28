@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MQTT Explorer Next
+Comment=Browse MQTT topics and local message history
+Exec=mqtt-explorer-next
+Icon=network-workgroup
+Terminal=false
+Categories=Network;
+Keywords=MQTT;Broker;Topics;

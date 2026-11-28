@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+if [[ $# -ne 1 ]]; then
+    printf 'Usage: bash %s DMG\n' "$0" >&2
+    exit 2
+fi
+
+[[ $(uname -s) == Darwin ]] || fail 'Verify the DMG on a matching macOS host.'
+[[ -f $1 && -r $1 ]] || fail "DMG is not a readable file: $1"
+case $1 in
+    /*) image=$1 ;;
+    *) image=$PWD/$1 ;;
+esac
+
+temp_dir=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+work=$(mktemp -d "$temp_dir/mqtt-explorer-next-verify.XXXXXXXX")
+mountpoint="$work/mount"
+attached=false
+
+cleanup() {
+    if [[ $attached == true ]] && ! hdiutil detach "$mountpoint"; then
+        printf 'Could not detach %s. Temporary files remain in %s.\n' "$mountpoint" "$work" >&2
+        return 1
+    fi
+    if [[ -d $mountpoint ]]; then
+        rmdir "$mountpoint" || return 1
+    fi
+    rm -rf -- "$work"
+}
+
+trap 'status=$?; cleanup || status=$?; exit "$status"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+data_dir="$work/data"
+mkdir "$mountpoint" "$data_dir"
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$image"
+attached=true
+
+app="$mountpoint/MQTT Explorer Next.app"
+plist="$app/Contents/Info.plist"
+executable="$app/Contents/MacOS/mqtt-explorer-next"
+[[ -d $app && -x $executable ]] || fail 'The disk image does not contain an executable app bundle.'
+[[ -f $app/Contents/Resources/EVALUATION.md && -f $app/Contents/Resources/USER-GUIDE.md ]] || fail 'The app bundle is missing its documentation.'
+[[ -L $mountpoint/Applications && $(readlink "$mountpoint/Applications") == /Applications ]] || fail 'The disk image is missing its /Applications link.'
+plutil -lint "$plist"
+[[ $(plutil -extract CFBundleIdentifier raw -o - "$plist") == io.github.hanhan666666.MQTTExplorerNext ]] || fail 'Unexpected app bundle identifier.'
+[[ $(plutil -extract CFBundleExecutable raw -o - "$plist") == mqtt-explorer-next ]] || fail 'Unexpected app bundle executable name.'
+[[ $(plutil -extract CFBundlePackageType raw -o - "$plist") == APPL ]] || fail 'The bundle type is not APPL.'
+[[ $(lipo -archs "$executable") == "$(uname -m)" ]] || fail 'Run the smoke test on a host matching the app architecture.'
+codesign --verify --strict "$app"
+"$executable" --smoke-test --data-dir "$data_dir"
+[[ -f $data_dir/config.sqlite ]] || fail 'The app did not initialize its isolated smoke data.'

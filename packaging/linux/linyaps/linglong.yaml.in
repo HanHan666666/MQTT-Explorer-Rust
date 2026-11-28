@@ -1,0 +1,21 @@
+version: "1"
+
+package:
+  id: io.github.hanhan666666.MQTTExplorerNext
+  name: MQTT Explorer Next
+  version: "@VERSION@"
+  kind: app
+  architecture: x86_64
+  description: Native desktop MQTT client (local evaluation)
+
+base: org.deepin.base/25.2.2
+
+command:
+  - /opt/apps/io.github.hanhan666666.MQTTExplorerNext/files/bin/mqtt-explorer-next
+
+build: |
+  set -eu
+  mkdir -p "$PREFIX"
+  cp -a /project/stage/usr/. "$PREFIX/"
+  sed -i "s|^Exec=mqtt-explorer-next$|Exec=$PREFIX/bin/mqtt-explorer-next|" \
+    "$PREFIX/share/applications/io.github.hanhan666666.MQTTExplorerNext.desktop"
