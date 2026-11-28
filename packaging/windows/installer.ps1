@@ -7,7 +7,9 @@ param(
     [string] $Version,
     [Parameter(Mandatory)]
     [string] $OutputDirectory,
-    [string] $CompilerPath
+    [string] $CompilerPath,
+    [ValidateNotNullOrEmpty()]
+    [string] $Notices
 )
 
 $ErrorActionPreference = 'Stop'
@@ -69,6 +71,19 @@ if ($compiler -isnot [System.IO.FileInfo] -or $compiler.Name -ine 'ISCC.exe') {
     throw "CompilerPath must point to Inno Setup's ISCC.exe: $CompilerPath"
 }
 
+$compilerLicensePath = Join-Path $compiler.DirectoryName 'license.txt'
+$compilerLicense = Get-Item -LiteralPath $compilerLicensePath -ErrorAction SilentlyContinue
+$includeCompilerLicense = $compilerLicense -is [System.IO.FileInfo] -and $compilerLicense.Length -gt 0
+if ($Notices) {
+    $noticeFile = Get-Item -LiteralPath $Notices
+    if ($noticeFile -isnot [System.IO.FileInfo] -or $noticeFile.Length -eq 0) {
+        throw "Notices must point to a nonempty file: $Notices"
+    }
+    if (-not $includeCompilerLicense) {
+        throw "Packaging with -Notices requires the Inno Setup license next to ISCC.exe: $compilerLicensePath"
+    }
+}
+
 $staging = [System.IO.Directory]::CreateTempSubdirectory('mqtt-explorer-inno-')
 try {
     $stagedScript = Join-Path $staging.FullName 'setup.iss'
@@ -78,8 +93,17 @@ try {
     [System.IO.File]::Copy($source.FullName, $stagedExecutable, $false)
     [System.IO.File]::Copy((Join-Path $workspace 'packaging/EVALUATION.md'), (Join-Path $staging.FullName 'EVALUATION.md'), $false)
     [System.IO.File]::Copy((Join-Path $workspace 'docs/UI.md'), (Join-Path $staging.FullName 'USER-GUIDE.md'), $false)
+    [System.IO.File]::Copy((Join-Path $workspace 'LICENSE'), (Join-Path $staging.FullName 'LICENSE'), $false)
 
     $nativeArguments = @('/Qp', "/O$($staging.FullName)", "/DAppVersion=$Version")
+    if ($Notices) {
+        [System.IO.File]::Copy($noticeFile.FullName, (Join-Path $staging.FullName 'THIRD-PARTY-NOTICES'), $false)
+        $nativeArguments += '/DIncludeNotices'
+    }
+    if ($includeCompilerLicense) {
+        [System.IO.File]::Copy($compilerLicense.FullName, (Join-Path $staging.FullName 'INNO-SETUP-LICENSE.txt'), $false)
+        $nativeArguments += '/DIncludeCompilerLicense'
+    }
     if ($versionCore -match '\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z' -and
         -not ($versionCore.Split('.') | Where-Object { [int]$_ -gt [uint16]::MaxValue })) {
         $nativeArguments += "/DAppNumericVersion=$versionCore"

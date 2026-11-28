@@ -5,6 +5,8 @@ param(
     [string] $Installer,
     [Parameter(Mandatory)]
     [string] $Portable,
+    [ValidateNotNullOrEmpty()]
+    [string] $Notices,
     [switch] $DisposableUser
 )
 
@@ -28,7 +30,17 @@ $roamingProject = Join-Path $roaming $projectName
 $localProject = Join-Path $local $projectName
 $installDir = Join-Path $local 'Programs\MQTT Explorer Next'
 $installedExecutable = Join-Path $installDir 'mqtt-explorer-next.exe'
-$installedDocs = @((Join-Path $installDir 'docs\EVALUATION.md'), (Join-Path $installDir 'docs\USER-GUIDE.md'))
+$docDir = Join-Path $installDir 'docs'
+$docNames = @('EVALUATION.md', 'USER-GUIDE.md', 'LICENSE')
+$docHashes = @{ LICENSE = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '../../LICENSE') -Algorithm SHA256).Hash }
+if ($Notices) {
+    $noticeFile = Get-Item -LiteralPath $Notices
+    if ($noticeFile -isnot [System.IO.FileInfo] -or $noticeFile.Length -eq 0) {
+        throw "Notices must point to a nonempty file: $Notices"
+    }
+    $docNames += @('THIRD-PARTY-NOTICES', 'INNO-SETUP-LICENSE.txt')
+    $docHashes['THIRD-PARTY-NOTICES'] = (Get-FileHash -LiteralPath $noticeFile.FullName -Algorithm SHA256).Hash
+}
 $uninstaller = Join-Path $installDir 'unins000.exe'
 $entry = 'io.github.hanhan666666.MQTTExplorerNext_is1'
 $currentUserKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$entry"
@@ -67,8 +79,13 @@ try {
         (Get-FileHash -LiteralPath $portableFile.FullName -Algorithm SHA256).Hash) {
         throw 'Installed executable does not match the portable release executable.'
     }
-    foreach ($doc in $installedDocs) {
-        if (-not (Test-Path -LiteralPath $doc -PathType Leaf)) { throw "Missing installed document: $doc" }
+    foreach ($name in $docNames) {
+        $path = Join-Path $docDir $name
+        $doc = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        if ($doc -isnot [System.IO.FileInfo] -or $doc.Length -eq 0) { throw "Missing or empty installed document: $path" }
+        if ($docHashes.ContainsKey($name) -and (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $docHashes[$name]) {
+            throw "Installed document does not match its source: $path"
+        }
     }
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new($installedExecutable)
@@ -93,6 +110,7 @@ try {
     }
 }
 
+$installedDocs = $docNames | ForEach-Object { Join-Path $docDir $_ }
 foreach ($path in @($installedExecutable, $currentUserKey) + $installedDocs) {
     if (Test-Path -LiteralPath $path) { throw "Uninstall did not remove $path. See $uninstallLog" }
 }

@@ -2,11 +2,11 @@
 set -euo pipefail
 
 if [[ $# != 1 ]]; then
-    echo 'Usage: verify.sh BUNDLE (as root in a disposable Docker container)' >&2
+    echo 'Usage: verify.sh BUNDLE (as root in disposable Docker or on a GitHub-hosted Actions runner)' >&2
     exit 2
 fi
-if [[ $EUID != 0 || ! -f /.dockerenv ]]; then
-    echo 'Run this verifier as root in a disposable Docker container.' >&2
+if [[ $EUID != 0 || ( ! -f /.dockerenv && ( ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ) ) ]]; then
+    echo 'Run this verifier as root in disposable Docker or on a GitHub-hosted Actions runner.' >&2
     exit 2
 fi
 
@@ -17,7 +17,7 @@ if [[ ! -f $bundle || ! -r $bundle ]]; then
 fi
 for tool in dbus-daemon dbus-run-session flatpak runuser timeout useradd userdel xauth Xvfb xvfb-run xwininfo; do
     if ! command -v "$tool" >/dev/null; then
-        echo "Missing tool in the verification container: $tool" >&2
+        echo "Missing tool in the verification environment: $tool" >&2
         exit 2
     fi
 done

@@ -46,6 +46,15 @@ actual_arch=$(lipo -archs "$executable")
 
 temp_dir=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
 workspace=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+[[ -f $workspace/LICENSE && -r $workspace/LICENSE && -s $workspace/LICENSE ]] || fail "Expected a readable, nonempty project LICENSE: $workspace/LICENSE"
+notices=
+if [[ ${THIRD_PARTY_NOTICES+x} ]]; then
+    [[ -f $THIRD_PARTY_NOTICES && -r $THIRD_PARTY_NOTICES && -s $THIRD_PARTY_NOTICES ]] || fail "THIRD_PARTY_NOTICES must point to a readable, nonempty regular file: '$THIRD_PARTY_NOTICES'"
+    case $THIRD_PARTY_NOTICES in
+        /*) notices=$THIRD_PARTY_NOTICES ;;
+        *) notices=$PWD/$THIRD_PARTY_NOTICES ;;
+    esac
+fi
 work=$(mktemp -d "$temp_dir/mqtt-explorer-next-package.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
@@ -53,11 +62,16 @@ trap 'exit 143' TERM
 
 stage="$work/image"
 app="$stage/MQTT Explorer Next.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+resources="$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$resources"
 cp -X "$executable" "$app/Contents/MacOS/mqtt-explorer-next"
 chmod 755 "$app/Contents/MacOS/mqtt-explorer-next"
-cp -X "$workspace/packaging/EVALUATION.md" "$app/Contents/Resources/EVALUATION.md"
-cp -X "$workspace/docs/UI.md" "$app/Contents/Resources/USER-GUIDE.md"
+cp -X "$workspace/packaging/EVALUATION.md" "$resources/EVALUATION.md"
+cp -X "$workspace/docs/UI.md" "$resources/USER-GUIDE.md"
+cp -X "$workspace/LICENSE" "$resources/LICENSE"
+if [[ -n $notices ]]; then
+    cp -X "$notices" "$resources/THIRD-PARTY-NOTICES"
+fi
 ln -s /Applications "$stage/Applications"
 
 plist="$app/Contents/Info.plist"

@@ -18,11 +18,20 @@ export LC_ALL=C
 [[ $(id -u) == 0 && $(apk --print-arch) == x86_64 ]] || {
     echo 'Run as root in an x86_64 Alpine environment.' >&2; exit 1;
 }
-[[ -x $stage/usr/bin/$name ]] && \
-    readelf -h "$stage/usr/bin/$name" | grep -Eq 'Machine:.*(X86-64|x86-64)' && \
-    readelf -lW "$stage/usr/bin/$name" | grep -Fq '[Requesting program interpreter: /lib/ld-musl-x86_64.so.1]' || {
-    echo 'STAGE must contain a dynamically linked x86_64 musl executable.' >&2; exit 1;
-}
+executable=$stage/usr/bin/$name
+if [[ ! -f "$executable" || ! -x "$executable" ]] || ! elf_headers=$(readelf -hlW -- "$executable"); then
+    echo "Could not read ELF headers from staged executable: $executable" >&2
+    exit 1
+fi
+if ! grep -Eq '^[[:blank:]]*Class:[[:blank:]]+ELF64$' <<< "$elf_headers" ||
+    ! grep -Eq '^[[:blank:]]*Machine:.*[Xx]86-64$' <<< "$elf_headers"; then
+    echo "Expected a 64-bit x86-64 ELF executable: $executable" >&2
+    exit 1
+fi
+if [[ $elf_headers != *'[Requesting program interpreter: /lib/ld-musl-x86_64.so.1]'* ]]; then
+    echo "Expected a dynamically linked musl executable with interpreter /lib/ld-musl-x86_64.so.1: $executable" >&2
+    exit 1
+fi
 mkdir -p -- "$output"
 archive="$name-$version-r0.apk"
 [[ ! -e $output/$archive && ! -L $output/$archive ]] || {

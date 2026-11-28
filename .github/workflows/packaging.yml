@@ -23,13 +23,37 @@ permissions:
   contents: read
 
 jobs:
+  notices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Generate release notices from the locked graph
+        run: |
+          mkdir -p dist/notices
+          cargo install cargo-about --locked --version 0.8.4
+          bash packaging/licenses/generate.sh dist/notices/THIRD-PARTY-NOTICES
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: license-notices
+          path: dist/notices/THIRD-PARTY-NOTICES
+          if-no-files-found: error
+          retention-days: 7
+
   windows:
+    needs: notices
     runs-on: windows-2022
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: license-notices
+          path: dist/notices
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
         with:
           key: packaging-release
@@ -52,10 +76,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not read Cargo metadata' }
           $version = ($metadata.packages | Where-Object name -eq 'desktop').version
           New-Item -ItemType Directory -Path dist/windows | Out-Null
-          ./packaging/windows/installer.ps1 -Executable target/release/desktop.exe -Version $version -OutputDirectory dist/windows -CompilerPath (Join-Path $compilerDir 'ISCC.exe')
-          ./packaging/windows/verify-installer.ps1 -Installer "dist/windows/mqtt-explorer-next-$version-windows-x64-setup.exe" -Portable "dist/windows/mqtt-explorer-next-$version-windows-x64.exe" -DisposableUser
+          $notices = 'dist/notices/THIRD-PARTY-NOTICES'
+          ./packaging/windows/installer.ps1 -Executable target/release/desktop.exe -Version $version -OutputDirectory dist/windows -CompilerPath (Join-Path $compilerDir 'ISCC.exe') -Notices $notices
+          ./packaging/windows/verify-installer.ps1 -Installer "dist/windows/mqtt-explorer-next-$version-windows-x64-setup.exe" -Portable "dist/windows/mqtt-explorer-next-$version-windows-x64.exe" -Notices $notices -DisposableUser
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: github.event_name == 'workflow_dispatch' && inputs.retain_packages
+        if: github.event_name == 'push' || inputs.retain_packages
         with:
           name: packages-windows-x64
           path: dist/windows/*.exe
@@ -64,6 +89,7 @@ jobs:
           compression-level: 0
 
   macos:
+    needs: notices
     strategy:
       fail-fast: false
       matrix:
@@ -78,6 +104,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: license-notices
+          path: dist/notices
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
         with:
           key: packaging-release
@@ -87,13 +117,14 @@ jobs:
         timeout-minutes: 5
         env:
           PACKAGE_ARCH: ${{ matrix.arch }}
+          THIRD_PARTY_NOTICES: dist/notices/THIRD-PARTY-NOTICES
         run: |
           version=$(bash packaging/version.sh)
           mkdir -p dist/macos
           bash packaging/macos/package.sh target/release/desktop "$version" "$PACKAGE_ARCH" dist/macos
           bash packaging/macos/verify.sh "dist/macos/mqtt-explorer-next-$version-macos-$PACKAGE_ARCH.dmg"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: github.event_name == 'workflow_dispatch' && inputs.retain_packages
+        if: github.event_name == 'push' || inputs.retain_packages
         with:
           name: packages-macos-${{ matrix.arch }}
           path: dist/macos/*.dmg
@@ -102,19 +133,25 @@ jobs:
           compression-level: 0
 
   linux-glibc:
+    needs: notices
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: license-notices
+          path: dist/notices
       - name: Build the common x86-64 Bookworm executable
         run: |
           mkdir -p dist/linux dist/linux-evaluation
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /source \
             rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e \
             bash packaging/linux/build-bookworm.sh /output/desktop-linux-x64
-          bash packaging/linux/stage.sh dist/desktop-linux-x64 dist/linux-stage
+          THIRD_PARTY_NOTICES=dist/notices/THIRD-PARTY-NOTICES \
+            bash packaging/linux/stage.sh dist/desktop-linux-x64 dist/linux-stage
           echo "PACKAGE_VERSION=$(bash packaging/version.sh)" >> "$GITHUB_ENV"
       - name: Test tar.gz, Debian package, and AppImage on Bookworm
         run: |
@@ -135,11 +172,18 @@ jobs:
             -e PACKAGE_VERSION ghcr.io/void-linux/void-glibc-full sh /source/packaging/linux/ci-void.sh
       - name: Test the installed Flatpak
         run: |
-          docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
-            -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /tmp \
-            -e PACKAGE_VERSION debian:bookworm-slim bash /source/packaging/linux/ci.sh flatpak
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak bubblewrap xdg-dbus-proxy \
+            dbus-x11 x11-utils xauth xvfb
+          if [[ -r /sys/module/apparmor/parameters/enabled && $(cat /sys/module/apparmor/parameters/enabled) == Y ]] &&
+              ! sudo grep -q '^flatpak ' /sys/kernel/security/apparmor/profiles; then
+            sudo apparmor_parser -r /etc/apparmor.d/flatpak
+          fi
+          bundle="dist/linux/mqtt-explorer-next-$PACKAGE_VERSION-linux-x86_64.flatpak"
+          bash packaging/linux/flatpak/package.sh dist/linux-stage "$PACKAGE_VERSION" dist/linux
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash packaging/linux/flatpak/verify.sh "$bundle"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: github.event_name == 'workflow_dispatch' && inputs.retain_packages
+        if: github.event_name == 'push' || inputs.retain_packages
         with:
           name: packages-linux-x86_64-glibc
           path: dist/linux/
@@ -148,16 +192,22 @@ jobs:
           compression-level: 0
 
   alpine:
+    needs: notices
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: license-notices
+          path: dist/notices
       - name: Build the native musl APK
         run: |
           mkdir -p dist/alpine
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /source \
+            -e THIRD_PARTY_NOTICES=/output/notices/THIRD-PARTY-NOTICES \
             rust:1.98.1-alpine3.23@sha256:94a43bda4fd9b71fa3a74621c0982a646f83c7d1a3ba52bb4b7ddfd76d4dca93 \
             sh -ec 'apk add --no-cache bash; bash packaging/linux/alpine/build.sh /output/alpine'
       - name: Install and smoke-test using Alpine 3.23
@@ -165,7 +215,7 @@ jobs:
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist/alpine:/artifacts:ro" alpine:3.23 \
             sh -ec 'apk add --no-cache dbus xvfb xvfb-run xauth mesa-vulkan-swrast font-dejavu; apk add --no-cache --allow-untrusted /artifacts/*.apk; mqtt-explorer-next --version; sh /source/packaging/linux/verify-startup.sh mqtt-explorer-next'
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: github.event_name == 'workflow_dispatch' && inputs.retain_packages
+        if: github.event_name == 'push' || inputs.retain_packages
         with:
           name: packages-alpine-x86_64
           path: dist/alpine/*.apk

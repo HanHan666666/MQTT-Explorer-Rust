@@ -28,6 +28,13 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm
 Source: "mqtt-explorer-next.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "EVALUATION.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "USER-GUIDE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "LICENSE"; DestDir: "{app}\docs"; Flags: ignoreversion
+#ifdef IncludeNotices
+Source: "THIRD-PARTY-NOTICES"; DestDir: "{app}\docs"; Flags: ignoreversion
+#endif
+#ifdef IncludeCompilerLicense
+Source: "INNO-SETUP-LICENSE.txt"; DestDir: "{app}\docs"; Flags: ignoreversion
+#endif
 
 [Icons]
 Name: "{group}\MQTT Explorer Next"; Filename: "{app}\mqtt-explorer-next.exe"

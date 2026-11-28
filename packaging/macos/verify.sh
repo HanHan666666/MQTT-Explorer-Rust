@@ -19,6 +19,16 @@ case $1 in
 esac
 
 temp_dir=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+workspace=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+[[ -f $workspace/LICENSE && -r $workspace/LICENSE && -s $workspace/LICENSE ]] || fail "Expected a readable, nonempty project LICENSE: $workspace/LICENSE"
+notices=
+if [[ ${THIRD_PARTY_NOTICES+x} ]]; then
+    [[ -f $THIRD_PARTY_NOTICES && -r $THIRD_PARTY_NOTICES && -s $THIRD_PARTY_NOTICES ]] || fail "THIRD_PARTY_NOTICES must point to a readable, nonempty regular file: '$THIRD_PARTY_NOTICES'"
+    case $THIRD_PARTY_NOTICES in
+        /*) notices=$THIRD_PARTY_NOTICES ;;
+        *) notices=$PWD/$THIRD_PARTY_NOTICES ;;
+    esac
+fi
 work=$(mktemp -d "$temp_dir/mqtt-explorer-next-verify.XXXXXXXX")
 mountpoint="$work/mount"
 attached=false
@@ -46,8 +56,13 @@ attached=true
 app="$mountpoint/MQTT Explorer Next.app"
 plist="$app/Contents/Info.plist"
 executable="$app/Contents/MacOS/mqtt-explorer-next"
+resources="$app/Contents/Resources"
 [[ -d $app && -x $executable ]] || fail 'The disk image does not contain an executable app bundle.'
-[[ -f $app/Contents/Resources/EVALUATION.md && -f $app/Contents/Resources/USER-GUIDE.md ]] || fail 'The app bundle is missing its documentation.'
+[[ -f $resources/EVALUATION.md && -f $resources/USER-GUIDE.md ]] || fail 'The app bundle is missing its documentation.'
+[[ -f $resources/LICENSE && ! -L $resources/LICENSE ]] && cmp -s "$workspace/LICENSE" "$resources/LICENSE" || fail 'The app bundle is missing the repository LICENSE or its bytes differ.'
+if [[ -n $notices ]]; then
+    [[ -f $resources/THIRD-PARTY-NOTICES && ! -L $resources/THIRD-PARTY-NOTICES ]] && cmp -s "$notices" "$resources/THIRD-PARTY-NOTICES" || fail 'The app bundle is missing THIRD-PARTY-NOTICES or its bytes differ from THIRD_PARTY_NOTICES.'
+fi
 [[ -L $mountpoint/Applications && $(readlink "$mountpoint/Applications") == /Applications ]] || fail 'The disk image is missing its /Applications link.'
 plutil -lint "$plist"
 [[ $(plutil -extract CFBundleIdentifier raw -o - "$plist") == io.github.hanhan666666.MQTTExplorerNext ]] || fail 'Unexpected app bundle identifier.'

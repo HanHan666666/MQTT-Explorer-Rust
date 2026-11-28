@@ -28,8 +28,9 @@ if [[ -e $bundle || -L $bundle ]]; then
     exit 1
 fi
 if [[ ! -x $executable || ! -f $desktop || ! -d $documentation ]] ||
-    ! readelf -h "$executable" | grep -Eq 'Machine:.*(X86-64|x86-64)' ||
-    ! readelf -lW "$executable" | grep -Fq '[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]'; then
+    ! elf_headers=$(LC_ALL=C readelf -hlW -- "$executable") ||
+    ! grep -Eq '^[[:blank:]]*Machine:.*[Xx]86-64$' <<< "$elf_headers" ||
+    [[ $elf_headers != *'[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]'* ]]; then
     echo 'Expected an x86-64 glibc staging tree from packaging/linux/stage.sh.' >&2
     exit 2
 fi

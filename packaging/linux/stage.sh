@@ -20,10 +20,23 @@ case "$libc" in
     *) echo "Unsupported Linux libc: $libc" >&2; exit 2 ;;
 esac
 
-if [[ ! -f "$executable" ]] ||
-    ! readelf -h "$executable" | grep -Eq 'Machine:.*(X86-64|x86-64)' ||
-    ! readelf -lW "$executable" | grep -Fq "[Requesting program interpreter: $interpreter]"; then
-    echo "Expected an x86-64 $libc executable: $executable" >&2
+if [[ ! -f "$executable" ]] || ! elf_headers=$(readelf -hlW -- "$executable"); then
+    echo "Could not read ELF headers from $executable" >&2
+    exit 1
+fi
+if ! grep -Eq '^[[:blank:]]*Class:[[:blank:]]+ELF64$' <<< "$elf_headers" ||
+    ! grep -Eq '^[[:blank:]]*Machine:.*[Xx]86-64$' <<< "$elf_headers"; then
+    echo "Expected a 64-bit x86-64 ELF executable: $executable" >&2
+    exit 1
+fi
+if [[ $elf_headers != *"[Requesting program interpreter: $interpreter]"* ]]; then
+    echo "Expected a dynamically linked $libc executable with interpreter $interpreter: $executable" >&2
+    exit 1
+fi
+
+notices=${THIRD_PARTY_NOTICES:-"$workspace/THIRD-PARTY-NOTICES"}
+if [[ -n ${THIRD_PARTY_NOTICES:-} && ! -f "$notices" ]]; then
+    echo "THIRD_PARTY_NOTICES is not a file: $notices" >&2
     exit 1
 fi
 
@@ -33,8 +46,7 @@ install -Dm644 "$linux_dir/$app_id.desktop" "$stage/usr/share/applications/$app_
 doc="$stage/usr/share/doc/mqtt-explorer-next"
 install -Dm644 "$workspace/docs/UI.md" "$doc/USER-GUIDE.md"
 install -Dm644 "$workspace/packaging/EVALUATION.md" "$doc/EVALUATION.md"
-for notice in LICENSE THIRD-PARTY-NOTICES; do
-    if [[ -f "$workspace/$notice" ]]; then
-        install -m644 "$workspace/$notice" "$doc/$notice"
-    fi
-done
+install -m644 "$workspace/LICENSE" "$doc/LICENSE"
+if [[ -f "$notices" ]]; then
+    install -m644 "$notices" "$doc/THIRD-PARTY-NOTICES"
+fi
