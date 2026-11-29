@@ -190,6 +190,20 @@ class ListingTests(unittest.TestCase):
         self.client.upload_file_bytes.assert_not_called()
         self.client.update_draft.assert_not_called()
 
+    def test_read_only_check_verifies_a_saved_version_without_rewriting_it(self):
+        group, _ = self.prepare("linglong")
+        self.client.update_draft.side_effect = self.save_on_server
+        with patch("builtins.print"):
+            submit.process_group(self.client, group, save_draft=True)
+        self.client.reset_mock()
+        with patch("builtins.print"):
+            submit.process_group(self.client, group, save_draft=False)
+        self.client.get_app_detail.return_value["app_lan_infos"][0]["desc_info"] = "Missing icon attribution"
+        with self.assertRaisesRegex(submit.StoreError, "listing text"):
+            submit.process_group(self.client, group, save_draft=False)
+        self.client.upload_file_bytes.assert_not_called()
+        self.client.update_draft.assert_not_called()
+
     def test_non_draft_and_missing_draft_never_write(self):
         group, _ = self.prepare("linglong")
         self.row["status"] = 52
@@ -241,7 +255,10 @@ class ListingTests(unittest.TestCase):
 
     def test_incomplete_readback_fails_without_a_second_save(self):
         group, _ = self.prepare("deb")
-        with patch.object(submit.time, "sleep"), self.assertRaisesRegex(submit.StoreError, "Draft readback incomplete"):
+        with (
+            patch.object(submit.time, "sleep"),
+            self.assertRaisesRegex(submit.StoreError, "Draft readback incomplete: .*requested release version"),
+        ):
             submit.process_group(self.client, group, save_draft=True)
         self.client.update_draft.assert_called_once()
 
@@ -263,6 +280,27 @@ class ListingTests(unittest.TestCase):
         with patch("builtins.print"):
             submit.process_group(self.client, group, save_draft=True)
         self.client.update_draft.assert_called_once()
+
+    def test_readback_accepts_a_baseline_summary_with_the_complete_selection(self):
+        self.cache.baseline_options["deb:11"] += (BaselineOption("11", "52", "23.1"),)
+        group, _ = self.prepare("deb")
+
+        def save_with_baseline_summary(revision, payload):
+            self.save_on_server(revision, payload)
+            for package in self.client.get_app_detail.return_value["app_origin_pkgs"]:
+                package["baseline"] = [entry for entry in package["baseline"] if entry["id"] != "52"]
+
+        self.client.update_draft.side_effect = save_with_baseline_summary
+        with patch.object(submit.time, "sleep"), patch("builtins.print"):
+            submit.process_group(self.client, group, save_draft=True)
+        self.client.update_draft.assert_called_once()
+        self.client.submit_payload.assert_not_called()
+
+    def test_readback_rejects_a_baseline_summary_that_disagrees_with_the_selection(self):
+        expected = {("11", "51"), ("11", "52"), ("22", "143")}
+        raw = {"baseline": [{"system_platform": 11, "id": "52"}], "supBlineVer": "51,143"}
+        with self.assertRaisesRegex(submit.StoreError, "inconsistent package baseline fields"):
+            listing_policy.store_baselines(raw, expected)
 
 
 if __name__ == "__main__":

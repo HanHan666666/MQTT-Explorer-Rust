@@ -104,7 +104,7 @@ def store_baselines(raw, expected):
                     scoped.update((str(code), identifier) for identifier in baseline_ids_from_value([entry]))
     entry_ids = set(baseline_ids_from_value(entries))
     flat_ids = set(baseline_ids_from_value(raw.get("supBlineVer")))
-    if flat_ids and entry_ids and flat_ids != entry_ids:
+    if flat_ids and not entry_ids.issubset(flat_ids):
         raise StoreError("The store returned inconsistent package baseline fields.")
     for identifier in (entry_ids | flat_ids) - {identifier for _, identifier in scoped}:
         matches = {pair for pair in expected if pair[1] == identifier}
@@ -152,7 +152,7 @@ def verify_listing_policy(group, detail, *, icon_key=None):
         locale = locales.get(lang) or {}
         if (
             not icon_key or locale.get("icon_save_key") != icon_key or len(set(screenshot_keys(locale))) < 3
-            or not locale.get("name") or not locale.get("brief_info") or not locale.get("desc_info")
+            or not locale.get("name") or not locale.get("brief_info") or ICON_CREDIT not in (locale.get("desc_info") or "")
             or (locale.get("update_desc") or "").strip() != notes[lang]["update_desc"]
         ):
             raise StoreError(f"The store did not record the {lang} listing text, icon, screenshots or release note.")

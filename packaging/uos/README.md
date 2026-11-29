@@ -16,7 +16,7 @@ The Gitea job rechecks the public tag and verifies the manifest and all six down
 Dispatch a read-only run using the exact release tag:
 
 ```sh
-gh workflow run uos-store-dispatch.yml --ref master -f release_tag=v0.1.2
+gh workflow run uos-store-dispatch.yml --ref master -f release_tag=v0.1.3
 ```
 
-Check the result in Gitea Actions. To update the existing drafts manually after validation, add `-f save_draft=true`. Do not rerun the GitHub release publisher for an existing tag. The workflow does not change an in-review or published revision. If the portal has no editable draft, create one there first. After a partial or ambiguous save, inspect both drafts before retrying. Use the UOS developer portal to submit each verified draft for review.
+If the drafts already contain this version, the read-only run verifies their stored package digests and listing metadata. Otherwise it verifies the proposed save payload. To update the existing drafts manually after validation, add `-f save_draft=true`. Do not rerun the GitHub release publisher for an existing tag. The workflow does not change an in-review or published revision. If the portal has no editable draft, create one there first. After a partial or ambiguous save, inspect both drafts before retrying. Use the UOS developer portal to submit each verified draft for review.

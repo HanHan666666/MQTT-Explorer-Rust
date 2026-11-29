@@ -148,6 +148,7 @@ def verify_draft(group, detail, expected_files, icon_key, expected_screenshots):
 
 
 def confirm_draft(client, group, identity, expected_files, icon_key, expected_screenshots):
+    reason = "No draft readback received."
     for delay in (0, 2, 4, 8):
         time.sleep(delay)
         try:
@@ -157,9 +158,11 @@ def confirm_draft(client, group, identity, expected_files, icon_key, expected_sc
             verify_draft(group, detail, expected_files, icon_key, expected_screenshots)
             print(f"{group.package_family}: saved draft {identity[0]} for {group.release.release_key} with all three architectures; not submitted for review.")
             return
-        except (OSError, ValueError, RuntimeError):
-            continue
-    raise StoreError("Draft readback incomplete. Inspect the portal before retrying; the save was not repeated.")
+        except StoreError as error:
+            reason = str(error)
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
+            reason = f"Could not read the draft ({type(error).__name__})."
+    raise StoreError(f"Draft readback incomplete: {reason} Inspect the portal before retrying; the save was not repeated.")
 
 
 def process_group(client, group, *, save_draft):
@@ -175,6 +178,10 @@ def process_group(client, group, *, save_draft):
     old_files = {arch: package["file_save_key"] for arch, package in existing_packages.items()}
     if comparison == "same" and any(not package["sha256"] for package in existing_packages.values()):
         raise StoreError("The existing same-version draft packages have no verifiable SHA-256 digests.")
+    if not save_draft and comparison == "same":
+        verify_draft(group, detail, old_files, None, screenshots)
+        print(f"{group.package_family}: verified saved draft {app_id} for {group.release.release_key}; no write.")
+        return
 
     def prepare_payload(*, upload):
         icon = file_ref(client, group.app.icon_path, "icon", upload=upload)
