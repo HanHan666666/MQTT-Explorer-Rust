@@ -5,10 +5,10 @@ Use Linux with Linyaps 1.14 (`ll-builder` and `ll-cli`), binutils, `jq`, a recen
 Stage the target executable with [`../stage.sh`](../stage.sh), or extract the matching binary tarball with `--strip-components=1` into an empty directory. Then package it:
 
 ```sh
-bash packaging/linux/linyaps/package.sh path/to/stage 0.1.0 dist arm64
+bash packaging/linux/linyaps/package.sh path/to/stage 0.1.2 dist arm64
 ```
 
-Accepted targets are `x86_64` (default), `arm64`, and `loong64` (LoongArch64 new-world ABI). The wrapper does not compile Rust. It uses a fresh build directory and writes `dist/mqtt-explorer-next-VERSION-ARCH.uab`; the Linyaps version adds a fourth component. The wrapper rejects executables needing glibc newer than the Deepin base (for example, the v0.1.0 LoongArch64 DEB and tarball).
+Accepted targets are `x86_64` (default), `arm64`, and `loong64` (LoongArch64 new-world ABI). The wrapper does not compile Rust. It uses a fresh build directory and writes `dist/mqtt-explorer-rust-VERSION-ARCH.uab`; the Linyaps version adds a fourth component. The wrapper rejects executables needing glibc newer than the Deepin base.
 
 For a cross-architecture build the wrapper adds `--skip-output-check` and leaves the manifest's target architecture unchanged. Export still needs the target architecture's `cn.org.linyaps.builder.utils` from the Linyaps repository. Linyaps 1.14.4 can copy the target header from those utilities on an x86-64 host without emulating the application. The [verifier](verify.sh) checks the UAB architecture, app metadata, EROFS bundle digest, and staged executable bytes without launching the GUI.
 
@@ -19,10 +19,10 @@ The desktop entry names the executable inside the sandbox; Linyaps wraps it with
 In a disposable graphical session, install the UAB, check library resolution inside the container, and run a startup/exit smoke with an isolated data directory:
 
 ```sh
-app=io.github.hanhan666666.MQTTExplorerNext
-ll-cli install ./dist/mqtt-explorer-next-0.1.0-x86_64.uab
+app=io.github.hanhan666666.MQTTExplorerRust
+ll-cli install ./dist/mqtt-explorer-rust-0.1.2-x86_64.uab
 ll-cli run "$app" -- /bin/sh -ec '
-    executable=/opt/apps/io.github.hanhan666666.MQTTExplorerNext/files/bin/mqtt-explorer-next
+    executable=/opt/apps/io.github.hanhan666666.MQTTExplorerRust/files/bin/mqtt-explorer-rust
     libraries=$(ldd "$executable")
     printf "%s\n" "$libraries"
     case $libraries in *"not found"*) exit 1 ;; esac

@@ -28,7 +28,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 async fn run(protocol: Protocol, ip: IpAddr, port: u16) -> Result<(), Box<dyn Error>> {
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let topic = format!("mqtt-explorer-next/large/{id}");
+    let topic = format!("mqtt-explorer-rust/large/{id}");
     let (client, mut driver) = build(Options {
         protocol,
         client_id: format!("large-{}", &id[..16]),

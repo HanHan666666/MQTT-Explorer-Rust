@@ -66,9 +66,9 @@ if [[ $profile == deepin ]]; then
     export PKG_CONFIG_SYSROOT_DIR="$sysroot"
     export PKG_CONFIG_LIBDIR="$sysroot/usr/lib/loongarch64-linux-gnu/pkgconfig:$sysroot/usr/share/pkgconfig"
 fi
-cargo build --locked --release -p desktop --target "$target" --jobs "${CARGO_BUILD_JOBS:-4}"
+cargo build --locked --release -p mqtt-explorer-rust --target "$target" --jobs "${CARGO_BUILD_JOBS:-4}"
+executable="$CARGO_TARGET_DIR/$target/release/mqtt-explorer-rust"
 if [[ $profile == deepin ]]; then
-    executable="$CARGO_TARGET_DIR/$target/release/desktop"
     versions=$(readelf --version-info "$executable" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu)
     [[ -n $versions ]] || { echo 'No glibc version requirements found in the executable.' >&2; exit 1; }
     while read -r version; do
@@ -79,7 +79,7 @@ if [[ $profile == deepin ]]; then
     done <<< "$versions"
     version_output=$(qemu-loongarch64 "$sysroot/usr/lib/loongarch64-linux-gnu/ld-linux-loongarch-lp64d.so.1" \
         --library-path "$sysroot/usr/lib/loongarch64-linux-gnu" "$executable" --version)
-    [[ $version_output == 'MQTT Explorer Next '* ]] || { echo "Unexpected version output: $version_output" >&2; exit 1; }
+    [[ $version_output == 'MQTT Explorer Rust '* ]] || { echo "Unexpected version output: $version_output" >&2; exit 1; }
     printf '%s\n' "$version_output"
 fi
-install -m755 "$CARGO_TARGET_DIR/$target/release/desktop" "$output"
+install -m755 "$executable" "$output"

@@ -9,8 +9,8 @@ uab=$(realpath -e -- "$1")
 executable=$(realpath -e -- "$2")
 version=$3.0
 arch=$4
-app=io.github.hanhan666666.MQTTExplorerNext
-entry=bin/mqtt-explorer-next
+app=io.github.hanhan666666.MQTTExplorerRust
+entry=bin/mqtt-explorer-rust
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT

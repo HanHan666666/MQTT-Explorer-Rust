@@ -58,7 +58,7 @@ jobs:
         with:
           key: packaging-release
       - name: Build the Windows x64 executable
-        run: cargo build --locked --release -p desktop
+        run: cargo build --locked --release -p mqtt-explorer-rust
       - name: Build installer with pinned Inno Setup
         shell: pwsh
         run: |
@@ -74,11 +74,11 @@ jobs:
           if ($result.ExitCode -ne 0) { Get-Content -LiteralPath $log; throw "Inno Setup bootstrap failed ($($result.ExitCode))" }
           $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Could not read Cargo metadata' }
-          $version = ($metadata.packages | Where-Object name -eq 'desktop').version
+          $version = ($metadata.packages | Where-Object name -eq 'mqtt-explorer-rust').version
           New-Item -ItemType Directory -Path dist/windows | Out-Null
           $notices = 'dist/notices/THIRD-PARTY-NOTICES'
-          ./packaging/windows/installer.ps1 -Executable target/release/desktop.exe -Version $version -OutputDirectory dist/windows -CompilerPath (Join-Path $compilerDir 'ISCC.exe') -Notices $notices
-          ./packaging/windows/verify-installer.ps1 -Installer "dist/windows/mqtt-explorer-next-$version-windows-x64-setup.exe" -Portable "dist/windows/mqtt-explorer-next-$version-windows-x64.exe" -Notices $notices -DisposableUser
+          ./packaging/windows/installer.ps1 -Executable target/release/mqtt-explorer-rust.exe -Version $version -OutputDirectory dist/windows -CompilerPath (Join-Path $compilerDir 'ISCC.exe') -Notices $notices
+          ./packaging/windows/verify-installer.ps1 -Installer "dist/windows/mqtt-explorer-rust-$version-windows-x64-setup.exe" -Portable "dist/windows/mqtt-explorer-rust-$version-windows-x64.exe" -Notices $notices -DisposableUser
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: github.event_name == 'push' || inputs.retain_packages
         with:
@@ -112,7 +112,7 @@ jobs:
         with:
           key: packaging-release
       - name: Build the native macOS executable
-        run: cargo build --locked --release -p desktop
+        run: cargo build --locked --release -p mqtt-explorer-rust
       - name: Build, mount, and smoke-test the DMG
         timeout-minutes: 5
         env:
@@ -121,8 +121,8 @@ jobs:
         run: |
           version=$(bash packaging/version.sh)
           mkdir -p dist/macos
-          bash packaging/macos/package.sh target/release/desktop "$version" "$PACKAGE_ARCH" dist/macos
-          bash packaging/macos/verify.sh "dist/macos/mqtt-explorer-next-$version-macos-$PACKAGE_ARCH.dmg"
+          bash packaging/macos/package.sh target/release/mqtt-explorer-rust "$version" "$PACKAGE_ARCH" dist/macos
+          bash packaging/macos/verify.sh "dist/macos/mqtt-explorer-rust-$version-macos-$PACKAGE_ARCH.dmg"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: github.event_name == 'push' || inputs.retain_packages
         with:
@@ -164,9 +164,9 @@ jobs:
           version=$(bash packaging/version.sh)
           bash packaging/linux/test-glibc-check.sh
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /source \
-            "$BUILD_IMAGE" bash packaging/linux/build-glibc217.sh /output/desktop-linux "$version"
+            "$BUILD_IMAGE" bash packaging/linux/build-glibc217.sh /output/mqtt-explorer-rust "$version"
           THIRD_PARTY_NOTICES=dist/notices/THIRD-PARTY-NOTICES \
-            bash packaging/linux/stage.sh dist/desktop-linux dist/linux-stage gnu "$PACKAGE_ARCH"
+            bash packaging/linux/stage.sh dist/mqtt-explorer-rust dist/linux-stage gnu "$PACKAGE_ARCH"
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
       - name: Test tar.gz, Debian package, and AppImage on Bookworm
         run: |
@@ -176,7 +176,7 @@ jobs:
       - name: Run the tarball executable on Debian 9 and 10
         run: |
           source packaging/linux/architecture.sh
-          archive=/native-archives/mqtt-explorer-next-$PACKAGE_VERSION-linux-$(linux_tar_arch "$PACKAGE_ARCH").tar.gz
+          archive=/native-archives/mqtt-explorer-rust-$PACKAGE_VERSION-linux-$(linux_tar_arch "$PACKAGE_ARCH").tar.gz
           for image in \
             debian:stretch-slim@sha256:abaa313c7e1dfe16069a1a42fa254014780f165d4fd084844602edbe29915e70 \
             debian:buster-slim@sha256:bb3dc79fddbca7e8903248ab916bb775c96ec61014b3d02b4f06043b604726dc; do
@@ -207,7 +207,7 @@ jobs:
               ! sudo grep -q '^flatpak ' /sys/kernel/security/apparmor/profiles; then
             sudo apparmor_parser -r /etc/apparmor.d/flatpak
           fi
-          bundle="dist/linux/mqtt-explorer-next-$PACKAGE_VERSION-linux-x86_64.flatpak"
+          bundle="dist/linux/mqtt-explorer-rust-$PACKAGE_VERSION-linux-x86_64.flatpak"
           bash packaging/linux/flatpak/package.sh dist/linux-stage "$PACKAGE_VERSION" dist/linux
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash packaging/linux/flatpak/verify.sh "$bundle"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
@@ -235,11 +235,11 @@ jobs:
         run: |
           mkdir -p dist/linux
           version=$(bash packaging/version.sh)
-          docker build -t mqtt-explorer-next-loong64 packaging/linux/loong64
+          docker build -t mqtt-explorer-rust-loong64 packaging/linux/loong64
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /source \
-            mqtt-explorer-next-loong64 bash packaging/linux/loong64/build.sh /output/desktop-linux "$version"
+            mqtt-explorer-rust-loong64 bash packaging/linux/loong64/build.sh /output/mqtt-explorer-rust "$version"
           THIRD_PARTY_NOTICES=dist/notices/THIRD-PARTY-NOTICES \
-            bash packaging/linux/stage.sh dist/desktop-linux dist/linux-stage gnu loong64
+            bash packaging/linux/stage.sh dist/mqtt-explorer-rust dist/linux-stage gnu loong64
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
       - name: Test the LoongArch DEB and tar.gz on Forky under QEMU
         run: |
@@ -256,7 +256,7 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-  linux-extras:
+  linux-slackware-nix:
     needs: linux-glibc
     if: github.event_name == 'push' || inputs.retain_packages
     runs-on: ubuntu-24.04
@@ -274,7 +274,7 @@ jobs:
           version=$(bash packaging/version.sh)
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
           mkdir -p dist/extras dist/linux-stage
-          tar -xzf "dist/input/mqtt-explorer-next-$version-linux-x86_64.tar.gz" -C dist/linux-stage --strip-components=1
+          tar -xzf "dist/input/mqtt-explorer-rust-$version-linux-x86_64.tar.gz" -C dist/linux-stage --strip-components=1
       - name: Build and install-test the Slackware-current package
         run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist/extras:/output" \
@@ -287,7 +287,7 @@ jobs:
             bash /source/packaging/linux/nix/package.sh /source/dist/linux-stage "$PACKAGE_VERSION" /output
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: packages-linux-extras-x86_64
+          name: packages-linux-slackware-nix-x86_64
           path: dist/extras/
           if-no-files-found: error
           retention-days: 7
@@ -331,12 +331,12 @@ jobs:
           if [[ $PACKAGE_ARCH == loong64 ]]; then
             docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" \
               debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05 \
-              bash /source/packaging/linux/build-loong64.sh /output/desktop-deepin deepin
+              bash /source/packaging/linux/build-loong64.sh /output/mqtt-explorer-rust-deepin deepin
             THIRD_PARTY_NOTICES=dist/notices/THIRD-PARTY-NOTICES \
-              bash packaging/linux/stage.sh dist/desktop-deepin dist/linux-stage gnu loong64
+              bash packaging/linux/stage.sh dist/mqtt-explorer-rust-deepin dist/linux-stage gnu loong64
           else
             mkdir dist/linux-stage
-            tar -xzf "dist/input/mqtt-explorer-next-$version-linux-$PACKAGE_ARCH.tar.gz" \
+            tar -xzf "dist/input/mqtt-explorer-rust-$version-linux-$PACKAGE_ARCH.tar.gz" \
               -C dist/linux-stage --strip-components=1
           fi
       - name: Export and verify the installable UAB
@@ -375,7 +375,7 @@ jobs:
       - name: Install and smoke-test using Alpine 3.23
         run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist/alpine:/artifacts:ro" alpine:3.23 \
-            sh -ec 'apk add --no-cache dbus xvfb xvfb-run xauth mesa-vulkan-swrast font-dejavu; apk add --no-cache --allow-untrusted /artifacts/*.apk; mqtt-explorer-next --version; sh /source/packaging/linux/verify-startup.sh mqtt-explorer-next'
+            sh -ec 'apk add --no-cache dbus xvfb xvfb-run xauth mesa-vulkan-swrast font-dejavu; apk add --no-cache --allow-untrusted /artifacts/*.apk; mqtt-explorer-rust --version; sh /source/packaging/linux/verify-startup.sh mqtt-explorer-rust'
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: github.event_name == 'push' || inputs.retain_packages
         with:

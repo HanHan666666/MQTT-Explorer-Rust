@@ -4,7 +4,7 @@
 
 The supplied Electron source does not specify a global message limit or publish a sustained rate benchmark. Each topic starts with `RingBuffer<Message>(20000, 100)` in `backend/src/Model/TreeNode.ts`: up to 100 history entries, subject to a nominal 20,000-unit buffer budget based on Base64 string length (`TreeNodeFactory.ts`). This is not a raw-byte or process-memory budget. The buffer can keep a single oversized latest value; the topic's cumulative `messages` counter increments even when earlier entries have been discarded. A tree total of one million messages therefore does not establish that a million messages can be read back.
 
-`ChangeBuffer.ts` stops accepting additions when its estimated pending size reaches 100 million units (24 per message plus Base64 string length). `Tree.ts` batches changes on a 300 ms timer and uses an idle callback where available. The renderer adapts the refresh interval to `max(300 ms, 7 × estimated render time)`. Branch expansion changes local React state, mounts ten children first, then mounts more in idle callbacks. These techniques bound or defer work; none demonstrates an Electron throughput or retention guarantee. Next already virtualizes painting and maintains a bounded working window of 500 rows.
+`ChangeBuffer.ts` stops accepting additions when its estimated pending size reaches 100 million units (24 per message plus Base64 string length). `Tree.ts` batches changes on a 300 ms timer and uses an idle callback where available. The renderer adapts the refresh interval to `max(300 ms, 7 × estimated render time)`. Branch expansion changes local React state, mounts ten children first, then mounts more in idle callbacks. These techniques bound or defer work; none demonstrates an Electron throughput or retention guarantee. The Rust client already virtualizes painting and maintains a bounded working window of 500 rows.
 
 ## Method
 
@@ -16,7 +16,7 @@ Each run used a fresh copy of a real SQLite archive containing exactly **1,000,0
 | Write pressure | 1,600/s × 26 s | 512 B | 1 MiB | 6 s |
 | Long session | 8,000/s × 122 s | 64 B | 256 MiB | 102 s |
 
-`MQTT_NEXT_TOPIC_TIMING=1` logs queue wait, index work, page preparation, history SQL and merge, and archive append/maintenance time without logging topic names or payloads. A follow-up measurement also logged the time from UI reply to render and from render entry to the deferred frame callback. The latter includes GPUI layout/draw and software rendering overhead; it does not isolate GPU or compositor time. The baseline includes the preceding indexed SQLite history query fix.
+The timing probe logs queue wait, index work, page preparation, history SQL and merge, and archive append/maintenance time without logging topic names or payloads. To enable it on current source, set `MQTT_EXPLORER_RUST_TOPIC_TIMING=1`. A follow-up measurement also logged the time from UI reply to render and from render entry to the deferred frame callback. The latter includes GPUI layout/draw and software rendering overhead; it does not isolate GPU or compositor time. The baseline includes the preceding indexed SQLite history query fix.
 
 ## Results
 
@@ -42,6 +42,6 @@ A prototype that also wrote continuously on the core worker under default budget
 
 Windows and Docker Linux passed formatting, the locked workspace check, all **161 tests**, strict all-target Clippy and desktop startup smoke tests. A controlled SQLite write refusal exercised the live flush path, read the original pending bytes via topic history, retried, and reopened both profiles to verify the exact bytes. Linux Xvfb covered mouse expansions and collapses in all three workloads. Wayland, macOS and native Windows pointer timings were not measured.
 
-- [Windows release executable](../../dist/windows-million-topic-tree/MQTT-Explorer-Next.exe), SHA-256 `CC2816176782AB185E5F3B29F671473EC6767EC496A6AE3A354B2645790285A6`. A fresh-data startup and exit passed.
+- Windows release executable, SHA-256 `CC2816176782AB185E5F3B29F671473EC6767EC496A6AE3A354B2645790285A6`. A fresh-data startup and exit passed.
 - Raw click and worker timing logs: [baseline long session](../../dist/windows-million-topic-tree/evidence/baseline-long-session/app.log), [optimized long session](../../dist/windows-million-topic-tree/evidence/indexed-long-session/app.log), [baseline write pressure](../../dist/windows-million-topic-tree/evidence/baseline-write-pressure/click.log), [optimized write pressure](../../dist/windows-million-topic-tree/evidence/indexed-write-pressure/click.log).
 - [Local harness](../../dist/windows-million-topic-tree/evidence/harness/run.sh): place the accompanying files in `/tmp/mqtt-million-live`; initialize a fresh `seed` with `desktop --smoke-test --data-dir seed` and `python3 seed.py seed`. Start the loopback broker on port 18884 in the benchmark environment. Run `sh run.sh ./desktop label default`, `flush`, or `deep` with the saved binary in that directory. Each invocation creates a fresh copy of the seed. The files under `dist/` are local artifacts.

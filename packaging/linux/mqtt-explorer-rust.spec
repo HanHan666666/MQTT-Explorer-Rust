@@ -1,9 +1,9 @@
-Name: mqtt-explorer-next
+Name: mqtt-explorer-rust
 Version: %{app_version}
 Release: 1
 Summary: Native desktop MQTT client
 License: CC-BY-ND-4.0
-URL: https://github.com/HanHan666666/MQTT-Explorer-Next
+URL: https://github.com/HanHan666666/MQTT-Explorer-Rust
 Requires: ca-certificates, dbus-libs, fontconfig, freetype, libwayland-client, vulkan-loader
 
 %description
@@ -14,6 +14,6 @@ mkdir -p "%{buildroot}%{_prefix}"
 cp -a "%{app_stage}/usr/." "%{buildroot}%{_prefix}/"
 
 %files
-%{_bindir}/mqtt-explorer-next
-%{_datadir}/applications/io.github.hanhan666666.MQTTExplorerNext.desktop
-%{_docdir}/mqtt-explorer-next
+%{_bindir}/mqtt-explorer-rust
+%{_datadir}/applications/io.github.hanhan666666.MQTTExplorerRust.desktop
+%{_docdir}/mqtt-explorer-rust

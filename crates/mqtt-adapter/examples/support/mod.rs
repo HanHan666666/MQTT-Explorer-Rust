@@ -11,7 +11,7 @@ pub async fn probe(
 ) -> Result<(), Box<dyn Error>> {
     // UUIDs avoid collisions with concurrent runs. Only fixed sample data is sent.
     let unique = uuid::Uuid::new_v4().simple().to_string();
-    let topic = format!("mqtt-explorer-next/spike/{unique}");
+    let topic = format!("mqtt-explorer-rust/spike/{unique}");
     let (client, mut driver) = build(Options {
         protocol,
         client_id: format!("men-{}", &unique[..16]),

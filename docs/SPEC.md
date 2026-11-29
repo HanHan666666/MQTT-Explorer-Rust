@@ -1,4 +1,4 @@
-# MQTT Explorer Next specification
+# MQTT Explorer Rust specification
 
 Status: architecture baseline; proposed technologies and versions require Phase 0 validation. Derived from the Chinese source specification in the repository. After the Phase -1 documentation commit, this file, [TASKS.md](TASKS.md), and the [ADRs](ADR/) are the direct implementation authority. Update the original design record when architecture changes to avoid divergence.
 

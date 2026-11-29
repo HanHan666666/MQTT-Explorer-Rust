@@ -19,3 +19,7 @@ pub use worker::{
 };
 
 pub use config::{AppSettings, ThemeMode};
+
+pub const APP_NAME: &str = "MQTT Explorer Rust";
+pub const TOPIC_TIMING_ENV: &str = "MQTT_EXPLORER_RUST_TOPIC_TIMING";
+const APP_SLUG: &str = "mqtt-explorer-rust";

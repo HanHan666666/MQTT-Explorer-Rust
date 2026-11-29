@@ -1,13 +1,13 @@
 # Build the compile-check image first using Dockerfile.linux-check.
 # This is a headless X11 lifecycle probe, not physical Linux desktop validation.
-ARG LINUX_CHECK_IMAGE=mqtt-explorer-next-linux-check
+ARG LINUX_CHECK_IMAGE=mqtt-explorer-rust-linux-check
 FROM ${LINUX_CHECK_IMAGE}
 
-RUN cargo build --locked -p desktop -j 4
+RUN cargo build --locked -p mqtt-explorer-rust -j 4
 RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb xauth mesa-vulkan-drivers dbus-x11 fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 ENV XDG_RUNTIME_DIR=/tmp/mqtt-explorer-runtime
 RUN mkdir -p /tmp/mqtt-explorer-runtime && chmod 700 /tmp/mqtt-explorer-runtime
-CMD ["dbus-run-session", "--", "xvfb-run", "-a", "timeout", "30", "/tmp/linux-check-target/debug/desktop", "--smoke-test"]
+CMD ["dbus-run-session", "--", "xvfb-run", "-a", "timeout", "30", "/tmp/linux-check-target/debug/mqtt-explorer-rust", "--smoke-test"]

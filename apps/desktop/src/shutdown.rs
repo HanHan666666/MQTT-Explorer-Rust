@@ -65,7 +65,7 @@ pub(super) fn request(window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, |dialog, _, _| {
         dialog
             .title("Saving message history…")
-            .child("MQTT Explorer will close when saving is complete.")
+            .child("The application will close when saving is complete.")
             .centered()
             .overlay_closable(false)
             .close_button(false)
@@ -85,7 +85,7 @@ pub(super) fn request(window: &mut Window, cx: &mut App) {
                     window.open_alert_dialog(cx, move |alert, _, _| {
                         alert
                             .centered()
-                            .title("Could not close MQTT Explorer")
+                            .title("Could not close the application")
                             .description(match error {
                                 CoreError::Busy => "Wait for active work, including any exports, to finish. Then try closing again.",
                                 _ => "Pending messages could not be saved. Check archive storage under Settings, then try closing again.",

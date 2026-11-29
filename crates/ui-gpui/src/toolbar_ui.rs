@@ -72,7 +72,7 @@ impl Explorer {
         div()
             .id("workspace-toolbar")
             .role(Role::Toolbar)
-            .aria_label("MQTT Explorer toolbar")
+            .aria_label("MQTT Explorer Rust toolbar")
             .overflow_x_scroll()
             .flex_shrink_0()
             .h(ui_px(64., cx))
@@ -97,7 +97,7 @@ impl Explorer {
                         .whitespace_nowrap()
                         .text_size(ui_px(20., cx))
                         .font_weight(FontWeight::MEDIUM)
-                        .child("MQTT Explorer"),
+                        .child(app_core::APP_NAME),
                 )
             })
             .child(self.toolbar_search(show_title, compact, cx))

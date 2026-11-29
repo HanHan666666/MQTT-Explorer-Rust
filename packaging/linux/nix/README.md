@@ -9,7 +9,7 @@ mkdir -p dist/nix
 docker run --rm --platform linux/amd64 -v "$PWD:/source:ro" \
     -v "$PWD/dist/nix:/output" -w /source \
     nixos/nix@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470 \
-    bash packaging/linux/nix/package.sh /source/dist/linux-stage 0.1.0 /output
+    bash packaging/linux/nix/package.sh /source/dist/linux-stage 0.1.2 /output
 ```
 
 The builder uses Nix 2.36.0 and checksum-pinned Nixpkgs
@@ -18,7 +18,7 @@ from `cache.nixos.org`, tests the app-only export in a fresh store, and checks
 `--version` in a temporary profile. It does not test graphical startup, launcher
 integration or dynamically loaded graphics libraries.
 
-`mqtt-explorer-next-0.1.0-nix-x86_64-linux.tar.xz` includes installation
+`mqtt-explorer-rust-0.1.2-nix-x86_64-linux.tar.xz` includes installation
 instructions. It contains only the app's store export and lists its exact runtime
 dependencies, which users fetch from the signed Nix binary cache. It is not an
 offline installer.

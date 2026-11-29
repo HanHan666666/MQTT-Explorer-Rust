@@ -33,7 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     timeout(Duration::from_secs(20), async {
         for protocol in [Protocol::V311, Protocol::V5] {
             let id = uuid::Uuid::new_v4().to_string();
-            let topic = format!("mqtt-explorer-next/will-probe/{id}");
+            let topic = format!("mqtt-explorer-rust/will-probe/{id}");
             let (subscriber, mut receiver) =
                 build(options(protocol, port, format!("sub-{id}"), None))?;
             subscriber.subscribe(&topic, QoS::AtLeastOnce).await?;

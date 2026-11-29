@@ -14,7 +14,7 @@ out=$(realpath -e -- "$3")
 recipe=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$recipe/../architecture.sh"
 
-app=mqtt-explorer-next
+app=mqtt-explorer-rust
 filename=$app-$version-nix-x86_64-linux.tar.xz
 destination=$out/$filename
 [[ ! -e $destination && ! -L $destination ]] || fail "output already exists: $destination"
@@ -67,7 +67,7 @@ package=$work/package
 grep -Fxv "$built" "$work/closure" > "$package/requisites.txt"
 printf '%s\n' "$built" > "$package/store-path.txt"
 nix-store --export "$built" > "$package/app.export"
-printf '# MQTT Explorer Next %s for Nix (x86-64 Linux)\n\n' "$version" > "$package/README.md"
+printf '# MQTT Explorer Rust %s for Nix (x86-64 Linux)\n\n' "$version" > "$package/README.md"
 cat >> "$package/README.md" <<'EOF'
 Requires Nix and runtime dependencies from the signed binary cache at
 `https://cache.nixos.org`. This archive exports only the application store
@@ -95,7 +95,7 @@ nix-env --install "$(cat store-path.txt)"
 
 If the default profile is managed by `nix profile`, choose a separate legacy
 profile with `nix-env --profile PATH --install "$(cat store-path.txt)"`.
-The license, third-party notices and user guide are in `share/doc/mqtt-explorer-next/`
+The license, third-party notices and user guide are in `share/doc/mqtt-explorer-rust/`
 under the installed store path.
 EOF
 printf '\nNixpkgs revision: `%s`.\n' "$revision" >> "$package/README.md"
@@ -123,7 +123,7 @@ nix-store --store "$verify_store" --verify-path "$built"
 profile=$work/profile
 nix-env --option sandbox false --profile "$profile" --install "$built"
 reported_version=$(HOME="$work/verify-home" timeout 20 "$profile/bin/$app" --version)
-[[ $reported_version == "MQTT Explorer Next $version" ]] || fail "unexpected installed version: $reported_version"
+[[ $reported_version == "MQTT Explorer Rust $version" ]] || fail "unexpected installed version: $reported_version"
 
 pending=$(mktemp -d -- "$out/.nix-package.XXXXXXXX")
 install -m644 -- "$archive" "$pending/$filename"

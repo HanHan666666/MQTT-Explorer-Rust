@@ -2,7 +2,7 @@
 
 Source: `7aeab90`. This iteration independently implements interactions inspected in the upstream ZIP while retaining the user-requested stacked detail panels. It does not establish pixel-perfect equivalence.
 
-Local evaluation artifact: [Windows fidelity alpha](../../dist/mqtt-explorer-next-0.1.0-windows-portable-fidelity-alpha.zip), 13,285,015 bytes, SHA-256 `87A08E33D6778D42BFD36B428CDFEF7C17A11257F57AEFCA0D609F0C3785FA7C`. The ZIP contains the release executable and English README/user guide.
+Local evaluation artifact: Windows fidelity alpha, 13,285,015 bytes, SHA-256 `87A08E33D6778D42BFD36B428CDFEF7C17A11257F57AEFCA0D609F0C3785FA7C`. The ZIP contains the release executable and English README/user guide.
 
 ## Automated verification
 
@@ -33,7 +33,7 @@ An actual 1280 × 800 Linux Xvfb/Openbox session used the GPUI OpenGL renderer a
 | Chart controls | Blue color, Big width, move-up, independent pause and horizontal panel resizing changed the rendered view. The Plot dropdown discovered `sample: 2`. |
 | Connection editor | A saved local profile connected through the modal. An additional `#` filter was staged, saved by Connect and received local fixture messages. |
 
-Captured evidence: [charts and JSON in dark mode](../design/images/charts-and-json-dark.png), [restored charts](../design/images/saved-charts-restored.png), [Edit menu](../design/images/edit-menu.png).
+Captured evidence: [charts and JSON in dark mode](https://github.com/HanHan666666/MQTT-Explorer-Rust/blob/f271993a4863dfe421554edb420a92ff8732341b/docs/design/images/charts-and-json-dark.png), [restored charts](https://github.com/HanHan666666/MQTT-Explorer-Rust/blob/f271993a4863dfe421554edb420a92ff8732341b/docs/design/images/saved-charts-restored.png), [Edit menu](https://github.com/HanHan666666/MQTT-Explorer-Rust/blob/f271993a4863dfe421554edb420a92ff8732341b/docs/design/images/edit-menu.png).
 
 ## Limits
 

@@ -65,7 +65,7 @@ fi
 
 {
     cat <<EOF
-MQTT Explorer Next AppImage runtime notices
+MQTT Explorer Rust AppImage runtime notices
 
 This runtime is built from the following upstream sources:
   $runtime_url

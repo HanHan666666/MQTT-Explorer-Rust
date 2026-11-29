@@ -12,8 +12,8 @@ version=$3
 out=$(realpath -e -- "$4")
 arch=${5:-x86_64}
 linux_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-app=mqtt-explorer-next
-app_id=io.github.hanhan666666.MQTTExplorerNext
+app=mqtt-explorer-rust
+app_id=io.github.hanhan666666.MQTTExplorerRust
 executable=$stage/usr/bin/$app
 
 if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ||
@@ -75,8 +75,8 @@ Version: $version
 Architecture: $deb_arch
 Section: net
 Priority: optional
-Maintainer: MQTT Explorer Next contributors
-Homepage: https://github.com/HanHan666666/MQTT-Explorer-Next
+Maintainer: MQTT Explorer Rust contributors
+Homepage: https://github.com/HanHan666666/MQTT-Explorer-Rust
 Depends: libc6 (>= $glibc_min), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libvulkan1, libwayland-client0, libdbus-1-3, ca-certificates
 Recommends: fonts-dejavu-core, xdg-desktop-portal
 Description: Native desktop MQTT client
@@ -86,7 +86,7 @@ EOF
         ;;
     rpm)
         rpmbuild -bb --target "$arch" --define "_topdir $work/rpm" \
-            --define "app_version $version" --define "app_stage $stage" "$linux_dir/mqtt-explorer-next.spec"
+            --define "app_version $version" --define "app_stage $stage" "$linux_dir/$app.spec"
         cp -- "$work/rpm/RPMS/$arch/$filename" "$work/$filename"
         ;;
     appimage)

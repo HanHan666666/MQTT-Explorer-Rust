@@ -29,7 +29,7 @@ if [[ ${THIRD_PARTY_NOTICES+x} ]]; then
         *) notices=$PWD/$THIRD_PARTY_NOTICES ;;
     esac
 fi
-work=$(mktemp -d "$temp_dir/mqtt-explorer-next-verify.XXXXXXXX")
+work=$(mktemp -d "$temp_dir/mqtt-explorer-rust-verify.XXXXXXXX")
 mountpoint="$work/mount"
 attached=false
 
@@ -53,9 +53,9 @@ mkdir "$mountpoint" "$data_dir"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$image"
 attached=true
 
-app="$mountpoint/MQTT Explorer Next.app"
+app="$mountpoint/MQTT Explorer Rust.app"
 plist="$app/Contents/Info.plist"
-executable="$app/Contents/MacOS/mqtt-explorer-next"
+executable="$app/Contents/MacOS/mqtt-explorer-rust"
 resources="$app/Contents/Resources"
 [[ -d $app && -x $executable ]] || fail 'The disk image does not contain an executable app bundle.'
 [[ -f $resources/EVALUATION.md && -f $resources/USER-GUIDE.md ]] || fail 'The app bundle is missing its documentation.'
@@ -65,8 +65,8 @@ if [[ -n $notices ]]; then
 fi
 [[ -L $mountpoint/Applications && $(readlink "$mountpoint/Applications") == /Applications ]] || fail 'The disk image is missing its /Applications link.'
 plutil -lint "$plist"
-[[ $(plutil -extract CFBundleIdentifier raw -o - "$plist") == io.github.hanhan666666.MQTTExplorerNext ]] || fail 'Unexpected app bundle identifier.'
-[[ $(plutil -extract CFBundleExecutable raw -o - "$plist") == mqtt-explorer-next ]] || fail 'Unexpected app bundle executable name.'
+[[ $(plutil -extract CFBundleIdentifier raw -o - "$plist") == io.github.hanhan666666.MQTTExplorerRust ]] || fail 'Unexpected app bundle identifier.'
+[[ $(plutil -extract CFBundleExecutable raw -o - "$plist") == mqtt-explorer-rust ]] || fail 'Unexpected app bundle executable name.'
 [[ $(plutil -extract CFBundlePackageType raw -o - "$plist") == APPL ]] || fail 'The bundle type is not APPL.'
 [[ $(lipo -archs "$executable") == "$(uname -m)" ]] || fail 'Run the smoke test on a host matching the app architecture.'
 codesign --verify --strict "$app"

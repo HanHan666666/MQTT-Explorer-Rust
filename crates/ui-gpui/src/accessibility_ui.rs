@@ -230,7 +230,7 @@ impl Explorer {
         let request = self.tree_request;
         let generation = self.tree_generation;
         let start = self.snapshot.as_ref().map_or(0, |s| s.topic_start);
-        let measure = std::env::var_os("MQTT_NEXT_TOPIC_TIMING").is_some();
+        let measure = std::env::var_os(app_core::TOPIC_TIMING_ENV).is_some();
         let clicked = measure.then(std::time::Instant::now);
         cx.spawn(async move |view, cx| {
             let requested = clicked.map(|_| std::time::Instant::now());

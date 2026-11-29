@@ -1,8 +1,8 @@
 version: "1"
 
 package:
-  id: io.github.hanhan666666.MQTTExplorerNext
-  name: MQTT Explorer Next
+  id: io.github.hanhan666666.MQTTExplorerRust
+  name: MQTT Explorer Rust
   version: "@VERSION@"
   kind: app
   architecture: "@ARCH@"
@@ -11,11 +11,11 @@ package:
 base: org.deepin.base/25.2.2
 
 command:
-  - /opt/apps/io.github.hanhan666666.MQTTExplorerNext/files/bin/mqtt-explorer-next
+  - /opt/apps/io.github.hanhan666666.MQTTExplorerRust/files/bin/mqtt-explorer-rust
 
 build: |
   set -eu
   mkdir -p "$PREFIX"
   cp -a /project/stage/usr/. "$PREFIX/"
-  sed -i "s|^Exec=mqtt-explorer-next$|Exec=$PREFIX/bin/mqtt-explorer-next|" \
-    "$PREFIX/share/applications/io.github.hanhan666666.MQTTExplorerNext.desktop"
+  sed -i "s|^Exec=mqtt-explorer-rust$|Exec=$PREFIX/bin/mqtt-explorer-rust|" \
+    "$PREFIX/share/applications/io.github.hanhan666666.MQTTExplorerRust.desktop"

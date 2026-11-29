@@ -1,7 +1,7 @@
 { pkgs ? import <nixpkgs> { }, stage, version }:
 
 pkgs.stdenv.mkDerivation {
-  pname = "mqtt-explorer-next";
+  pname = "mqtt-explorer-rust";
   inherit version;
   src = stage;
   dontUnpack = true;
@@ -27,7 +27,7 @@ pkgs.stdenv.mkDerivation {
     mkdir -p "$out"
     cp -R "$src/usr/." "$out/"
     chmod -R u+w "$out"
-    wrapProgram "$out/bin/mqtt-explorer-next" \
+    wrapProgram "$out/bin/mqtt-explorer-rust" \
       --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath (with pkgs; [ libGL vulkan-loader wayland libxkbcommon ])}:/run/opengl-driver/lib"
     runHook postInstall
   '';

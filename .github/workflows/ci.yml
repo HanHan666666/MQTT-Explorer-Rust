@@ -35,17 +35,17 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
       - name: Build desktop
-        run: cargo build --locked -p desktop
+        run: cargo build --locked -p mqtt-explorer-rust
       - name: Native startup smoke test
         timeout-minutes: 2
         if: runner.os != 'Linux'
-        run: cargo run --locked -p desktop -- --smoke-test
+        run: cargo run --locked -p mqtt-explorer-rust -- --smoke-test
       - name: Native startup smoke test under X11
         timeout-minutes: 2
         if: runner.os == 'Linux'
         run: |
-          mkdir -p /tmp/mqtt-explorer-runtime
-          chmod 700 /tmp/mqtt-explorer-runtime
-          XDG_RUNTIME_DIR=/tmp/mqtt-explorer-runtime dbus-run-session -- xvfb-run -a timeout 30 cargo run --locked -p desktop -- --smoke-test
+          mkdir -p /tmp/mqtt-explorer-rust-runtime
+          chmod 700 /tmp/mqtt-explorer-rust-runtime
+          XDG_RUNTIME_DIR=/tmp/mqtt-explorer-rust-runtime dbus-run-session -- xvfb-run -a timeout 30 cargo run --locked -p mqtt-explorer-rust -- --smoke-test
       - name: SQLite batch probe
         run: cargo run --locked -p archive-sqlite --bin archive-bench -- ci-archive.db 10000 1024 250

@@ -1,9 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=MQTT Explorer Next
+Name=MQTT Explorer Rust
 Comment=Browse MQTT topics and local message history
-Exec=mqtt-explorer-next
+Exec=mqtt-explorer-rust
 Icon=network-workgroup
+StartupWMClass=io.github.hanhan666666.MQTTExplorerRust
 Terminal=false
 Categories=Network;
 Keywords=MQTT;Broker;Topics;

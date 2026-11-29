@@ -1,9 +1,9 @@
-pkgname=mqtt-explorer-next
-pkgver=${MQTT_EXPLORER_NEXT_PKGVER:?Run the Arch package.sh wrapper}
+pkgname=mqtt-explorer-rust
+pkgver=${MQTT_EXPLORER_RUST_PKGVER:?Run the Arch package.sh wrapper}
 pkgrel=1
 pkgdesc='Native desktop MQTT client (local evaluation)'
 arch=(x86_64)
-url='https://github.com/HanHan666666/MQTT-Explorer-Next'
+url='https://github.com/HanHan666666/MQTT-Explorer-Rust'
 license=(CC-BY-ND-4.0)
 depends=(
   'glibc>=2.36'

@@ -3,11 +3,11 @@
 Build from the repository root and publish every port only to host loopback:
 
 ```text
-docker build -t mqtt-next-fixture scripts/mqtt-fixture
-docker run --rm --name mqtt-next-fixture -p 127.0.0.1:18883:1883 -p 127.0.0.1:18884:8883 -p 127.0.0.1:18080:8080 -p 127.0.0.1:18081:8081 -p 127.0.0.1:18888:8888 mqtt-next-fixture
+docker build -t mqtt-explorer-rust-fixture scripts/mqtt-fixture
+docker run --rm --name mqtt-explorer-rust-fixture -p 127.0.0.1:18883:1883 -p 127.0.0.1:18884:8883 -p 127.0.0.1:18080:8080 -p 127.0.0.1:18081:8081 -p 127.0.0.1:18888:8888 mqtt-explorer-rust-fixture
 ```
 
-Wait for broker startup in the container logs. The fixture creates a fresh one-day test CA and server/client key pairs on each start. Copy only the generated CA, client certificate and private key to a local ignored test directory with `docker cp mqtt-next-fixture:/tmp/mqtt-fixture/certs/ca.crt <directory>`, and similarly for `client.crt` and `client.key`. They are disposable test credentials, never production secrets. Remove them when finished. Server identity covers localhost and 127.0.0.1.
+Wait for broker startup in the container logs. The fixture creates a fresh one-day test CA and server/client key pairs on each start. Copy only the generated CA, client certificate and private key to a local ignored test directory with `docker cp mqtt-explorer-rust-fixture:/tmp/mqtt-fixture/certs/ca.crt <directory>`, and similarly for `client.crt` and `client.key`. They are disposable test credentials, never production secrets. Remove them when finished. Server identity covers localhost and 127.0.0.1.
 
 TCP is on 18883, mutual TLS on 18884, WebSocket on 18080, mutual TLS WebSocket on 18081, and HTTP CONNECT on 18888. The proxy permits localhost targets at those host-side ports and the alternate host ports 28883, 28884, 28080 and 28081, maps them to broker ports inside the container, limits concurrent connections and enforces idle timeouts. TLS client certificate rejection and actual WebSocket support must be observed rather than assumed from configuration. HTTPS proxy remains untested. The fixture is intentionally anonymous and the broker runs as root in an isolated disposable container; never expose it beyond loopback or use it with sensitive data.
 

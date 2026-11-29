@@ -1,4 +1,4 @@
-# MQTT Explorer Next: repository instructions
+# MQTT Explorer Rust: repository instructions
 
 These instructions apply to the whole Rust workspace. Start with the [development setup](README.md) and [documentation map](docs/README.md). Use [SPEC](docs/SPEC.md) for product contracts and [VALIDATION](docs/VALIDATION.md) for what has actually been demonstrated. A proposed ADR is not an accepted guarantee. Keep repository documentation in English.
 
@@ -29,6 +29,6 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-For desktop lifecycle or GPUI changes, also run `cargo run --locked -p desktop -- --smoke-test --data-dir <fresh-temp-dir>`, substituting a disposable directory. Exercise the changed interaction separately. See the [CI workflow](.github/workflows/ci.yml) for native dependencies and the Linux Xvfb invocation. Never test deletion, retention, or publishing against a user's real data or broker.
+For desktop lifecycle or GPUI changes, also run `cargo run --locked -p mqtt-explorer-rust -- --smoke-test --data-dir <fresh-temp-dir>`, substituting a disposable directory. Exercise the changed interaction separately. See the [CI workflow](.github/workflows/ci.yml) for native dependencies and the Linux Xvfb invocation. Never test deletion, retention, or publishing against a user's real data or broker.
 
 For documentation-only edits, verify referenced paths and commands instead of rebuilding Rust. In the handoff, list what ran, on which platform, and what was skipped or blocked. Do not report an untested platform as passing.

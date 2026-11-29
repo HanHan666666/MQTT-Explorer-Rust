@@ -24,4 +24,4 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 tar -xzf "$archive" -C "$scratch" --strip-components=1
 printf 'Checking %s with %s (%s)\n' "${archive##*/}" "$glibc" "$suite"
-LD_BIND_NOW=1 timeout 15 "$scratch/usr/bin/mqtt-explorer-next" --version | grep -Fx "MQTT Explorer Next $version"
+LD_BIND_NOW=1 timeout 15 "$scratch/usr/bin/mqtt-explorer-rust" --version | grep -Fx "MQTT Explorer Rust $version"

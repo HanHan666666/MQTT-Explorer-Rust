@@ -35,7 +35,7 @@ type ListPreviewInput = Option<(Bytes, u64)>;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("MQTT_EXPLORER_MEMORY_MODE must be auto, standard or compact")]
+    #[error("MQTT_EXPLORER_RUST_MEMORY_MODE must be auto, standard or compact")]
     InvalidMemoryMode,
     #[error("this data directory is already open in another process")]
     DirectoryInUse,
@@ -283,7 +283,7 @@ const LIVE_ARCHIVE_BYTES: usize = 1024 * 1024;
 // Opt-in diagnostics for local performance probes. No topic names or payloads.
 fn topic_timing_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("MQTT_NEXT_TOPIC_TIMING").is_some())
+    *ENABLED.get_or_init(|| std::env::var_os(crate::TOPIC_TIMING_ENV).is_some())
 }
 #[derive(Clone, Copy, Debug)]
 pub enum ExportFormat {
@@ -487,9 +487,8 @@ pub struct CoreHandle {
 }
 impl CoreHandle {
     pub fn default_directory() -> Result<PathBuf, CoreError> {
-        let dirs =
-            directories::ProjectDirs::from("org", "mqtt-explorer-next", "MQTT Explorer Next")
-                .ok_or(CoreError::Configuration)?;
+        let dirs = directories::ProjectDirs::from("org", crate::APP_SLUG, crate::APP_NAME)
+            .ok_or(CoreError::Configuration)?;
         Ok(dirs.data_dir().to_path_buf())
     }
     pub fn open_default() -> Result<Self, CoreError> {

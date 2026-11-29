@@ -1,6 +1,8 @@
-# MQTT Explorer Next
+# MQTT Explorer Rust
 
 [English](README.md) | 简体中文
+
+[下载 Windows、macOS 或 Linux 版本](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest) · [打包与 Linux 兼容性（英文）](packaging/README.md)
 
 一个面向 Windows、macOS 和 Linux 的原生桌面 MQTT 客户端，使用 **Rust** 与 [GPUI](https://gpui-kit.com/) 构建，旨在完整复刻经典 Electron 版 [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) 的界面布局、核心交互与工作流，同时摆脱 Electron / Chromium 的运行开销。
 
@@ -127,13 +129,13 @@
 
 ```bash
 # 启动桌面客户端
-cargo run --locked -p desktop
+cargo run --locked -p mqtt-explorer-rust
 
 # 指定独立的数据目录（配置与本地历史隔离存放）
-cargo run --locked -p desktop -- --data-dir ./local-data/dev
+cargo run --locked -p mqtt-explorer-rust -- --data-dir ./local-data/dev
 
 # 运行原生窗口启动与退出冒烟检查
-cargo run --locked -p desktop -- --smoke-test --data-dir ./local-data/smoke
+cargo run --locked -p mqtt-explorer-rust -- --smoke-test --data-dir ./local-data/smoke
 ```
 
 ### 全工作区校验命令
@@ -149,7 +151,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 ### 构建、图标与测试环境说明
 
-- **Windows 控制台模式：** 默认 Windows Release 构建以 GUI 子系统启动，不弹出终端窗口；开发构建保留控制台，排查 Release 问题可使用 `cargo run --locked -p desktop --release --features console`。本地打包便携 ZIP 请参考 [Windows 打包说明](packaging/windows/README.md)。
+- **Windows 控制台模式：** 默认 Windows Release 构建以 GUI 子系统启动，不弹出终端窗口；开发构建保留控制台，排查 Release 问题可使用 `cargo run --locked -p mqtt-explorer-rust --release --features console`。本地打包便携 ZIP 请参考 [Windows 打包说明](packaging/windows/README.md)。
 - **自定义 Windows 本地可执行图标：** 构建前可将合法授权的 `.ico` 文件放置于 `apps/desktop/resources/app.ico`（已在 `.gitignore` 中忽略），`embed-resource` 会自动嵌入；未提供时使用系统默认图标。
 - **本地可控 MQTT 测试环境：** 可使用 [本地测试夹具说明](scripts/mqtt-fixture/README.md) 启动仅绑定回环地址的 Mosquitto 容器（含 TCP、双向 TLS、WebSocket、WSS 与 HTTP `CONNECT` 代理）；生成的测试密钥请勿提交至版本库。
 - **存储与隐私说明：** 本地消息历史、遗嘱文本、配置元数据及导出文件以明文落盘；连接密码托管于系统凭据库（跨平台钥匙串行为仍需完整平台实测）。归档配额为物理文件大小的软目标，热缓存预算也不等同于进程总 RSS 上限。详见 [应用核心说明](docs/core/app-core.md) 与 [配置说明](docs/core/config.md)。

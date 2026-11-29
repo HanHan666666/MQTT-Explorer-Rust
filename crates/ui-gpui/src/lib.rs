@@ -2595,7 +2595,7 @@ impl Render for Explorer {
         div()
             .id("explorer-workspace")
             .role(Role::Group)
-            .aria_label("MQTT Explorer workspace")
+            .aria_label("MQTT Explorer Rust workspace")
             .track_focus(&self.workspace_focus)
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.topic_press = None))
             .on_action(

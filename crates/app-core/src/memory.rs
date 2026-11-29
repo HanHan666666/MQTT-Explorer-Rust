@@ -12,7 +12,7 @@ pub enum MemoryProfile {
 
 impl MemoryProfile {
     pub(crate) fn startup() -> Result<Self, CoreError> {
-        let requested = std::env::var_os("MQTT_EXPLORER_MEMORY_MODE");
+        let requested = std::env::var_os("MQTT_EXPLORER_RUST_MEMORY_MODE");
         match requested.as_deref().map(std::ffi::OsStr::to_str) {
             None | Some(Some("auto")) => Ok(Self::automatic(system_capacity())),
             Some(Some("standard")) => Ok(Self::Standard),

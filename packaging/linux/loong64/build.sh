@@ -59,9 +59,9 @@ export PKG_CONFIG_SYSROOT_DIR_loongarch64_unknown_linux_gnu="$native_sysroot"
 export PKG_CONFIG_LIBDIR_loongarch64_unknown_linux_gnu="$native_sysroot/usr/lib/pkgconfig:$native_sysroot/usr/share/pkgconfig"
 export PKG_CONFIG_PATH_loongarch64_unknown_linux_gnu=''
 export RUST_FONTCONFIG_DLOPEN=1
-cargo build --locked --release -p desktop --target "$target" --jobs "${CARGO_BUILD_JOBS:-4}"
+cargo build --locked --release -p mqtt-explorer-rust --target "$target" --jobs "${CARGO_BUILD_JOBS:-4}"
 
-executable="$CARGO_TARGET_DIR/$target/release/desktop"
+executable="$CARGO_TARGET_DIR/$target/release/mqtt-explorer-rust"
 linux_validate_elf "$executable" gnu loong64
 linux_check_glibc_max "$executable" 2.36
 for library in "$native_sysroot"/usr/lib/*.so.*.*; do
@@ -71,5 +71,5 @@ gcc_runtime=$(dirname -- "$($target-gcc -print-file-name=libgcc_s.so.1)")
 runtime_path="$native_sysroot/usr/lib:$libc_sysroot/lib64:$libc_sysroot/usr/lib64:$gcc_runtime"
 qemu=(qemu-loongarch64 -L "$libc_sysroot" -E LD_BIND_NOW=1 "$loader" --inhibit-cache --library-path "$runtime_path")
 "${qemu[@]}" --version | grep -F '2.36'
-timeout 15 "${qemu[@]}" "$executable" --version | grep -Fx "MQTT Explorer Next $version"
+timeout 15 "${qemu[@]}" "$executable" --version | grep -Fx "MQTT Explorer Rust $version"
 install -m755 -- "$executable" "$output"

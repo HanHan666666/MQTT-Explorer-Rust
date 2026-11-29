@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         id,
         name: "Archive endurance".into(),
         protocol: ProtocolVersion::V311,
-        client_id: "mqtt-next-archive-endurance".into(),
+        client_id: "mqtt-explorer-rust-archive-endurance".into(),
         transport: Transport::Tcp {
             host: "127.0.0.1".into(),
             port,

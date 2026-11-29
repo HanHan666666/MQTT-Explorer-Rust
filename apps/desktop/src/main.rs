@@ -7,11 +7,13 @@
 
 mod instance;
 mod shutdown;
-use app_core::CoreHandle;
+use app_core::{APP_NAME, CoreHandle};
 use gpui_kit::{
     component::theme::{Theme, ThemeMode},
     *,
 };
+
+const APP_ID: &str = "io.github.hanhan666666.MQTTExplorerRust";
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -21,12 +23,13 @@ fn main() {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "MQTT Explorer Next\n\nUsage: desktop [--data-dir PATH] [--smoke-test] [--help] [--version]\n\n  --data-dir PATH  Store application data in PATH\n  --smoke-test     Exit after a short native startup check\n  --help           Show this help\n  --version        Show the application version"
+                    "{APP_NAME}\n\nUsage: {} [--data-dir PATH] [--smoke-test] [--help] [--version]\n\n  --data-dir PATH  Store application data in PATH\n  --smoke-test     Exit after a short native startup check\n  --help           Show this help\n  --version        Show the application version",
+                    env!("CARGO_BIN_NAME")
                 );
                 return;
             }
             "--version" | "-V" => {
-                println!("MQTT Explorer Next {}", env!("CARGO_PKG_VERSION"));
+                println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "--smoke-test" => smoke_test = true,
@@ -52,7 +55,7 @@ fn main() {
         )
         .try_init();
     if let Err(error) = run(data_dir, smoke_test) {
-        eprintln!("Unable to start MQTT Explorer Next: {error}");
+        eprintln!("Unable to start {APP_NAME}: {error}");
         std::process::exit(1);
     }
 }
@@ -65,6 +68,7 @@ fn open_explorer(core: &CoreHandle, cx: &mut App) -> Result<(), Box<dyn std::err
             cx,
         ))),
         window_min_size: Some(size(px(780.), px(520.))),
+        app_id: Some(APP_ID.to_owned()),
         ..Default::default()
     };
     let handle = core.for_window();
@@ -72,7 +76,7 @@ fn open_explorer(core: &CoreHandle, cx: &mut App) -> Result<(), Box<dyn std::err
         cx.new(|cx| ui_gpui::Explorer::new(Ok(handle), window, cx))
     })?;
     window_handle.update(cx, |_, window, cx| {
-        window.set_window_title("MQTT Explorer Next");
+        window.set_window_title(APP_NAME);
         window.on_window_should_close(cx, |window, cx| {
             if shutdown::pending(cx) {
                 return false;
@@ -121,6 +125,7 @@ fn run(
         });
     }
     application.run(move |cx| {
+        cx.set_app_identity(APP_ID, APP_NAME);
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         shutdown::install(controller.clone(), cx);

@@ -24,9 +24,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$scratch/target}
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=-crt-static"
 cd -- "$workspace"
-cargo build --locked --release -p desktop --target x86_64-unknown-linux-musl --jobs "${CARGO_BUILD_JOBS:-5}"
-version=$(cargo metadata --locked --no-deps --format-version 1 | \
-    jq -r '.packages[] | select(.name == "desktop") | .version')
-[[ -n $version ]] || { echo 'Could not read desktop version from Cargo metadata.' >&2; exit 1; }
-bash "$linux_dir/stage.sh" "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/desktop" "$scratch/stage" musl
+cargo build --locked --release -p mqtt-explorer-rust --target x86_64-unknown-linux-musl --jobs "${CARGO_BUILD_JOBS:-5}"
+version=$(bash "$workspace/packaging/version.sh")
+bash "$linux_dir/stage.sh" "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/mqtt-explorer-rust" "$scratch/stage" musl
 bash "$linux_dir/alpine/package.sh" "$scratch/stage" "$version" "$output"

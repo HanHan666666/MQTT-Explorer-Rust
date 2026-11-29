@@ -16,7 +16,7 @@ arch=$3
 number='0|[1-9][0-9]*'
 identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
 semver="^($number)\.($number)\.($number)(-$identifier(\.$identifier)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
-(export LC_ALL=C; [[ $version =~ $semver ]]) || fail "VERSION must be a SemVer version (for example, 0.1.0): $version"
+(export LC_ALL=C; [[ $version =~ $semver ]]) || fail "VERSION must be a SemVer version (for example, 0.1.2): $version"
 bundle_version=${version%%[-+]*}
 
 case $arch in
@@ -37,7 +37,7 @@ case $4 in
     /*) output_dir=$4 ;;
     *) output_dir=$PWD/$4 ;;
 esac
-image="${output_dir%/}/mqtt-explorer-next-$version-macos-$arch.dmg"
+image="${output_dir%/}/mqtt-explorer-rust-$version-macos-$arch.dmg"
 [[ ! -e $image && ! -L $image ]] || fail "Refusing to overwrite $image"
 
 [[ $(file -bL "$executable") == 'Mach-O 64-bit executable '* ]] || fail "Expected a thin Mach-O executable: $executable"
@@ -55,17 +55,17 @@ if [[ ${THIRD_PARTY_NOTICES+x} ]]; then
         *) notices=$PWD/$THIRD_PARTY_NOTICES ;;
     esac
 fi
-work=$(mktemp -d "$temp_dir/mqtt-explorer-next-package.XXXXXXXX")
+work=$(mktemp -d "$temp_dir/mqtt-explorer-rust-package.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 stage="$work/image"
-app="$stage/MQTT Explorer Next.app"
+app="$stage/MQTT Explorer Rust.app"
 resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources"
-cp -X "$executable" "$app/Contents/MacOS/mqtt-explorer-next"
-chmod 755 "$app/Contents/MacOS/mqtt-explorer-next"
+cp -X "$executable" "$app/Contents/MacOS/mqtt-explorer-rust"
+chmod 755 "$app/Contents/MacOS/mqtt-explorer-rust"
 cp -X "$workspace/packaging/EVALUATION.md" "$resources/EVALUATION.md"
 cp -X "$workspace/docs/UI.md" "$resources/USER-GUIDE.md"
 cp -X "$workspace/LICENSE" "$resources/LICENSE"
@@ -81,13 +81,13 @@ cat > "$plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleDisplayName</key>
-    <string>MQTT Explorer Next</string>
+    <string>MQTT Explorer Rust</string>
     <key>CFBundleName</key>
-    <string>MQTT Explorer Next</string>
+    <string>MQTT Explorer Rust</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.hanhan666666.MQTTExplorerNext</string>
+    <string>io.github.hanhan666666.MQTTExplorerRust</string>
     <key>CFBundleExecutable</key>
-    <string>mqtt-explorer-next</string>
+    <string>mqtt-explorer-rust</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundlePackageType</key>
@@ -102,4 +102,4 @@ EOF
 plutil -lint "$plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-hdiutil create -srcfolder "$stage" -volname 'MQTT Explorer Next' -fs HFS+ -format UDZO "$image"
+hdiutil create -srcfolder "$stage" -volname 'MQTT Explorer Rust' -fs HFS+ -format UDZO "$image"

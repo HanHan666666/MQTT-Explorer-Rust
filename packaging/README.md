@@ -1,6 +1,6 @@
 # Desktop packaging
 
-The [packaging workflow](../.github/workflows/packaging.yml) builds and checks the targets below. [GitHub Releases](https://github.com/HanHan666666/MQTT-Explorer-Next/releases) only accepts release packages from this workflow, not builds made on a developer's PC or VM. Its Actions artifacts are not automatically published. No store or distribution repository submission is part of this work.
+The [packaging workflow](../.github/workflows/packaging.yml) builds and checks the targets below. [GitHub Releases](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases) only accepts release packages from this workflow, not builds made on a developer's PC or VM. Its Actions artifacts are not automatically published. No store or distribution repository submission is part of this work.
 
 ## Workflow targets
 
@@ -20,7 +20,7 @@ A runnable package needs the target's desktop and graphics stack. Match the arch
 
 ## Native Linux executable compatibility
 
-These baselines apply to the ELF executable inside the release tarball, not every package format or the desktop driver stack. They apply from v0.1.1; the v0.1.0 downloads are unchanged.
+These baselines apply to the ELF executable inside the release tarball, not every package format or the desktop driver stack.
 
 | Executable | Build baseline | Compatibility check |
 | --- | --- | --- |
@@ -39,15 +39,13 @@ After reviewing the notices and getting successful **Desktop validation** and **
 gh workflow run release.yml --ref master -f validation_run=VALIDATION_RUN_ID -f packaging_run=PACKAGING_RUN_ID
 ```
 
-For a new release, the workflow checks the run provenance, required artifact contents, and SHA-256 digests. It creates a draft for the version in the tested commit, checks the uploaded assets, and tags the tested commit before publication. If publication fails after creating a draft, inspect that draft and any tag before retrying. No package store is contacted.
-
-For an existing release, pass `-f linux_supplement=true` to append the multi-architecture downloads, or `-f linux_extras=true` for the UAB, Slackware, and Nix downloads. The tested application source must match the existing tag. The workflow reuses identical uploads on retry, refuses unexpected asset changes, and never moves the tag. The `v0.1.0` extras migration can replace only the three known local packages and their checksum file, identified by their original SHA-256 digests.
+The workflow checks the run provenance, required artifact contents, and SHA-256 digests. It creates a draft for the version in the tested commit, checks the uploaded assets, and tags the tested commit before publication. It refuses to modify existing releases or tags. If publication fails after creating a draft, inspect that draft and any tag before retrying. No package store is contacted.
 
 ## What the smoke checks cover
 
 The checks exercise the package on its runner or container: install, mount, or extract it as appropriate, then check version or startup and exit, depending on the job. The ARM64 Debian, RPM and AppImage checks run natively; the LoongArch64 checks run the CLI version under QEMU. Linux graphical smoke uses Xvfb on x86-64; AppImage CI uses extraction, not FUSE mounting. The UAB verifier checks architecture, metadata, bundle integrity and the embedded executable. See [observed validation results](../docs/VALIDATION.md) for what has actually run.
 
-Before claiming desktop compatibility, test the installed package on the target desktop. Check real Wayland sessions and supported GPUs; connect, publish, receive, and reconnect against a [disposable MQTT broker](../scripts/mqtt-fixture/README.md); verify saved passwords through the native vault across launches and exercise native file pickers and sandbox portals. Separately verify that upgrades and uninstall preserve profiles and history as documented. Startup smoke does not establish Windows signing, macOS Developer ID signing or notarization, or trusted package signatures. Use a fresh `--data-dir` for evaluation; never test against an existing user profile or broker.
+Before claiming desktop compatibility, test the installed package on the target desktop. Check real Wayland sessions and supported GPUs; connect, publish, receive, and reconnect against a [disposable MQTT broker](../scripts/mqtt-fixture/README.md); verify saved passwords through the native vault across launches and exercise native file pickers and sandbox portals. Startup smoke does not establish Windows signing, macOS Developer ID signing or notarization, or trusted package signatures. Use a fresh `--data-dir` for evaluation; never test against an existing user profile or broker.
 
 ## Local and deferred formats
 

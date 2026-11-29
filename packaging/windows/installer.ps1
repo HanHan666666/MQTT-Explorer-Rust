@@ -19,7 +19,7 @@ $number = '(?:0|[1-9][0-9]*)'
 $prerelease = "(?:$number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
 $identifier = '[0-9A-Za-z-]+'
 $semVer = "\A(?<core>$number\.$number\.$number)(?:-$prerelease(?:\.$prerelease)*)?(?:\+$identifier(?:\.$identifier)*)?\z"
-if ($Version -cnotmatch $semVer) { throw 'Version must be a SemVer version, such as 0.1.0 or 0.1.0-alpha.1.' }
+if ($Version -cnotmatch $semVer) { throw 'Version must be a SemVer version, such as 0.1.2 or 0.1.2-alpha.1.' }
 $versionCore = $Matches.core
 
 $source = Get-Item -LiteralPath $Executable
@@ -44,7 +44,7 @@ try {
 
 $output = Get-Item -LiteralPath $OutputDirectory
 if ($output -isnot [System.IO.DirectoryInfo]) { throw "OutputDirectory must be an existing directory: $OutputDirectory" }
-$name = "mqtt-explorer-next-$Version-windows-x64"
+$name = "mqtt-explorer-rust-$Version-windows-x64"
 $installer = Join-Path $output.FullName "$name-setup.exe"
 $portable = Join-Path $output.FullName "$name.exe"
 foreach ($path in @($installer, $portable)) {
@@ -84,10 +84,10 @@ if ($Notices) {
     }
 }
 
-$staging = [System.IO.Directory]::CreateTempSubdirectory('mqtt-explorer-inno-')
+$staging = [System.IO.Directory]::CreateTempSubdirectory('mqtt-explorer-rust-inno-')
 try {
     $stagedScript = Join-Path $staging.FullName 'setup.iss'
-    $stagedExecutable = Join-Path $staging.FullName 'mqtt-explorer-next.exe'
+    $stagedExecutable = Join-Path $staging.FullName 'mqtt-explorer-rust.exe'
     $workspace = Join-Path $PSScriptRoot '../..'
     [System.IO.File]::Copy((Join-Path $PSScriptRoot 'setup.iss'), $stagedScript, $false)
     [System.IO.File]::Copy($source.FullName, $stagedExecutable, $false)
@@ -113,7 +113,7 @@ try {
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0) { throw "Inno Setup compilation failed (exit $exitCode). Use Inno Setup 6.3 or newer." }
 
-    [System.IO.File]::Copy((Join-Path $staging.FullName 'mqtt-explorer-next-setup.exe'), $installer, $false)
+    [System.IO.File]::Copy((Join-Path $staging.FullName 'mqtt-explorer-rust-setup.exe'), $installer, $false)
     [System.IO.File]::Copy($stagedExecutable, $portable, $false)
 } finally {
     $resolved = Get-Item -LiteralPath $staging.FullName

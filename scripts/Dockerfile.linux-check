@@ -15,4 +15,4 @@ COPY crates/ crates/
 
 # The image owns its target directory; it never writes to the host checkout.
 ENV CARGO_TARGET_DIR=/tmp/linux-check-target
-RUN cargo check --locked -p desktop --all-targets -j 4
+RUN cargo check --locked -p mqtt-explorer-rust --all-targets -j 4

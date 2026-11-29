@@ -12,7 +12,7 @@ stage=$1
 version=$2
 output=$3
 arch=${4:-x86_64}
-name=mqtt-explorer-next
+name=mqtt-explorer-rust
 executable=$stage/usr/bin/$name
 recipe_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$recipe_dir/../architecture.sh"
@@ -46,7 +46,7 @@ destination="$output/$archive"
 mkdir -p -- "$output"
 [[ ! -e "$destination" && ! -L "$destination" ]] || die "output already exists: $destination"
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/mqtt-explorer-next-linyaps.XXXXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/mqtt-explorer-rust-linyaps.XXXXXXXX")
 cleanup() {
   if ! rm -rf -- "$work"; then
     printf 'Could not fully remove the Linyaps build directory: %s\n' "$work" >&2

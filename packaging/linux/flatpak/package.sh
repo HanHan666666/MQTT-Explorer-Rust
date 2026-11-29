@@ -7,8 +7,8 @@ if [[ $# != 3 ]]; then
 fi
 
 export LC_ALL=C
-app=mqtt-explorer-next
-app_id=io.github.hanhan666666.MQTTExplorerNext
+app=mqtt-explorer-rust
+app_id=io.github.hanhan666666.MQTTExplorerRust
 arch=x86_64
 runtime_branch=26.08
 stage=$(realpath -e -- "$1")

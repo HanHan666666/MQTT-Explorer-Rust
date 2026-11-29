@@ -12,4 +12,4 @@ The Windows preview adds automatic detection of a standard LZ4 frame and a bound
 
 ## Local build
 
-[Windows release executable](../../dist/windows-lz4-preview/MQTT-Explorer-Next.exe), 35,526,656 bytes. SHA-256: `04F79622A1050012F4827474F4DC6295C7C2BEFEB34713723B070AAC8FF54B4B`.
+Windows release executable, 35,526,656 bytes. SHA-256: `04F79622A1050012F4827474F4DC6295C7C2BEFEB34713723B070AAC8FF54B4B`.

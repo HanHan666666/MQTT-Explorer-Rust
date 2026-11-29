@@ -10,7 +10,7 @@ fi
 stage=$(realpath -e -- "$1")
 version=$2
 output=$(realpath -m -- "$3")
-name=mqtt-explorer-next
+name=mqtt-explorer-rust
 export LC_ALL=C
 [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
     echo 'VERSION must be MAJOR.MINOR.PATCH.' >&2; exit 2;
@@ -48,7 +48,7 @@ chmod 755 "$scratch/stage/usr/bin/$name"
 
 apk mkpkg --info "name:$name" --info "version:$version-r0" --info 'arch:x86_64' \
     --info 'description:Native desktop MQTT client for local evaluation' \
-    --info 'url:https://github.com/HanHan666666/MQTT-Explorer-Next' \
+    --info 'url:https://github.com/HanHan666666/MQTT-Explorer-Rust' \
     --info 'license:CC-BY-ND-4.0' \
     --info 'depends:musl libgcc alsa-lib fontconfig freetype libxkbcommon libxkbcommon-x11 libxcb libx11 wayland-libs-client libssl3 libcrypto3 vulkan-loader dbus-libs ca-certificates hicolor-icon-theme' \
     --files "$scratch/stage" --output "$scratch/$archive"

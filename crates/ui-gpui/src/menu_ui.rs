@@ -352,7 +352,7 @@ impl Explorer {
     }
     pub(super) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.open_alert_dialog(cx, |alert, _, _| {
-            alert.title("MQTT Explorer Next").description(concat!(
+            alert.title(app_core::APP_NAME).description(concat!(
                 "Independent native MQTT client built with Rust and GPUI. Version ",
                 env!("CARGO_PKG_VERSION"),
                 ". Layout and interactions follow MQTT Explorer."

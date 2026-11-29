@@ -11,14 +11,6 @@ on:
         description: Successful Desktop packaging run ID
         required: true
         type: string
-      linux_supplement:
-        description: Append the new Linux architecture downloads to an existing release
-        type: boolean
-        default: false
-      linux_extras:
-        description: Publish Actions-built UAB, Slackware, and Nix downloads to the existing release
-        type: boolean
-        default: false
 
 permissions:
   actions: read
@@ -43,6 +35,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VALIDATION_RUN: ${{ inputs.validation_run }}
           PACKAGING_RUN: ${{ inputs.packaging_run }}
-          LINUX_SUPPLEMENT: ${{ inputs.linux_supplement }}
-          LINUX_EXTRAS: ${{ inputs.linux_extras }}
         run: bash .github/scripts/publish-release.sh

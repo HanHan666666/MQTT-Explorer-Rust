@@ -16,10 +16,10 @@ printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9]
     die 'VERSION must be MAJOR.MINOR.PATCH'
 recipe=$(cd -- "$(dirname -- "$0")" && pwd -P)
 
-app=mqtt-explorer-next
+app=mqtt-explorer-rust
 archive=$app-$version-x86_64-1.txz
 binary=usr/bin/$app
-desktop=usr/share/applications/io.github.hanhan666666.MQTTExplorerNext.desktop
+desktop=usr/share/applications/io.github.hanhan666666.MQTTExplorerRust.desktop
 doc=usr/share/doc/$app
 documents='LICENSE THIRD-PARTY-NOTICES USER-GUIDE.md EVALUATION.md'
 [ -x "$stage/$binary" ] && [ -s "$stage/$desktop" ] || die 'STAGE must contain the Linux executable and desktop entry'
@@ -107,7 +107,7 @@ libraries=$(ldd "/$binary")
 printf '%s\n' "$libraries"
 case "$libraries" in *'not found'*) die 'installed executable has unresolved shared libraries' ;; esac
 reported=$(HOME="$work/home" timeout 20 "/$binary" --version)
-[ "$reported" = "MQTT Explorer Next $version" ] || die "unexpected installed version: $reported"
+[ "$reported" = "MQTT Explorer Rust $version" ] || die "unexpected installed version: $reported"
 printf '%s\n' "$reported"
 removepkg "${archive%.txz}"
 for path in "/$binary" "/$desktop"; do

@@ -39,7 +39,7 @@ async fn run(
     port: u16,
 ) -> Result<(), Box<dyn Error>> {
     let unique = uuid::Uuid::new_v4().simple().to_string();
-    let topic = format!("mqtt-explorer-next/workflow/{unique}");
+    let topic = format!("mqtt-explorer-rust/workflow/{unique}");
     let id = ConnectionId::new();
     let profile = ConnectionProfile {
         id,

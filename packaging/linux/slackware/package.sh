@@ -11,7 +11,7 @@ die() {
 stage=$1
 version=$2
 output=$3
-name=mqtt-explorer-next
+name=mqtt-explorer-rust
 
 expr "v$version" : 'v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$' >/dev/null || die 'VERSION must be MAJOR.MINOR.PATCH'
 [ -x "$stage/usr/bin/$name" ] || die "missing staged executable: $stage/usr/bin/$name"
@@ -27,22 +27,22 @@ output=$(cd "$output" && pwd -P)
 archive="$name-$version-x86_64-1.txz"
 [ ! -e "$output/$archive" ] && [ ! -L "$output/$archive" ] || die "output already exists: $output/$archive"
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/mqtt-explorer-next-slackware.XXXXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/mqtt-explorer-rust-slackware.XXXXXXXX")
 trap 'rm -rf "$work"' 0
 mkdir -p "$work/stage/install"
 cp -R "$stage/usr" "$work/stage/"
 cat > "$work/stage/install/slack-desc" <<'EOF'
-mqtt-explorer-next: MQTT Explorer Next
-mqtt-explorer-next:
-mqtt-explorer-next: Native desktop MQTT client for local evaluation.
-mqtt-explorer-next: Browse topics, inspect payloads and read message history.
-mqtt-explorer-next:
-mqtt-explorer-next: https://github.com/HanHan666666/MQTT-Explorer-Next
-mqtt-explorer-next:
-mqtt-explorer-next:
-mqtt-explorer-next:
-mqtt-explorer-next:
-mqtt-explorer-next:
+mqtt-explorer-rust: MQTT Explorer Rust
+mqtt-explorer-rust:
+mqtt-explorer-rust: Native desktop MQTT client for local evaluation.
+mqtt-explorer-rust: Browse topics, inspect payloads and read message history.
+mqtt-explorer-rust:
+mqtt-explorer-rust: https://github.com/HanHan666666/MQTT-Explorer-Rust
+mqtt-explorer-rust:
+mqtt-explorer-rust:
+mqtt-explorer-rust:
+mqtt-explorer-rust:
+mqtt-explorer-rust:
 EOF
 (
     cd "$work/stage"

@@ -11,7 +11,7 @@ die() {
 stage=$1
 version=$2
 output=$3
-name=mqtt-explorer-next
+name=mqtt-explorer-rust
 
 case $version in
   ''|*[!0-9.]*) die 'VERSION must be MAJOR.MINOR.PATCH' ;;
@@ -31,7 +31,7 @@ for file in "$archive" "$index"; do
   [ ! -e "$output/$file" ] && [ ! -L "$output/$file" ] || die "output already exists: $output/$file"
 done
 
-work=$(mktemp -d /tmp/mqtt-explorer-next-void.XXXXXXXX)
+work=$(mktemp -d /tmp/mqtt-explorer-rust-void.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -- "$work/stage"
 cp -R -- "$stage/usr" "$work/stage/"
@@ -39,7 +39,7 @@ dependencies='glibc>=2.36_1 libgcc>=0 libxcb>=0 libxkbcommon>=0 libxkbcommon-x11
 (
   cd -- "$work"
   xbps-create -A x86_64 -n "$pkgver" -s 'Native desktop MQTT client (local evaluation)' \
-    -H 'https://github.com/HanHan666666/MQTT-Explorer-Next' -l CC-BY-ND-4.0 \
+    -H 'https://github.com/HanHan666666/MQTT-Explorer-Rust' -l CC-BY-ND-4.0 \
     -D "$dependencies" stage
   xbps-rindex -a "$archive"
 )

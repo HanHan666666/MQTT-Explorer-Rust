@@ -11,7 +11,7 @@ die() {
 stage=$1
 version=$2
 output=$3
-name=mqtt-explorer-next
+name=mqtt-explorer-rust
 
 [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die 'VERSION must be MAJOR.MINOR.PATCH'
 [[ -f "$stage/usr/bin/$name" && -x "$stage/usr/bin/$name" ]] || die "missing staged executable: $stage/usr/bin/$name"
@@ -24,7 +24,7 @@ destination="$output/$archive"
 mkdir -p -- "$output"
 [[ ! -e "$destination" && ! -L "$destination" ]] || die "output already exists: $destination"
 
-work=$(mktemp -d /tmp/mqtt-explorer-next-arch.XXXXXXXX)
+work=$(mktemp -d /tmp/mqtt-explorer-rust-arch.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 cp -- "$recipe_dir/PKGBUILD" "$work/"
 cp -R -- "$stage/usr" "$work/"
@@ -37,7 +37,7 @@ fi
 (
   cd -- "$work"
   "${builder[@]}" env HOME="$work" XDG_CONFIG_HOME="$work" PKGDEST="$work" \
-    MQTT_EXPLORER_NEXT_PKGVER="$version" makepkg --nodeps --nosign
+    MQTT_EXPLORER_RUST_PKGVER="$version" makepkg --nodeps --nosign
 )
 
 (set -C; cat -- "$work/$archive" > "$destination")

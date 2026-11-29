@@ -90,7 +90,7 @@ runuser -u "$account" -- env -u DBUS_SYSTEM_BUS_ADDRESS "${bus_env[@]}" \
     XDG_DATA_HOME="$home/data" XDG_STATE_HOME="$home/state" XDG_RUNTIME_DIR="$home/runtime" \
     FLATPAK_USER_DIR="$home/flatpak" dbus-run-session -- bash -s -- "$work/input.flatpak" <<'SESSION'
 set -euo pipefail
-app_id=io.github.hanhan666666.MQTTExplorerNext
+app_id=io.github.hanhan666666.MQTTExplorerRust
 app_ref="app/$app_id/x86_64/stable"
 runtime=org.freedesktop.Platform/x86_64/26.08
 timeout -k 5s 60s flatpak --user remote-add flathub https://flathub.org/repo/flathub.flatpakrepo
@@ -113,7 +113,7 @@ flatpak run --user --env=LIBGL_ALWAYS_SOFTWARE=1 --env=VK_ICD_FILENAMES=/tmp/non
 desktop=$!
 window_seen=false
 while kill -0 "$desktop" 2>/dev/null; do
-    if [[ $(xwininfo -root -tree) == *'"MQTT Explorer Next":'* ]]; then
+    if [[ $(xwininfo -root -tree) == *'"MQTT Explorer Rust":'* ]]; then
         window_seen=true
         break
     fi

@@ -40,4 +40,4 @@ python3 scripts/mqtt-fixture/archive-endurance.py target/release/examples/archiv
 Use a new output directory each time. Each run saves periodic counters in `core.jsonl` and the readback summary in `result.json`. Plan for at least 1 GiB of free disk per 180-second run.
 
 - Results and raw samples: [QoS 0 result](../../dist/windows-archive-8k/evidence/final-qos0/result.json), [QoS 0 samples](../../dist/windows-archive-8k/evidence/final-qos0/core.jsonl), [QoS 1 result](../../dist/windows-archive-8k/evidence/final-qos1/result.json), [QoS 1 samples](../../dist/windows-archive-8k/evidence/final-qos1/core.jsonl).
-- [Windows test executable](../../dist/windows-archive-8k/MQTT-Explorer-Next.exe), SHA-256 `438791441A1C6915F866307F7EAD346A28F08B2403BDC52C3C53C3BEC9274E43`. Release startup and exit passed with disposable data.
+- Windows test executable, SHA-256 `438791441A1C6915F866307F7EAD346A28F08B2403BDC52C3C53C3BEC9274E43`. Release startup and exit passed with disposable data.

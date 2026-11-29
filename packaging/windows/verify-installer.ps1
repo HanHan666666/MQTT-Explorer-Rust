@@ -25,11 +25,11 @@ foreach ($file in @($installerFile, $portableFile)) {
 $roaming = [Environment]::GetFolderPath('ApplicationData')
 $local = [Environment]::GetFolderPath('LocalApplicationData')
 if (-not $roaming -or -not $local) { throw 'The disposable account must have a loaded Windows user profile.' }
-$projectName = 'mqtt-explorer-next\MQTT Explorer Next'
+$projectName = 'mqtt-explorer-rust\MQTT Explorer Rust'
 $roamingProject = Join-Path $roaming $projectName
 $localProject = Join-Path $local $projectName
-$installDir = Join-Path $local 'Programs\MQTT Explorer Next'
-$installedExecutable = Join-Path $installDir 'mqtt-explorer-next.exe'
+$installDir = Join-Path $local 'Programs\MQTT Explorer Rust'
+$installedExecutable = Join-Path $installDir 'mqtt-explorer-rust.exe'
 $docDir = Join-Path $installDir 'docs'
 $docNames = @('EVALUATION.md', 'USER-GUIDE.md', 'LICENSE')
 $docHashes = @{ LICENSE = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '../../LICENSE') -Algorithm SHA256).Hash }
@@ -42,7 +42,7 @@ if ($Notices) {
     $docHashes['THIRD-PARTY-NOTICES'] = (Get-FileHash -LiteralPath $noticeFile.FullName -Algorithm SHA256).Hash
 }
 $uninstaller = Join-Path $installDir 'unins000.exe'
-$entry = 'io.github.hanhan666666.MQTTExplorerNext_is1'
+$entry = 'io.github.hanhan666666.MQTTExplorerRust_is1'
 $currentUserKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$entry"
 $machineKey = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$entry"
 $machine32Key = "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$entry"

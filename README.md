@@ -1,6 +1,8 @@
-# MQTT Explorer Next
+# MQTT Explorer Rust
 
 English | [简体中文](README.zh-CN.md)
+
+[Download for Windows, macOS, or Linux](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest) · [Packaging and Linux compatibility](packaging/README.md)
 
 A native desktop MQTT client for Windows, macOS, and Linux, built in Rust with [GPUI](https://gpui-kit.com/) to recreate the classic Electron-based [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) workflow without Electron or Chromium overhead.
 
@@ -127,13 +129,13 @@ Run in a graphical desktop session. Dependency versions are pinned via [`Cargo.l
 
 ```bash
 # Run the desktop application
-cargo run --locked -p desktop
+cargo run --locked -p mqtt-explorer-rust
 
 # Run with an isolated configuration and history directory
-cargo run --locked -p desktop -- --data-dir ./local-data/dev
+cargo run --locked -p mqtt-explorer-rust -- --data-dir ./local-data/dev
 
 # Run a short native startup & exit smoke check
-cargo run --locked -p desktop -- --smoke-test --data-dir ./local-data/smoke
+cargo run --locked -p mqtt-explorer-rust -- --smoke-test --data-dir ./local-data/smoke
 ```
 
 ### Verification Commands
@@ -149,7 +151,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 ### Notes on Builds, Icons, and Local Fixtures
 
-- **Windows console vs. GUI subsystem:** Standard Windows release builds launch without a terminal console. Development builds keep the console, and `cargo run --locked -p desktop --release --features console` keeps terminal diagnostics in an optimized build. See the [Windows packaging guide](packaging/windows/README.md) to build a local portable ZIP archive.
+- **Windows console vs. GUI subsystem:** Standard Windows release builds launch without a terminal console. Development builds keep the console, and `cargo run --locked -p mqtt-explorer-rust --release --features console` keeps terminal diagnostics in an optimized build. See the [Windows packaging guide](packaging/windows/README.md) to build a local portable ZIP archive.
 - **Custom local Windows icon:** Place an authorized `.ico` at `apps/desktop/resources/app.ico` (gitignored) before building to embed an icon via `embed-resource`; otherwise the Windows default icon is used.
 - **Local MQTT test fixture:** The [controlled MQTT fixture](scripts/mqtt-fixture/README.md) spins up a loopback-only Mosquitto container with TCP, mutual TLS, WebSocket, WSS, and HTTP `CONNECT` proxy endpoints. Keep generated test keys in local ignored directories outside version control.
 - **Storage & privacy notes:** Local message history, Will text, configuration, and exports are stored unencrypted on disk; broker passwords use the OS credential vault (native keychain behavior still requires full cross-platform validation). Archive quotas are soft physical-disk targets, and configured hot budgets do not cap total process RSS. See [application core](docs/core/app-core.md) and [configuration](docs/core/config.md).

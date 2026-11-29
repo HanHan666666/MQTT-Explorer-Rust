@@ -6,7 +6,7 @@ stage=/output/linux-stage
 out=/output/linux
 version=${PACKAGE_VERSION:?Set PACKAGE_VERSION from package metadata}
 arch=${2:-x86_64}
-app=mqtt-explorer-next
+app=mqtt-explorer-rust
 source "$source_dir/architecture.sh"
 deb_arch=$(linux_deb_arch "$arch")
 tar_arch=$(linux_tar_arch "$arch")
@@ -20,7 +20,7 @@ package() {
 }
 
 check_version() {
-    "$@" --version | grep -Fx "MQTT Explorer Next $version"
+    "$@" --version | grep -Fx "MQTT Explorer Rust $version"
 }
 
 make_deb_and_tar() {
@@ -98,9 +98,9 @@ case "${1:-}" in
     arch)
         bash "$source_dir/arch/package.sh" "$stage" "$version" "$out"
         pacman --noconfirm -Syu --needed xorg-server-xvfb xorg-xauth ttf-dejavu vulkan-swrast
-        pacman --noconfirm -U "$out/mqtt-explorer-next-$version-1-x86_64.pkg.tar.zst"
-        cmp "$stage/usr/bin/mqtt-explorer-next" /usr/bin/mqtt-explorer-next
-        sh "$source_dir/verify-startup.sh" /usr/bin/mqtt-explorer-next
+        pacman --noconfirm -U "$out/$app-$version-1-x86_64.pkg.tar.zst"
+        cmp "$stage/usr/bin/$app" "/usr/bin/$app"
+        sh "$source_dir/verify-startup.sh" "/usr/bin/$app"
         ;;
     flatpak)
         export DEBIAN_FRONTEND=noninteractive
@@ -108,7 +108,7 @@ case "${1:-}" in
         apt-get install -y --no-install-recommends binutils ca-certificates dbus dbus-x11 \
             flatpak x11-utils xauth xdg-dbus-proxy xvfb
         bash "$source_dir/flatpak/package.sh" "$stage" "$version" "$out"
-        bash "$source_dir/flatpak/verify.sh" "$out/mqtt-explorer-next-$version-linux-x86_64.flatpak"
+        bash "$source_dir/flatpak/verify.sh" "$out/$app-$version-linux-x86_64.flatpak"
         ;;
     *) echo 'Usage: ci.sh {debian|fedora|loong64|arch|flatpak} [x86_64|aarch64|loong64] (in a CI container)' >&2; exit 2 ;;
 esac

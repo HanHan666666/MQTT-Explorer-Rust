@@ -41,8 +41,8 @@ Use the [loopback broker configuration](2026-11-25-archive-8000-per-second.md#re
 ```sh
 cargo build --release --locked -p app-core --example archive_endurance
 probe=target/release/examples/archive_endurance
-MQTT_EXPLORER_MEMORY_MODE=standard python3 scripts/mqtt-fixture/archive-endurance.py "$probe" ./standard-1k --rate 1000 --seconds 120 --hot-mib 256
-MQTT_EXPLORER_MEMORY_MODE=compact python3 scripts/mqtt-fixture/archive-endurance.py "$probe" ./compact-1k --rate 1000 --seconds 120 --hot-mib 256
+MQTT_EXPLORER_RUST_MEMORY_MODE=standard python3 scripts/mqtt-fixture/archive-endurance.py "$probe" ./standard-1k --rate 1000 --seconds 120 --hot-mib 256
+MQTT_EXPLORER_RUST_MEMORY_MODE=compact python3 scripts/mqtt-fixture/archive-endurance.py "$probe" ./compact-1k --rate 1000 --seconds 120 --hot-mib 256
 # Run with a 512 MiB container memory limit and auto detection.
 python3 scripts/mqtt-fixture/archive-endurance.py "$probe" ./compact-million --rate 2000 --seconds 500 --hot-mib 256
 ```

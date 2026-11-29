@@ -667,7 +667,7 @@ pub trait CredentialVault: Send + Sync {
 pub struct OsCredentialVault;
 impl OsCredentialVault {
     fn entry(reference: &CredentialReference) -> Result<keyring::Entry, VaultError> {
-        keyring::Entry::new("mqtt-explorer-next", &reference.0).map_err(|_| VaultError)
+        keyring::Entry::new(crate::APP_SLUG, &reference.0).map_err(|_| VaultError)
     }
 }
 impl CredentialVault for OsCredentialVault {

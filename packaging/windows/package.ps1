@@ -7,7 +7,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $workspace = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
-$executable = Join-Path $workspace 'target/release/desktop.exe'
+$executable = Join-Path $workspace 'target/release/mqtt-explorer-rust.exe'
 $guide = Join-Path $workspace 'docs/UI.md'
 $readme = Join-Path $PSScriptRoot 'PORTABLE.md'
 
@@ -43,7 +43,7 @@ try {
     $zip = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create, $false)
     try {
         $items = @(
-            @{ Source = $executable; Name = 'desktop.exe' }
+            @{ Source = $executable; Name = 'mqtt-explorer-rust.exe' }
             @{ Source = $readme; Name = 'README.md' }
             @{ Source = $guide; Name = 'USER-GUIDE.md' }
         )
