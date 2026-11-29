@@ -440,7 +440,54 @@ impl ConfigStore {
         // Additive for existing schema v1 databases. Older readers ignore this
         // table; profile deletion cascades in the same transaction as config.
         connection.execute_batch("CREATE TABLE IF NOT EXISTS subscription_ownership (profile_id TEXT PRIMARY KEY NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, identity TEXT NOT NULL, subscriptions TEXT NOT NULL);")?;
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS desktop_profile_setup (id INTEGER PRIMARY KEY CHECK(id=1));")?;
         Ok(Self { connection, path })
+    }
+
+    pub(crate) fn desktop_profiles_initialized(&self) -> Result<bool, ConfigError> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_profile_setup WHERE id=1)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn initialize_desktop_profiles(
+        &mut self,
+        profiles: &[(ConnectionProfile, Vec<Subscription>)],
+    ) -> Result<bool, ConfigError> {
+        let tx = self.connection.transaction()?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO desktop_profile_setup(id) VALUES (1)",
+            [],
+        )? == 0
+        {
+            return Ok(false);
+        }
+        let (count, bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(json AS BLOB))),0) FROM profiles",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if count.saturating_add(profiles.len() as i64) > MAX_PROFILES {
+            return Err(ConfigError::Limit);
+        }
+        let mut bytes = usize::try_from(bytes).map_err(|_| ConfigError::Limit)?;
+        for (profile, filters) in profiles {
+            validate_profile(profile)?;
+            let json = bounded_json(profile)?;
+            bytes = bytes
+                .checked_add(json.len())
+                .filter(|size| *size <= MAX_JSON_BYTES * 16)
+                .ok_or(ConfigError::Limit)?;
+            tx.execute(
+                "INSERT INTO profiles(id,json) VALUES (?1,?2)",
+                params![profile.id.0.to_string(), json],
+            )?;
+            Self::write_subscriptions(&tx, profile.id, filters)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn subscription_journal(

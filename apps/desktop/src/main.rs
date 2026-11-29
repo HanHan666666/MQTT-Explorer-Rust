@@ -104,6 +104,7 @@ fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     let _bundle_lock = update::lock_running_bundle()?;
+    let initialize_profiles = !smoke_test && data_dir.is_none();
     let dir = match data_dir {
         Some(path) => path,
         None => CoreHandle::default_directory()?,
@@ -111,7 +112,11 @@ fn run(
     let Some(primary) = instance::launch(&dir, smoke_test)? else {
         return Ok(());
     };
-    let controller = CoreHandle::open(dir)?;
+    let controller = if initialize_profiles {
+        CoreHandle::open_desktop(dir)?
+    } else {
+        CoreHandle::open(dir)?
+    };
     let requests = primary.requests.clone();
 
     let application = gpui_kit::application()

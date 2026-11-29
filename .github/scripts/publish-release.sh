@@ -93,7 +93,7 @@ assets=("$out"/*)
 cat > "$work/notes.md" <<'EOF'
 MQTT Explorer Rust is an independent native desktop client for MQTT 3.1.1 and 5.0. This is a functional-alpha release, not a v1 compatibility guarantee.
 
-MQTT Explorer Rust uses its own data directory and credential namespace. It does not automatically import data from other applications.
+MQTT Explorer Rust uses its own data directory and credential namespace. On first startup it can import saved connections from the classic Electron MQTT Explorer; it does not import message history or global preferences. The connection list includes the public `test.mosquitto.org` example without connecting automatically.
 
 ### Downloads
 

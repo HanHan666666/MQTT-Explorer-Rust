@@ -2,7 +2,9 @@
 
 MQTT Explorer Rust connects through the application core and displays broker data. Run `cargo run --locked -p mqtt-explorer-rust` in a graphical session, or add `-- --data-dir PATH` to use an isolated data directory. The default window is 1280 × 800 pixels, with a 780 × 520 minimum. See [validation status](VALIDATION.md) for observed interactions and remaining platform checks.
 
-The rename introduces a new default data directory and credential service. The app does not discover earlier installations or migrate their profiles, message history, or saved credentials.
+Before the first connection window opens in the default data directory, the desktop looks for the classic Electron MQTT Explorer's `settings.json` and silently imports its valid saved broker profiles and subscriptions. The old file is not modified. Existing Rust profiles take precedence over matching imports. Saved broker passwords go to the OS credential vault when available; if it refuses a password, enter it again in the connection editor. Embedded TLS files are saved under the Rust data directory. Message history and global preferences are not imported.
+
+The connection list also includes the anonymous public test broker `test.mosquitto.org:1883` unless that endpoint already has an anonymous profile. Select it and click **Connect** to try it. Nothing connects automatically; do not send private data to a public test broker. Deleting profiles or clearing message history does not repeat the setup. Clearing the entire Rust data directory allows setup to run again. Custom `--data-dir` and smoke-test runs do not read the installed Electron application's data.
 
 ## Updates
 

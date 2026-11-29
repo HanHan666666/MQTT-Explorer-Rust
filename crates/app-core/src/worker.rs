@@ -503,6 +503,15 @@ impl CoreHandle {
     }
     /// Startup opens databases on a newly created worker. Invoke away from the UI thread.
     pub fn open(data_dir: PathBuf) -> Result<Self, CoreError> {
+        Self::open_with_profile_setup(data_dir, false)
+    }
+    pub fn open_desktop(data_dir: PathBuf) -> Result<Self, CoreError> {
+        Self::open_with_profile_setup(data_dir, true)
+    }
+    fn open_with_profile_setup(
+        data_dir: PathBuf,
+        initialize_profiles: bool,
+    ) -> Result<Self, CoreError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -520,7 +529,13 @@ impl CoreHandle {
         std::thread::Builder::new()
             .name("mqtt-core".into())
             .spawn(move || {
-                let result = Worker::open(data_dir, sender, runtime, worker_export_slot);
+                let result = Worker::open(
+                    data_dir,
+                    sender,
+                    runtime,
+                    worker_export_slot,
+                    initialize_profiles,
+                );
                 match result {
                     Ok(mut worker) => {
                         let _ = ready_tx.send(Ok(()));
@@ -1530,6 +1545,7 @@ impl Worker {
         sender: mpsc::WeakSender<Request>,
         runtime: tokio::runtime::Runtime,
         export_slot: Arc<Semaphore>,
+        initialize_profiles: bool,
     ) -> Result<Self, CoreError> {
         let memory_profile = MemoryProfile::startup()?;
         std::fs::create_dir_all(&dir).map_err(|_| CoreError::Storage)?;
@@ -1544,7 +1560,7 @@ impl Worker {
             std::fs::TryLockError::WouldBlock => CoreError::DirectoryInUse,
             std::fs::TryLockError::Error(_) => CoreError::Storage,
         })?;
-        let config =
+        let mut config =
             ConfigStore::open(dir.join("config.sqlite")).map_err(|_| CoreError::Configuration)?;
         let settings = config.settings().map_err(|_| CoreError::Configuration)?;
         let hot = Self::hot_store(memory_profile, &settings)?;
@@ -1560,6 +1576,11 @@ impl Worker {
         config
             .attach_history(&history_path)
             .map_err(|_| CoreError::Storage)?;
+        if initialize_profiles
+            && let Err(error) = crate::onboarding::initialize(&mut config, &OsCredentialVault, &dir)
+        {
+            eprintln!("Could not initialize desktop connection profiles: {error}");
+        }
         Ok(Self {
             config,
             archive,
