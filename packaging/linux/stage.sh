@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 2 && $# != 3 ]]; then
-    echo 'Usage: stage.sh EXECUTABLE NEW_STAGE_DIRECTORY [gnu|musl]' >&2
+if [[ $# -lt 2 || $# -gt 4 ]]; then
+    echo 'Usage: stage.sh EXECUTABLE NEW_STAGE_DIRECTORY [gnu|musl] [x86_64|aarch64|loong64]' >&2
     exit 2
 fi
 
@@ -14,25 +14,8 @@ linux_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 workspace=$(cd -- "$linux_dir/../.." && pwd)
 app_id=io.github.hanhan666666.MQTTExplorerNext
 
-case "$libc" in
-    gnu) interpreter=/lib64/ld-linux-x86-64.so.2 ;;
-    musl) interpreter=/lib/ld-musl-x86_64.so.1 ;;
-    *) echo "Unsupported Linux libc: $libc" >&2; exit 2 ;;
-esac
-
-if [[ ! -f "$executable" ]] || ! elf_headers=$(readelf -hlW -- "$executable"); then
-    echo "Could not read ELF headers from $executable" >&2
-    exit 1
-fi
-if ! grep -Eq '^[[:blank:]]*Class:[[:blank:]]+ELF64$' <<< "$elf_headers" ||
-    ! grep -Eq '^[[:blank:]]*Machine:.*[Xx]86-64$' <<< "$elf_headers"; then
-    echo "Expected a 64-bit x86-64 ELF executable: $executable" >&2
-    exit 1
-fi
-if [[ $elf_headers != *"[Requesting program interpreter: $interpreter]"* ]]; then
-    echo "Expected a dynamically linked $libc executable with interpreter $interpreter: $executable" >&2
-    exit 1
-fi
+source "$linux_dir/architecture.sh"
+linux_validate_elf "$executable" "$libc" "${4:-x86_64}"
 
 notices=${THIRD_PARTY_NOTICES:-"$workspace/THIRD-PARTY-NOTICES"}
 if [[ -n ${THIRD_PARTY_NOTICES:-} && ! -f "$notices" ]]; then

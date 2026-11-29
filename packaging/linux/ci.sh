@@ -4,38 +4,92 @@ set -euo pipefail
 source_dir=/source/packaging/linux
 stage=/output/linux-stage
 out=/output/linux
-evaluation=/output/linux-evaluation
 version=${PACKAGE_VERSION:?Set PACKAGE_VERSION from package metadata}
+arch=${2:-x86_64}
+app=mqtt-explorer-next
+source "$source_dir/architecture.sh"
+deb_arch=$(linux_deb_arch "$arch")
+tar_arch=$(linux_tar_arch "$arch")
+
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+cd -- "$scratch"
+
+package() {
+    bash "$source_dir/package.sh" "$1" "$stage" "$version" "$out" "$arch"
+}
+
+check_version() {
+    "$@" --version | grep -Fx "MQTT Explorer Next $version"
+}
+
+make_deb_and_tar() {
+    desktop-file-validate "$stage"/usr/share/applications/*.desktop
+    package deb
+    package tar
+    deb=$out/${app}_${version}_$deb_arch.deb
+    [[ $(dpkg-deb --field "$deb" Architecture) == "$deb_arch" ]]
+    [[ $(dpkg-deb --field "$deb" Version) == "$version" ]]
+    dpkg-deb --extract "$deb" deb-files
+    mkdir tar-files
+    tar -xzf "$out/$app-$version-linux-$tar_arch.tar.gz" -C tar-files --strip-components=1
+    diff -r "$stage/usr" deb-files/usr
+    diff -r "$stage/usr" tar-files/usr
+}
 
 case "${1:-}" in
     debian)
+        [[ $(dpkg --print-architecture) == "$deb_arch" && $arch != loong64 ]]
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
-        apt-get install -y --no-install-recommends adwaita-icon-theme binutils ca-certificates \
-            curl dbus-x11 desktop-file-utils file fonts-dejavu-core mesa-vulkan-drivers \
-            squashfs-tools xauth xvfb
-        desktop-file-validate "$stage"/usr/share/applications/*.desktop
-        bash "$source_dir/package.sh" tar "$stage" "$version" "$out"
-        bash "$source_dir/package.sh" deb "$stage" "$version" "$out"
-        apt-get install -y --no-install-recommends "$out/mqtt-explorer-next_${version}_amd64.deb"
-        cmp "$stage/usr/bin/mqtt-explorer-next" /usr/bin/mqtt-explorer-next
-        sh "$source_dir/verify-startup.sh" /usr/bin/mqtt-explorer-next
-        mkdir -p extracted appimage-tools
-        tar -xzf "$out/mqtt-explorer-next-$version-linux-x86_64.tar.gz" -C extracted --strip-components=1
-        cmp "$stage/usr/bin/mqtt-explorer-next" extracted/usr/bin/mqtt-explorer-next
-        sh "$source_dir/verify-startup.sh" extracted/usr/bin/mqtt-explorer-next
-        bash "$source_dir/appimage/tools.sh" appimage-tools
-        APPIMAGETOOL=$PWD/appimage-tools/appimagetool APPIMAGE_RUNTIME=$PWD/appimage-tools/runtime-x86_64 \
-            bash "$source_dir/package.sh" appimage "$stage" "$version" "$evaluation"
-        APPIMAGE_EXTRACT_AND_RUN=1 sh "$source_dir/verify-startup.sh" \
-            "$evaluation/mqtt-explorer-next-$version-linux-x86_64.AppImage"
+        apt-get install -y --no-install-recommends adwaita-icon-theme autoconf automake binutils \
+            build-essential ca-certificates clang curl desktop-file-utils libfuse3-dev libtool libzstd-dev \
+            pkg-config squashfs-tools zlib1g-dev
+        make_deb_and_tar
+        apt-get install -y --no-install-recommends "$deb"
+        cmp "$stage/usr/bin/$app" "/usr/bin/$app"
+        check_version "/usr/bin/$app"
+        check_version "tar-files/usr/bin/$app"
+
+        mkdir appimage-tools
+        bash "$source_dir/appimage/tools.sh" appimage-tools "$arch"
+        APPIMAGETOOL=$PWD/appimage-tools/appimagetool APPIMAGE_RUNTIME=$PWD/appimage-tools/runtime-$arch package appimage
+        appimage=$out/$app-$version-linux-$arch.AppImage
+        linux_validate_elf "$appimage" gnu "$arch"
+        "$appimage" --appimage-extract > /dev/null
+        cmp "$stage/usr/bin/$app" "squashfs-root/usr/bin/$app"
+        cmp "appimage-tools/runtime-$arch.notices" "squashfs-root/usr/share/doc/$app/APPIMAGE-RUNTIME-NOTICES"
+        check_version "$appimage" --appimage-extract-and-run
+
+        if [[ $arch == x86_64 ]]; then
+            apt-get install -y --no-install-recommends dbus-x11 fonts-dejavu-core mesa-vulkan-drivers xauth xvfb
+            sh "$source_dir/verify-startup.sh" "/usr/bin/$app"
+            sh "$source_dir/verify-startup.sh" "tar-files/usr/bin/$app"
+            APPIMAGE_EXTRACT_AND_RUN=1 sh "$source_dir/verify-startup.sh" "$appimage"
+        fi
         ;;
     fedora)
+        [[ $(uname -m) == "$arch" && $arch != loong64 ]]
         dnf -y install rpm-build binutils
-        bash "$source_dir/package.sh" rpm "$stage" "$version" "$out"
-        dnf -y install "$out/mqtt-explorer-next-$version-1.x86_64.rpm" \
-            dbus-daemon mesa-vulkan-drivers xorg-x11-server-Xvfb xorg-x11-xauth
-        sh "$source_dir/verify-startup.sh" /usr/bin/mqtt-explorer-next
+        package rpm
+        rpm=$out/$app-$version-1.$arch.rpm
+        [[ $(rpm -qp --queryformat '%{ARCH} %{VERSION} %{RELEASE}' "$rpm") == "$arch $version 1" ]]
+        dnf -y install "$rpm"
+        linux_validate_elf "/usr/bin/$app" gnu "$arch"
+        check_version "/usr/bin/$app"
+        if [[ $arch == x86_64 ]]; then
+            dnf -y install dbus-daemon mesa-vulkan-drivers xorg-x11-server-Xvfb xorg-x11-xauth
+            sh "$source_dir/verify-startup.sh" "/usr/bin/$app"
+        fi
+        ;;
+    loong64)
+        [[ $arch == loong64 ]]
+        apt-get install -y --no-install-recommends binutils desktop-file-utils qemu-user
+        make_deb_and_tar
+        apt-get install -y --no-install-recommends "$deb"
+        cmp "$stage/usr/bin/$app" "/usr/bin/$app"
+        check_version qemu-loongarch64 "/usr/bin/$app"
+        check_version qemu-loongarch64 "tar-files/usr/bin/$app"
         ;;
     arch)
         bash "$source_dir/arch/package.sh" "$stage" "$version" "$out"
@@ -52,5 +106,5 @@ case "${1:-}" in
         bash "$source_dir/flatpak/package.sh" "$stage" "$version" "$out"
         bash "$source_dir/flatpak/verify.sh" "$out/mqtt-explorer-next-$version-linux-x86_64.flatpak"
         ;;
-    *) echo 'Usage: ci.sh {debian|fedora|arch|flatpak} (inside a disposable CI container)' >&2; exit 2 ;;
+    *) echo 'Usage: ci.sh {debian|fedora|loong64|arch|flatpak} [x86_64|aarch64|loong64] (in a CI container)' >&2; exit 2 ;;
 esac

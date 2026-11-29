@@ -134,8 +134,18 @@ jobs:
 
   linux-glibc:
     needs: notices
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
+    env:
+      PACKAGE_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -144,33 +154,37 @@ jobs:
         with:
           name: license-notices
           path: dist/notices
-      - name: Build the common x86-64 Bookworm executable
+      - name: Build the native Bookworm executable
         run: |
-          mkdir -p dist/linux dist/linux-evaluation
+          mkdir -p dist/linux
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /source \
             rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e \
-            bash packaging/linux/build-bookworm.sh /output/desktop-linux-x64
+            bash packaging/linux/build-bookworm.sh /output/desktop-linux
           THIRD_PARTY_NOTICES=dist/notices/THIRD-PARTY-NOTICES \
-            bash packaging/linux/stage.sh dist/desktop-linux-x64 dist/linux-stage
-          echo "PACKAGE_VERSION=$(bash packaging/version.sh)" >> "$GITHUB_ENV"
+            bash packaging/linux/stage.sh dist/desktop-linux dist/linux-stage gnu "$PACKAGE_ARCH"
+          version=$(bash packaging/version.sh)
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
       - name: Test tar.gz, Debian package, and AppImage on Bookworm
         run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /tmp \
             -e PACKAGE_VERSION debian:bookworm-slim \
-            bash /source/packaging/linux/ci.sh debian
+            bash /source/packaging/linux/ci.sh debian "$PACKAGE_ARCH"
       - name: Test RPM on Fedora
         run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /tmp \
-            -e PACKAGE_VERSION fedora:44 bash /source/packaging/linux/ci.sh fedora
+            -e PACKAGE_VERSION fedora:44 bash /source/packaging/linux/ci.sh fedora "$PACKAGE_ARCH"
       - name: Test the Arch package
+        if: matrix.arch == 'x86_64'
         run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /tmp \
             -e PACKAGE_VERSION archlinux:base-devel bash /source/packaging/linux/ci.sh arch
       - name: Test the Void glibc package
+        if: matrix.arch == 'x86_64'
         run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /tmp \
             -e PACKAGE_VERSION ghcr.io/void-linux/void-glibc-full sh /source/packaging/linux/ci-void.sh
       - name: Test the installed Flatpak
+        if: matrix.arch == 'x86_64'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends flatpak bubblewrap xdg-dbus-proxy \
@@ -185,7 +199,41 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: github.event_name == 'push' || inputs.retain_packages
         with:
-          name: packages-linux-x86_64-glibc
+          name: packages-linux-${{ matrix.arch }}-glibc
+          path: dist/linux/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  linux-loong64:
+    needs: notices
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: license-notices
+          path: dist/notices
+      - name: Cross-build and check LoongArch DEB and tar.gz
+        run: |
+          mkdir -p dist/linux
+          PACKAGE_VERSION=$(bash packaging/version.sh)
+          export PACKAGE_VERSION
+          docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /tmp \
+            -e PACKAGE_VERSION -e THIRD_PARTY_NOTICES=/output/notices/THIRD-PARTY-NOTICES \
+            debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05 \
+            bash -euc '
+              bash /source/packaging/linux/build-loong64.sh /output/desktop-linux
+              bash /source/packaging/linux/stage.sh /output/desktop-linux /output/linux-stage gnu loong64
+              bash /source/packaging/linux/ci.sh loong64 loong64
+            '
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: github.event_name == 'push' || inputs.retain_packages
+        with:
+          name: packages-linux-loong64-glibc
           path: dist/linux/
           if-no-files-found: error
           retention-days: 7
