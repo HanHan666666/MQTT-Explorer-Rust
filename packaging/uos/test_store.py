@@ -3,12 +3,16 @@ import io
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
+from appstore.models import BaselineOption, CapabilityCache, PackageInfo, PackageRecord, StoreAdaptOption, SystemLine, UploadedFileRef
+from appstore.submission import build_release_payload
+
 import dispatch
+import listing_policy
 import release_assets
 import submit
 
@@ -41,7 +45,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(request.full_url, f"{API}/actions/workflows/uos-store.yml/dispatches?return_run_details=true")
         self.assertEqual(json.loads(request.data), {
             "ref": "refs/heads/master",
-            "inputs": {"release_tag": TAG, "source_sha": SHA, "manifest_sha256": DIGEST, "submit": "false"},
+            "inputs": {"release_tag": TAG, "source_sha": SHA, "manifest_sha256": DIGEST, "save_draft": "false"},
         })
         self.assertIn("run #12", result)
         check_release.assert_called_once_with(TAG, "", "github-token")
@@ -69,70 +73,176 @@ class IntakeTests(unittest.TestCase):
                 release_assets.download(TAG, Path(tmp) / "asset.deb", digest)
 
 
+class TargetTests(unittest.TestCase):
+    def test_all_selectable_baselines_only_for_the_package_family_and_arch(self):
+        cache = CapabilityCache(
+            generated_at="now",
+            deb_system_lines={"26": SystemLine("26", "Education", "deb")},
+            linglong_system_lines={key: SystemLine(key, key, "linglong") for key in ("2", "11", "22")},
+            baseline_options={
+                "linglong:2": tuple(BaselineOption("2", minor, minor) for minor in ("1070", "1075", "1080")),
+                "linglong:22": (BaselineOption("22", "143", "2502"),),
+            },
+            arch_options={"3": StoreAdaptOption("3", "ARM", system_line_codes=("2", "11", "26"))},
+        )
+        package = PackageRecord(1, "test-app", TAG, "arm64", "linglong", "uab", Path("app.uab"), "arm64")
+        targets = listing_policy.targets_for_package(package, cache)
+        self.assertEqual({target.sup_sys_code: target.baseline_ids for target in targets}, {"2": ("1075", "1080"), "11": ()})
+        self.assertTrue(all(not target.unsupport_baseline_ids for target in targets))
+
+    def test_missing_architecture_options_do_not_enable_all_systems(self):
+        cache = CapabilityCache("now", {"22": SystemLine("22", "Professional", "deb")}, {}, {})
+        package = PackageRecord(1, "test-app", TAG, "loong64", "deb", "deb", Path("app.deb"), "loong64")
+        with self.assertRaisesRegex(submit.StoreError, "Missing store system capabilities"):
+            listing_policy.targets_for_package(package, cache)
+
+
 class ListingTests(unittest.TestCase):
     def setUp(self):
-        packages = release_assets.packages_for(TAG)[:3]
-        self.group = SimpleNamespace(
-            app=SimpleNamespace(pkg_name=packages[0].name), package_family="deb",
-            release=SimpleNamespace(note="Release note"), packages=tuple(
-                SimpleNamespace(
-                    package=SimpleNamespace(package_key=package.arch),
-                    package_info=SimpleNamespace(pkg_version=package.version, sha256=DIGEST, file_path=Path(package.store_filename)),
-                    targets=[SimpleNamespace(baseline_id="143")],
-                ) for package in packages
-            ),
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        (self.directory / "icon.png").write_bytes(b"fixture icon")
+        self.cache = CapabilityCache(
+            "now", {key: SystemLine(key, key, "deb") for key in ("11", "22")},
+            {key: SystemLine(key, key, "linglong") for key in ("11", "22")},
+            {f"{family}:22": (BaselineOption("22", "143", "2502"),) for family in ("deb", "linglong")},
+            arch_options={code: StoreAdaptOption(code, code, system_line_codes=("11", "22")) for code in ("3", "4", "6")},
         )
-        self.detail = {
+        self.client = Mock()
+        self.client.upload_file_bytes.side_effect = lambda name, data, kind: UploadedFileRef(kind, f"new:{name}", len(data), "")
+        self.row = {"app_id": 12, "id": "current", "status": -99}
+
+    def prepare(self, family):
+        packages = [package for package in release_assets.packages_for(TAG) if package.family == family]
+        inspected = []
+        for package in packages:
+            path = self.directory / package.store_filename
+            path.write_bytes(b"fixture package")
+            inspected.append(PackageInfo(package.name, package.version, package.arch, path.stat().st_size, DIGEST, path))
+        with patch.object(submit, "read_package_info", side_effect=inspected):
+            group = submit.prepare_group(TAG, packages, self.directory, self.directory, self.directory, self.cache)
+        detail = {
             "app_origin_pkgs": [
-                {"pkgType": 11, "pkg_name": packages[0].name, "pkg_version": "0.1.2.0",
-                 "pkg_arch": arch, "sha256": DIGEST, "system_platform": [22],
-                 "baseline": [{"system_platform": 22, "id": "143"}]}
+                {"pkgType": 11 if family == "deb" else 22, "pkg_name": packages[0].name, "pkg_version": "0.1.1.0",
+                 "id": f"package:{arch}", "pkg_arch": arch, "sha256": SHA, "file_save_key": f"old:{arch}",
+                 "system_platform": [22], "baseline": [{"system_platform": 22, "id": "143"}]}
                 for arch in ("4", "3", "6")
             ],
-            "app_lan_infos": [{"lan": "zh_CN", "update_desc": self.group.release.note}],
+            "app_basic_info": {**self.row, "region": "1", "category_id": 14},
+            "app_fit_info": {"region": [{"code": 1}], "system_platform": [{"code": 22}], "baseline": [{"id": "143"}]},
+            "app_lan_infos": [{
+                "lan": "zh_CN", "name": group.app.app_name_zh, "brief_info": "Keep this blurb", "dev_name": "Developer",
+                "icon_save_key": "old:icon", "appScreenShotList": [{"screen_shot_key": f"shot:{index}"} for index in range(3)],
+            }],
         }
-        self.row = {"app_id": 12, "id": "current", "status": 52, "submit_time": "2026-11-29 20:21:00"}
-        self.client = Mock()
         self.client.find_apps_by_pkg_name.return_value = [self.row]
-        self.client.get_app_detail.return_value = self.detail
+        self.client.get_app_detail.return_value = detail
+        return group, detail
 
-    def test_exact_in_review_release_is_not_submitted_twice(self):
+    def save_on_server(self, _revision, payload):
+        self.client.get_app_detail.return_value = deepcopy(payload["app_info"])
+
+    def test_save_updates_each_family_in_place_without_submitting(self):
+        for family in ("deb", "linglong"):
+            with self.subTest(family=family):
+                self.client.reset_mock()
+                group, _ = self.prepare(family)
+                self.client.update_draft.side_effect = self.save_on_server
+                with patch("builtins.print"):
+                    submit.process_group(self.client, group, save_draft=True)
+                self.client.update_draft.assert_called_once()
+                revision, payload = self.client.update_draft.call_args.args
+                self.assertEqual(revision, "current")
+                self.assertEqual(payload["operate_type"], -99)
+                self.assertNotIn("app_id", {key for key in payload})
+                detail = payload["app_info"]
+                self.assertEqual(detail["app_basic_info"]["region"], "1,2")
+                self.assertEqual(detail["app_basic_info"]["app_id"], 12)
+                for package in detail["app_origin_pkgs"]:
+                    self.assertEqual(package["pkg_version"], "0.1.2.0")
+                    self.assertEqual(set(package["system_platform"]), {"11", "22"})
+                    self.assertEqual(package["unsupportBaseline"], [])
+                    self.assertTrue(package["file_save_key"].startswith("new:"))
+                self.assertEqual([locale["lan"] for locale in detail["app_lan_infos"]], ["zh_CN", "en_US"])
+                self.assertEqual(detail["app_lan_infos"][0]["brief_info"], "Keep this blurb")
+                self.assertEqual(detail["app_lan_infos"][1]["dev_name"], "Developer")
+                for locale in detail["app_lan_infos"]:
+                    self.assertEqual(listing_policy.screenshot_keys(locale), ("shot:0", "shot:1", "shot:2"))
+                self.assertEqual(self.client.upload_file_bytes.call_count, 4)
+                self.client.submit_payload.assert_not_called()
+
+    def test_save_same_release_does_not_upload_packages_again(self):
+        group, detail = self.prepare("deb")
+        for package in detail["app_origin_pkgs"]:
+            package.update(pkg_version="0.1.2.0", sha256=DIGEST)
+        self.client.update_draft.side_effect = self.save_on_server
         with patch("builtins.print"):
-            submit.process_group(self.client, self.group, submit=True)
-        self.client.upload_file_bytes.assert_not_called()
+            submit.process_group(self.client, group, save_draft=True)
+        self.client.upload_file_bytes.assert_called_once_with("icon.png", b"fixture icon", "icon")
         self.client.submit_payload.assert_not_called()
 
-    def test_equal_release_with_wrong_note_is_not_success(self):
-        self.detail["app_lan_infos"] = []
-        with self.assertRaisesRegex(submit.StoreError, "not ready"):
-            submit.process_group(self.client, self.group, submit=True)
+    def test_read_only_preflight_never_uploads_or_saves(self):
+        group, _ = self.prepare("deb")
+        with patch("builtins.print"):
+            submit.process_group(self.client, group, save_draft=False)
         self.client.upload_file_bytes.assert_not_called()
+        self.client.update_draft.assert_not_called()
 
-    def test_mixed_versions_and_wrong_baseline_are_refused(self):
-        self.detail["app_origin_pkgs"][0]["pkg_version"] = "0.1.0.0"
-        with self.assertRaisesRegex(submit.StoreError, "consistent version"):
-            submit.compare_packages(self.group, self.detail)
-        self.detail["app_origin_pkgs"][0]["baseline"][0]["id"] = "142"
-        with self.assertRaisesRegex(submit.StoreError, "different UOS baseline"):
-            submit.compare_packages(self.group, self.detail)
-
-    def test_a_listed_version_does_not_hide_a_pending_revision(self):
-        self.row["status"] = 101
-        for package in self.detail["app_origin_pkgs"]:
-            package["pkg_version"] = "0.1.1.0"
-        pending = {"id": "pending", "status": 103, "submit_time": "2026-11-29 20:22:00"}
-        self.client.get_app_history.return_value = {"rows": [self.row, pending], "total": 2}
-
-        with self.assertRaisesRegex(submit.StoreError, "pending or newer revision"):
-            submit.process_group(self.client, self.group, submit=True)
-
+    def test_non_draft_and_missing_draft_never_write(self):
+        group, _ = self.prepare("linglong")
+        self.row["status"] = 52
+        with self.assertRaisesRegex(submit.StoreError, "not an editable draft"):
+            submit.process_group(self.client, group, save_draft=True)
+        self.client.find_apps_by_pkg_name.return_value = []
+        with self.assertRaisesRegex(submit.StoreError, "No existing store draft"):
+            submit.process_group(self.client, group, save_draft=True)
         self.client.upload_file_bytes.assert_not_called()
+        self.client.update_draft.assert_not_called()
 
-    def test_readback_waits_for_all_three_architectures(self):
-        self.client.get_app_detail.side_effect = [{"app_origin_pkgs": []}, self.detail]
-        with patch.object(submit.time, "sleep"), patch("builtins.print"):
-            submit.confirm_submission(self.client, self.group, "12")
-        self.assertEqual(self.client.get_app_detail.call_count, 2)
+    def test_does_not_downgrade_or_replace_same_version_with_different_bytes(self):
+        group, detail = self.prepare("deb")
+        for package in detail["app_origin_pkgs"]:
+            package["pkg_version"] = "0.1.3.0"
+        with self.assertRaisesRegex(submit.StoreError, "refusing to downgrade"):
+            submit.process_group(self.client, group, save_draft=True)
+        for package in detail["app_origin_pkgs"]:
+            package["pkg_version"] = "0.1.2.0"
+        with self.assertRaisesRegex(submit.StoreError, "different bytes"):
+            submit.process_group(self.client, group, save_draft=True)
+        self.client.upload_file_bytes.assert_not_called()
+        self.client.update_draft.assert_not_called()
+
+    def test_invalid_policy_is_rejected_before_file_uploads(self):
+        group, _ = self.prepare("deb")
+
+        def invalid_payload(*args, **kwargs):
+            payload = build_release_payload(*args, **kwargs)
+            payload["app_info"]["app_basic_info"]["region"] = "1"
+            return payload
+
+        with (
+            patch.object(submit, "build_release_payload", side_effect=invalid_payload),
+            self.assertRaisesRegex(submit.StoreError, "both release regions"),
+        ):
+            submit.process_group(self.client, group, save_draft=True)
+        self.client.upload_file_bytes.assert_not_called()
+        self.client.update_draft.assert_not_called()
+
+    def test_aborts_when_draft_changes_before_save(self):
+        group, detail = self.prepare("linglong")
+        changed = deepcopy(detail)
+        changed["app_lan_infos"][0]["brief_info"] = "Edited since preflight"
+        self.client.get_app_detail.side_effect = [detail, changed]
+        with self.assertRaisesRegex(submit.StoreError, "changed while preparing"):
+            submit.process_group(self.client, group, save_draft=True)
+        self.client.update_draft.assert_not_called()
+
+    def test_incomplete_readback_fails_without_a_second_save(self):
+        group, _ = self.prepare("deb")
+        with patch.object(submit.time, "sleep"), self.assertRaisesRegex(submit.StoreError, "Draft readback incomplete"):
+            submit.process_group(self.client, group, save_draft=True)
+        self.client.update_draft.assert_called_once()
 
 
 if __name__ == "__main__":

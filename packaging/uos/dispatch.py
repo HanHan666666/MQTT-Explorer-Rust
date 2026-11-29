@@ -10,7 +10,7 @@ from urllib.request import Request, build_opener
 from release_assets import MANIFEST, NoRedirect, asset_digests, packages_for, published_release
 
 
-def dispatch(api, token, tag, sha, submit, github_token):
+def dispatch(api, token, tag, sha, save_draft, github_token):
     parsed = urlsplit(api)
     if (
         parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
@@ -19,8 +19,8 @@ def dispatch(api, token, tag, sha, submit, github_token):
         raise ValueError("Set GITEA_UOS_API_REPO to the HTTPS API URL of the Gitea repository.")
     if not token:
         raise ValueError("The GITEA_UOS_TOKEN Actions secret is not set.")
-    if submit not in ("true", "false"):
-        raise ValueError("UOS_SUBMIT must be true or false.")
+    if save_draft not in ("true", "false"):
+        raise ValueError("UOS_SAVE_DRAFT must be true or false.")
 
     sha, release = published_release(tag, sha, github_token)
     names = [package.filename for package in packages_for(tag)]
@@ -29,7 +29,7 @@ def dispatch(api, token, tag, sha, submit, github_token):
         f"{api}/actions/workflows/uos-store.yml/dispatches?return_run_details=true",
         data=json.dumps({
             "ref": "refs/heads/master",
-            "inputs": {"release_tag": tag, "source_sha": sha, "submit": submit, "manifest_sha256": digest},
+            "inputs": {"release_tag": tag, "source_sha": sha, "save_draft": save_draft, "manifest_sha256": digest},
         }).encode("utf-8"),
         headers={"Authorization": f"token {token}", "Content-Type": "application/json"},
         method="POST",
@@ -41,7 +41,7 @@ def dispatch(api, token, tag, sha, submit, github_token):
             run_id = json.load(response).get("workflow_run_id")
             if response.status != 200 or type(run_id) is not int or run_id <= 0:
                 raise ValueError("Gitea did not return a valid dispatch receipt. Inspect Gitea before retrying.")
-            return f"Gitea accepted {tag} as run #{run_id}. Store submission is tracked in Gitea."
+            return f"Gitea accepted {tag} as run #{run_id}. Check Gitea for the store draft result."
     except HTTPError as error:
         raise ValueError(f"Gitea dispatch returned HTTP {error.code}. Inspect Gitea before retrying.") from None
     except (OSError, URLError) as error:
@@ -55,7 +55,7 @@ if __name__ == "__main__":
             os.environ.get("GITEA_UOS_TOKEN", ""),
             os.environ["RELEASE_TAG"],
             os.environ.get("RELEASE_SHA", ""),
-            os.environ["UOS_SUBMIT"],
+            os.environ["UOS_SAVE_DRAFT"],
             os.environ.get("GH_TOKEN", ""),
         )
     except (KeyError, OSError, ValueError) as error:

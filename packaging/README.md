@@ -39,7 +39,7 @@ After reviewing the notices and getting successful **Desktop validation** and **
 gh workflow run release.yml --ref master -f validation_run=VALIDATION_RUN_ID -f packaging_run=PACKAGING_RUN_ID
 ```
 
-The workflow checks the run provenance, required artifact contents, and SHA-256 digests. It creates a draft for the version in the tested commit, checks the uploaded assets, and tags the tested commit before publication. It refuses to modify existing releases or tags. If publication fails after creating a draft, inspect that draft and any tag before retrying. Once the release is public, GitHub requests a separate Gitea run to submit the UOS packages for review. A failed request or store job does not fail GitHub publication.
+The workflow checks the run provenance, required artifact contents, and SHA-256 digests. It creates a GitHub draft for the version in the tested commit, checks the uploaded assets, and tags the tested commit before publication. It refuses to modify existing releases or tags. If publication fails after creating a draft, inspect that draft and any tag before retrying. Once the release is public, GitHub requests a separate Gitea run to update the existing UOS drafts. The store drafts are not submitted for review. A failed request or store job does not fail GitHub publication.
 
 ## What the smoke checks cover
 

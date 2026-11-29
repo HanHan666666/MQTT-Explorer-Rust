@@ -119,7 +119,7 @@ The native tarball executables target glibc 2.17 (x86-64/ARM64) or 2.36 (LoongAr
 
 The checks do not validate every graphics driver, broker, keyring, or desktop integration.
 
-The UOS Store submission is separate from this release and subject to store review.
+UOS Store drafts are prepared separately; they are not automatically submitted for review.
 
 The original implementation is licensed under CC BY-ND 4.0. Bundled dependencies and assets retain their own terms; see `LICENSE` and `THIRD-PARTY-NOTICES`.
 EOF

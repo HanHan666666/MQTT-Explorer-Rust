@@ -7,8 +7,8 @@ on:
         description: Exact public GitHub release tag (for example, v0.1.2)
         required: true
         type: string
-      submit:
-        description: Submit for review instead of checking without writes
+      save_draft:
+        description: Save the version in existing UOS drafts without submitting for review
         type: boolean
         default: false
   workflow_call:
@@ -19,7 +19,7 @@ on:
       source_sha:
         required: true
         type: string
-      submit:
+      save_draft:
         required: true
         type: boolean
       fail_open:
@@ -49,5 +49,5 @@ jobs:
           GITEA_UOS_TOKEN: ${{ secrets.GITEA_UOS_TOKEN }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_SHA: ${{ inputs.source_sha }}
-          UOS_SUBMIT: ${{ inputs.submit }}
+          UOS_SAVE_DRAFT: ${{ inputs.save_draft }}
         run: python3 packaging/uos/dispatch.py
