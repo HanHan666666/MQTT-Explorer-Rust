@@ -1,54 +1,174 @@
 # MQTT Explorer Next
 
-A native desktop MQTT explorer for Windows, macOS and Linux, built in Rust. This repository is an independent implementation; no source code or artwork from the original MQTT Explorer is included.
+English | [简体中文](README.zh-CN.md)
 
-**Development status: functional alpha.** The desktop connects to brokers through the application core, browses topics and message history, inspects payloads and properties, publishes UTF-8, Hex or Base64 input, configures text Last Wills and exports history. The implementation and its platform validation are incomplete; it has not met the full v1 acceptance gates. See the [desktop guide](docs/UI.md) and [validation status](docs/VALIDATION.md) for capabilities, evidence and known limits.
+A native desktop MQTT client for Windows, macOS, and Linux, built in Rust with [GPUI](https://gpui-kit.com/) to recreate the classic Electron-based [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) workflow without Electron or Chromium overhead.
 
-On 2026-11-16, the Windows workspace passed 65 tests and Clippy on the feature snapshot. Formatting and native startup checks, a Windows release build and Linux checks, linking and headless startup passed on earlier snapshots. An experimental [Windows portable archive](dist/mqtt-explorer-next-0.1.0-windows-portable.zip) was assembled for local evaluation; it predates Will, publish properties and binary input support. An updated release build and archive, installer and upgrade tests, and full platform acceptance remain open.
+This repository is an **independent Rust implementation** written from scratch: I have done my best to faithfully reproduce MQTT Explorer's features, compact two-pane layout, stacked sidebar panels, connection modal, charting, diff view, and overall user experience as close to 1:1 as possible, while also making targeted optimizations under the hood—including an async Rust core, bounded memory caches, and SQLite WAL persistence. No source code, icons, images, or brand assets from the original project are included.
+
+Beyond reproducing the classic feature set, this implementation also introduces new capabilities:
+- **Persistent Message History & Workspace State:** Archives message history in a local SQLite WAL database so you can reopen and browse offline history across restarts, while persisting connection profiles, subscription filters, pinned chart definitions/settings, and UI preferences.
+- **Compressed Payload Decompression (`LZ4`, `Gzip`, `Zstd`):** Automatically detects or lets you manually select **LZ4** (Frame & Block), **Gzip**, and **Zstandard (`zstd`)** decompression via `Value → … → Decode as…`, integrated across Value previews and diffs, Topic Tree and History summaries, live charts, and CSV / JSONL exports while keeping original wire bytes intact on disk.
+
+> [!NOTE]
+> **Development status: functional alpha.** Core broker connections, topic browsing, payload inspection/decompression, live charting, publishing, and history export are implemented and exercised on Windows and headless Linux, while full cross-platform v1 acceptance gates remain open. See [validation status](docs/VALIDATION.md) and [reference layout differences](docs/design/reference-layout.md) for verified behavior and known limits.
+
+---
 
 ## Screenshots
 
-[![Topic tree, pinned sensor charts, and a color-coded diff of a Gzip-compressed JSON payload](docs/design/images/readme-workspace.png)](docs/design/images/readme-workspace.png)
+Captured directly from the running native desktop application using sample telemetry and local test data. Click any screenshot to view it at full resolution.
 
-| Connection setup | Message history |
+### Light & Dark Workspaces
+
+![Topic tree, pinned sensor charts, and a color-coded diff of a Gzip-compressed JSON payload](docs/design/images/readme-workspace.png)
+*Light mode workspace: virtual topic tree with inline previews, Gzip-decompressed JSON diff, and pinned real-time charts.*
+
+![Dark mode workspace with multi-topic charts and JSON syntax highlighting in Publish](docs/design/images/charts-and-json-dark.png)
+*Dark mode workspace: pinned multi-topic charts, topic breadcrumbs, Value format switcher, and JSON syntax-highlighted Publish editor.*
+
+### Feature Showcase
+
+| Connection Manager | Classic Stacked Sidebar |
 | :---: | :---: |
-| <a href="docs/design/images/readme-connection.png"><img src="docs/design/images/readme-connection.png" width="360" alt="Broker profile editor with protocol, TLS, and authentication settings"></a> | <a href="docs/design/images/readme-history.png"><img src="docs/design/images/readme-history.png" width="260" alt="Decoded message history with an older message selected and CSV and JSONL export buttons"></a> |
+| ![Broker profile editor with protocol, TLS, and authentication settings](docs/design/images/readme-connection.png) | ![Stacked Topic, Value, Publish, and Stats panels with Retained badge](docs/design/images/classic-sidebar.png) |
+| Profile list, `mqtt` / `ws` protocols, independent TLS encryption & certificate validation toggles, and credentials. | `Topic` breadcrumbs & retained clear, `Value` with `RETAINED` badge, `Publish` composer, and `Stats` diagnostics. |
 
-Captured in the desktop app with sample telemetry. Select any screenshot to view it at full size.
+| Message History & Diff | Inline JSON Field Chart Preview |
+| :---: | :---: |
+| ![Expanded message history with diff between historical and latest messages](docs/design/images/sidebar-history-diff.png) | ![Inline JSON field hover sparkline preview and pin action](docs/design/images/chart-field-hover.png) |
+| Inspect historical messages while pausing live updates, compare latest vs. selected payload, and export CSV / JSONL. | Hover any numeric JSON field in `Value` for a 48-sample preview tooltip, then pin it directly to the chart panel. |
+
+| Chart Card Settings | Native Application Menus |
+| :---: | :---: |
+| ![Chart settings menu for Y/X axes, curve interpolation, size, and color](docs/design/images/chart-settings-menu.png) | ![Native Application, Edit, and View desktop menu bar with shortcuts](docs/design/images/edit-menu.png) |
+| Customize Y-axis bounds, X-axis time windows, curve interpolation, card size, trace color, and card order. | Native desktop `Application`, `Edit`, and `View` menus with platform shortcuts and 50%–200% interface zoom. |
+
+---
+
+## Why Rust + GPUI?
+
+- **Faithful UX without Electron:** Recreates MQTT Explorer's 64 px toolbar, 60/40 resizable topic-tree/detail split, 20 px virtualized tree rows, centered connection dialog, persistent 300 px Settings drawer, and stacked `Topic` / `Value` / `Publish` / `Stats` panels in native GPU-accelerated GPUI.
+- **Off-UI-thread architecture:** Networking (`tokio`), topic indexing, SQLite WAL archiving (`rusqlite`), and payload decoding/decompression run on dedicated background workers so high-frequency bursts do not block UI input.
+- **Bounded memory & disk budgets:** Configurable hot payload cache (256 MiB default, or 16 MiB in Linux Compact mode on `<= 2 GiB` systems), 2 GiB soft SQLite archive quota, and windowed 500-row virtual topic/history views. Linux Compact mode is specifically optimized for low-memory devices like Raspberry Pi, though it has not yet been tested on real Raspberry Pi hardware as I do not own one—community testing and feedback are very welcome!
+- **Safety & separation:** Written in safe Rust with clean crate boundaries separating pure domain logic, MQTT adapters, storage, decoding, and GPUI presentation.
+
+---
+
+## Implemented Features
+
+- **Connections & Security**
+  - MQTT **3.1.1** and **5.0** over **TCP**, **TLS**, **WebSocket (`ws`)**, and **Secure WebSocket (`wss`)**.
+  - Multiple saved broker profiles and simultaneous active broker sessions; multi-window views (`Ctrl+N` / `Cmd+N`) sharing live sessions and history.
+  - Custom server CA, mutual TLS client certificates and keys, independent TLS encryption & certificate validation toggles, HTTP `CONNECT` proxy, Last Will (UTF-8 text up to 16 KiB), and saved Topic/QoS subscription filters with MQTT 3.1.1 reconciliation.
+  - Broker passwords stored via the OS credential service (`keyring`: Windows Credential Manager, macOS Keychain, Linux Secret Service).
+- **Topic Tree & Search**
+  - Virtualized topic trie preserving case, empty levels, and Unicode segments, with inline latest-value previews, topic/message subtree counts, and brief activity highlights.
+  - Instant case-insensitive substring search across topic paths and latest UTF-8 payloads (up to 500 matches, preserving ancestor paths) plus pause/resume live updates.
+- **Payload Inspection, Decompression & Diff**
+  - Views for `Text (UTF-8)`, `Formatted JSON`, `Hex`, and `Base64`, with JSON and XML syntax coloring (up to 256 KiB) and automatic Hex fallback for binary payloads.
+  - Automatic detection or explicit `Decode as...` selection for **Gzip**, **Zstandard (`zstd`)**, **LZ4 Frame**, and **LZ4 Block**, applied across Value previews, inline Tree/History summaries, charts, and exports.
+  - Color-coded side-by-side line diff (`<>`) between the previous and latest message or any selected historical message, plus copy and single-topic retained-message clearing.
+- **Charts**
+  - Automatic discovery of numeric JSON fields (including numeric strings, booleans, `on`/`off`, and comma decimals) and scalar numeric topics.
+  - Hover sparkline preview (up to 48 samples) and persistent per-connection pinned chart cards (up to 64 saved definitions, up to 12 displayed cards, 500-sample history) with configurable axes, interpolation, size, and color.
+- **Publishing & History Export**
+  - `raw`, `xml`, and `json` composer modes (with on-demand JSON formatting), `UTF-8` / `Hex` / `Base64` byte encoding, native file import (up to 16 MiB), QoS 0/1/2, `retain`, `Ctrl+Enter` / `Cmd+Enter` publish shortcut, MQTT 5 publish properties editor, and in-session Publish history (up to 20 entries).
+  - Paginated message **History** with live-pause inspection and **Export CSV** / **Export JSONL** (preserving active decompression mode and never overwriting existing files).
+- **Accessibility & Ergonomics**
+  - Light & Dark modes, configurable time locales (`System default`, `ISO 8601 (UTC)`, `UTC epoch`, etc.), 50%–200% view zoom, keyboard shortcuts (`Ctrl+L`, `Ctrl+F`, `Ctrl+Shift+P`, `Ctrl+O`, `F6`/`Shift+F6`, `F10`), and AccessKit semantic nodes.
+
+---
+
+## Performance Observations
+
+The repository records controlled single-machine measurements in [`docs/benchmarks/`](docs/benchmarks/README.md) and [`local-verification-plan.md`](docs/validation/local-verification-plan.md) (not cross-platform guarantees; side-by-side same-load comparison with the original Electron client and 24-hour endurance runs remain open):
+
+| Area | Workload & Environment | Measured Result | Report |
+| --- | --- | --- | --- |
+| **Topic Engine** | 100,000 synthetic topics (`devices/00000`–`99999`), Windows release `topic-bench` | Insert `0.051 s`, scan `devices/+` `0.012 s`, expand `0.0025 s` | [Windows topics](docs/benchmarks/2026-11-16-windows-topics.md) |
+| **SQLite Archive** | 180 s × 8,000 msg/s (128 topics, 64 B, 1 MiB hot cap), Docker Linux release core | **1,440,000 / 1,440,000** rows archived (`7,999.996 msg/s`, QoS 0 & QoS 1), 0 drops/missing | [8,000/s archive](docs/benchmarks/2026-11-25-archive-8000-per-second.md) |
+| **Compact Memory** | 512 MiB Linux container, 1,000 msg/s × 120 s (64 B, release core) | Peak receiver RSS **155.2 → 24.2 MiB** (`-84%`), 120,000 rows intact (idle Xvfb GUI ~`225 MiB` RSS) | [Compact memory](docs/benchmarks/2026-11-26-compact-memory.md) |
+| **1M-Row Tree UI** | 1,000,000-row archive + live 8,000 msg/s traffic, Docker Linux Xvfb | Expand P95 **288.7 → 153.7 ms**, collapse P95 **312.6 → 121.1 ms** | [Million-message tree](docs/benchmarks/2026-11-25-million-message-topic-tree.md) |
+| **Topic → Value Diff** | 24 topics × 240 archived UTF-8 messages (36 samples), Docker Linux Xvfb | Median **274.3 → 79.9 ms**, P95 **565.3 → 128.6 ms** | [Topic-value latency](docs/benchmarks/2026-11-25-topic-value-latency.md) |
+| **Windows Desktop** | Native release build (local Mosquitto, 600 QoS 1 messages; warm startup) | Working set **115.8–117.6 MB** (`0.53` visible / `0.04` minimized cores); window ready **361 ms** median (`592 ms` w/ 100K archive) | [Local verification](docs/validation/local-verification-plan.md) |
+
+---
+
+## Workspace Architecture
+
+| Crate / App | Responsibility |
+| --- | --- |
+| `apps/desktop` | Desktop binary entry point, CLI flags (`--data-dir`, `--smoke-test`, `--version`, `--help`), multi-window management, graceful shutdown flush |
+| `crates/ui-gpui` | GPUI Kit interface, virtual topic tree, stacked inspector panels, charts, diff viewer, syntax coloring, settings drawer, AccessKit semantics |
+| `crates/app-core` | Application facade (commands, queries, events), Tokio runtime owner, search, export, storage budget coordination, OS keyring integration |
+| `crates/session-manager` | Per-profile broker session actors, bounded ingestion queues/byte permits, reconnect backoff, tracked publish receipts, subscription journal |
+| `crates/mqtt-adapter` | Unified MQTT 3.1.1 (`rumqttc-v4-next`) and 5.0 (`rumqttc-next`) transport, TLS, WebSocket, proxy, and Will adapter |
+| `crates/topic-engine` | Bounded topic trie, interned segment strings, MQTT wildcard matching (`+`, `#`, `$SYS`), visible-row indexing |
+| `crates/message-store` | In-memory hot payload cache, byte/metadata limits, pending-archive tracking, eviction |
+| `crates/archive-sqlite` | SQLite WAL + BLOB batch archive, schema v2 per-topic aggregates, paged history queries, quota pruning |
+| `crates/decoder` | Bounded worker-pool decoder (`UTF-8`, `JSON` streaming via `serde-transcode`, `Hex`, `Base64`) and decompression (`Gzip`, `Zstd`, `LZ4`) |
+| `crates/domain` | Protocol-neutral domain types, IDs, QoS, MQTT 5 properties, and errors (no GPUI or I/O dependencies) |
+
+---
 
 ## Prerequisites
 
-- Rust 1.98.1, pinned in `rust-toolchain.toml`.
-- Windows: Visual Studio 2022 C++ Build Tools, Windows SDK and CMake.
-- macOS: Xcode command-line tools.
-- Linux: GPUI's X11/Wayland, graphics and font development libraries (see the CI workflow).
+- **Rust `1.98.1`** (pinned in [`rust-toolchain.toml`](rust-toolchain.toml) with `rustfmt` and `clippy`).
+- **Windows:** Visual Studio 2022 C++ Build Tools, Windows SDK, and CMake.
+- **macOS:** Xcode Command Line Tools.
+- **Linux:** GPUI X11/Wayland, font, Vulkan/OpenGL, and D-Bus development libraries (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the Ubuntu 24.04 package list).
 
-## Development
+---
 
-Run in a graphical desktop session. The optional data directory keeps configuration and local history in the supplied location:
+## Quick Start & Development
 
-```text
-cargo run -p desktop
-cargo run -p desktop -- --data-dir PATH
-cargo test --workspace
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+Run in a graphical desktop session. Dependency versions are pinned via [`Cargo.lock`](Cargo.lock).
+
+```bash
+# Run the desktop application
+cargo run --locked -p desktop
+
+# Run with an isolated configuration and history directory
+cargo run --locked -p desktop -- --data-dir ./local-data/dev
+
+# Run a short native startup & exit smoke check
+cargo run --locked -p desktop -- --smoke-test --data-dir ./local-data/smoke
 ```
 
-Dependency versions are pinned through `Cargo.lock`. History is stored locally in plaintext. Credentials use the operating system credential service; native keychain behavior still needs platform validation. Archive quota is a soft physical-disk target, and the configured memory budgets do not limit total process RSS. See [application core](docs/core/app-core.md) and [configuration](docs/core/config.md) for details.
+### Verification Commands
 
-On Windows, standard release builds launch without a console. Development builds keep the console, and `cargo run --locked -p desktop --release --features console` keeps it in an optimized build for troubleshooting. See the [Windows packaging guide](packaging/windows/README.md) for release verification.
+The default Cargo workspace member is `app-core` only; always pass `--workspace` when checking or testing the full repository:
 
-To customize the executable and window icon for a local Windows build, place an authorized `.ico` at `apps/desktop/resources/app.ico` before building. This file is ignored by Git. Without it the build uses the Windows default icon. The Windows SDK resource compiler embeds the file; `embed-resource`, already pinned for GPUI, runs it during the build. No runtime files or dependencies are added.
+```bash
+cargo fmt --all -- --check
+cargo check --locked --workspace
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
 
-The [controlled MQTT fixture](scripts/mqtt-fixture/README.md) provides local broker and proxy endpoints for opt-in transport and application-core probes. See the [MQTT spike report](docs/spikes/mqtt.md) and [session notes](docs/core/sessions.md) for commands, observed results and limitations. Keep generated private keys in local data, outside version control.
+### Notes on Builds, Icons, and Local Fixtures
 
-## Project documentation
+- **Windows console vs. GUI subsystem:** Standard Windows release builds launch without a terminal console. Development builds keep the console, and `cargo run --locked -p desktop --release --features console` keeps terminal diagnostics in an optimized build. See the [Windows packaging guide](packaging/windows/README.md) to build a local portable ZIP archive.
+- **Custom local Windows icon:** Place an authorized `.ico` at `apps/desktop/resources/app.ico` (gitignored) before building to embed an icon via `embed-resource`; otherwise the Windows default icon is used.
+- **Local MQTT test fixture:** The [controlled MQTT fixture](scripts/mqtt-fixture/README.md) spins up a loopback-only Mosquitto container with TCP, mutual TLS, WebSocket, WSS, and HTTP `CONNECT` proxy endpoints. Keep generated test keys in local ignored directories outside version control.
+- **Storage & privacy notes:** Local message history, Will text, configuration, and exports are stored unencrypted on disk; broker passwords use the OS credential vault (native keychain behavior still requires full cross-platform validation). Archive quotas are soft physical-disk targets, and configured hot budgets do not cap total process RSS. See [application core](docs/core/app-core.md) and [configuration](docs/core/config.md).
 
-Start with the [desktop guide](docs/UI.md), [validation status](docs/VALIDATION.md), [specification](docs/SPEC.md), [phased tasks](docs/TASKS.md) and [architecture decisions](docs/ADR/). The specification is the target architecture; the validation and implementation notes describe the current state. Technical reports live under [spikes](docs/spikes/); measured benchmark reports live under [benchmarks](docs/benchmarks/). Measurements are observations on the recorded machine, not product performance guarantees.
+---
 
-The original Chinese source specification is retained as design input. New project documentation, source comments and application text use English.
+## Documentation & Validation
+
+- [Desktop User Guide](docs/UI.md) — detailed UI controls, shortcuts, decompression, charts, and exports
+- [Specification](docs/SPEC.md) & [Phased Tasks](docs/TASKS.md) — target architecture and acceptance gates
+- [Architecture Decision Records](docs/ADR/) — key design choices and trade-offs
+- [Validation Status](docs/VALIDATION.md) & [Local Verification Plan](docs/validation/local-verification-plan.md) — observed test results (Windows, Docker Linux Xvfb, EMQX 6.2.0, Mosquitto 2.0.22, ActiveMQ Classic 6.1.7) and remaining open gates (macOS, physical Linux GPU/Wayland, native file picker / screen-reader checks, 24-hour endurance)
+- [Reference Layout & Differences](docs/design/reference-layout.md) — comparison with classic MQTT Explorer
+- [Core Module Notes](docs/core/app-core.md) & [Benchmarks](docs/benchmarks/README.md) — subsystem contracts and benchmark observations
+
+---
 
 ## Licensing
 
-The original project's conflicting license declarations remain unresolved pending maintainer or legal clarification. This project does not reuse its code, images or branding. A license for this project's original implementation has not yet been selected; do not assume a license grant from the repository name or redistribute the experimental archive. Third-party dependencies retain their respective licenses.
+This repository is an independent implementation and does not reuse source code, icons, images, or brand assets from the original [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer). As recorded in the [license investigation](docs/spikes/license.md), the upstream project contains conflicting license statements (`package.json`, `LICENSE.md`, and the GitHub repository page) that remain unresolved pending maintainer or legal clarification.
+
+This project's original implementation is licensed under **[CC BY-ND 4.0](LICENSE)** (also declared in [`Cargo.toml`](Cargo.toml)). Third-party crates in [`Cargo.toml`](Cargo.toml) and [`Cargo.lock`](Cargo.lock) retain their respective licenses; see [third-party license notices](packaging/licenses/README.md) for distribution details.
