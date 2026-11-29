@@ -308,7 +308,7 @@ fn discard_prepared(cx: &mut App) {
     if let Some(prepared) = cx.global_mut::<Updater>().prepared.take() {
         cx.global_mut::<Updater>().phase = Phase::Cleaning;
         let clean = cx.background_executor().spawn(async move {
-            drop(prepared);
+            let _prepared = prepared;
         });
         cx.spawn(async move |cx| {
             clean.await;
