@@ -189,7 +189,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "archive-sqlite",
  "base64 0.22.1",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "archive-sqlite"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "domain",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "decoder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-core",
  "async-channel",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "serde",
@@ -3990,7 +3990,7 @@ dependencies = [
 
 [[package]]
 name = "message-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "domain",
@@ -4057,7 +4057,7 @@ dependencies = [
 
 [[package]]
 name = "mqtt-adapter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "domain",
@@ -6341,7 +6341,7 @@ dependencies = [
 
 [[package]]
 name = "session-manager"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "domain",
@@ -7149,7 +7149,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "topic-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "domain",
  "proptest",
@@ -7316,7 +7316,7 @@ dependencies = [
 
 [[package]]
 name = "ui-gpui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-core",
  "archive-sqlite",

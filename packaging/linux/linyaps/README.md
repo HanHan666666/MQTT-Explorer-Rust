@@ -8,11 +8,11 @@ Stage the target executable with [`../stage.sh`](../stage.sh), or extract the ma
 bash packaging/linux/linyaps/package.sh path/to/stage 0.1.0 dist arm64
 ```
 
-Accepted targets are `x86_64` (default), `arm64`, and `loong64` (LoongArch64 new-world ABI). The wrapper does not compile Rust. It uses a fresh build directory and writes `dist/mqtt-explorer-next-0.1.0-ARCH.uab`; the Linyaps version is `0.1.0.0`. The DEB and tar.gz built against Debian Forky for LoongArch64 are not suitable inputs if their ELF needs glibc 2.39. Use a build targeting the Deepin base instead.
+Accepted targets are `x86_64` (default), `arm64`, and `loong64` (LoongArch64 new-world ABI). The wrapper does not compile Rust. It uses a fresh build directory and writes `dist/mqtt-explorer-next-VERSION-ARCH.uab`; the Linyaps version adds a fourth component. The wrapper rejects executables needing glibc newer than the Deepin base (for example, the v0.1.0 LoongArch64 DEB and tarball).
 
 For a cross-architecture build the wrapper adds `--skip-output-check` and leaves the manifest's target architecture unchanged. Export still needs the target architecture's `cn.org.linyaps.builder.utils` from the Linyaps repository. Linyaps 1.14.4 can copy the target header from those utilities on an x86-64 host without emulating the application. The [verifier](verify.sh) checks the UAB architecture, app metadata, EROFS bundle digest, and staged executable bytes without launching the GUI.
 
-The [hosted workflow](../../../.github/workflows/packaging.yml) reuses the tested Bookworm tarballs for x86-64 and ARM64, and runs [`build-loong64.sh NEW_EXECUTABLE deepin`](../build-loong64.sh) in Debian Forky for the LoongArch64 UAB. The latter uses a signed Deepin Crimson sysroot and tests `--version` under QEMU with Deepin libraries. This check does not run the installed UAB on LoongArch hardware. The UAB export uses a disposable Arch container with the builder's scratch directories and cache on tmpfs for OverlayFS.
+The [hosted workflow](../../../.github/workflows/packaging.yml) reuses the tested native tarballs for x86-64 and ARM64, and runs [`build-loong64.sh NEW_EXECUTABLE deepin`](../build-loong64.sh) in Debian Forky for the LoongArch64 UAB. The latter uses a signed Deepin Crimson sysroot and tests `--version` under QEMU with Deepin libraries. This check does not run the installed UAB on LoongArch hardware. The UAB export uses a disposable Arch container with the builder's scratch directories and cache on tmpfs for OverlayFS.
 
 The desktop entry names the executable inside the sandbox; Linyaps wraps it with `ll-cli run` on installation. This is an installable UAB, not a directly runnable UABX. Installation may fetch the base. The recipe does not upload anything.
 

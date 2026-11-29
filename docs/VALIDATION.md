@@ -2,6 +2,13 @@
 
 Status as of 2026-11-20: functional alpha, with full v1 acceptance still open. This page distinguishes current application evidence from the earlier feasibility spikes. See [tasks](TASKS.md), [desktop guide](UI.md), [core notes](core/) and the [specification](SPEC.md) for scope and detail.
 
+## Native Linux ABI checks
+
+- The x86-64 glibc 2.17 build imported symbols through `GLIBC_2.16` and passed `--version` with immediate binding. Its packaged tarball passed the same check on Debian 9 (2.24) and Debian 10 (2.28). The same executable passed Debian 12 DEB, tarball, and AppImage extract-and-run smoke checks; a separate Xvfb/llvmpipe OpenGL run rendered a visible window. The stock Debian 10 software graphics stack did not open a window in the older-desktop probe.
+- The LoongArch64 executable and its sysroot link libraries imported symbols through `GLIBC_2.36`. `--version` ran under QEMU with the 2.36 loader. In a separate Forky userspace, the installed DEB and extracted tarball also ran under QEMU. These checks did not exercise a physical LoongArch desktop.
+
+See [native Linux executable compatibility](../packaging/README.md#native-linux-executable-compatibility) for the release checks, which also run natively on ARM64.
+
 ## Current application and core
 
 - Windows portable download sizes were measured using the same `2f30ba6` release executable (36,735,488 bytes). On PowerShell 7.6, changing the ZIP setting from `Optimal` to `SmallestSize` reduced the package from 14,137,113 to [13,510,963 bytes](../dist/windows-compact-downloads/mqtt-explorer-next-windows-x64.zip) (4.4%). A [7z archive](../dist/windows-compact-downloads/mqtt-explorer-next-windows-x64.7z) made with 7-Zip 26.00 at `-mx=9` measured 8,621,768 bytes. All three extracted files matched their source SHA-256 hashes in both formats; each extracted desktop opened a native window and exited successfully in smoke mode. A second packaging call refused to overwrite the ZIP. Windows PowerShell 5.1 preserved the previous ZIP size and contents on the same runtime. An experimental full LTO build measured 35,615,232 bytes and passed startup, but the release compiler settings were left unchanged. These are portable archives for local evaluation; installer and upgrade behavior were not tested.

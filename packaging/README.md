@@ -8,15 +8,26 @@ The [packaging workflow](../.github/workflows/packaging.yml) builds and checks t
 | --- | --- | --- |
 | Windows x64 | Inno Setup installer and portable `.exe` | [Installer](windows/installer.ps1), [verification](windows/verify-installer.ps1) |
 | macOS Intel and Apple Silicon | Separate `.dmg` images containing the `.app` | [DMG](macos/package.sh), [verification](macos/verify.sh) |
-| Linux x86-64 and ARM64, glibc | `.tar.gz`, Debian `.deb`, Fedora `.rpm`, and `.AppImage` | [Native Bookworm build](linux/build-bookworm.sh), [staging](linux/stage.sh), [archive and package recipes](linux/package.sh) |
-| Linux LoongArch64, glibc | `*_loong64.deb` and `*-linux-loong64.tar.gz` | [Debian Forky cross-build](linux/build-loong64.sh), [QEMU checks](linux/ci.sh) |
+| Linux x86-64 and ARM64, glibc | `.tar.gz`, Debian `.deb`, Fedora `.rpm`, and `.AppImage` | [Native glibc 2.17 build](linux/build-glibc217.sh), [staging](linux/stage.sh), [archive and package recipes](linux/package.sh) |
+| Linux LoongArch64, glibc | `*_loong64.deb` and `*-linux-loong64.tar.gz` | [glibc 2.36 cross-build](linux/loong64/build.sh), [QEMU checks](linux/ci.sh) |
 | Deepin / Linyaps | `.uab` for `x86_64`, `arm64`, and `loong64` | [UAB build and verification](linux/linyaps/README.md) |
 | Slackware-current x86-64 | `.txz` | [Slackware package](linux/slackware/README.md) |
 | Nix x86-64 Linux | App-only Nix store export in `.tar.xz` | [Nix archive](linux/nix/README.md) |
 | Linux x86-64 only, glibc | Arch `.pkg.tar.zst`, Void `.xbps` with repository index, and a standalone `.flatpak` bundle | [Arch](linux/arch/package.sh), [Void](linux/void/package.sh), [Flatpak](linux/flatpak/package.sh) |
 | Alpine 3.23 x86-64, musl | Native `.apk` | [Alpine build and packaging](linux/alpine/README.md) |
 
-A runnable package needs the target's desktop and graphics stack. Match the architecture and Linux libc; the glibc artifacts are not Alpine or Void musl builds. Debian 12 is the build baseline for x86-64 and ARM64; the LoongArch64 build is checked with Debian Forky libraries, not with Debian 12 or on physical LoongArch hardware. The older [Windows portable ZIP](windows/README.md) is a separate local recipe.
+A runnable package needs the target's desktop and graphics stack. Match the architecture and Linux libc; the glibc artifacts are not Alpine or Void musl builds. The older [Windows portable ZIP](windows/README.md) is a separate local recipe.
+
+## Native Linux executable compatibility
+
+These baselines apply to the ELF executable inside the release tarball, not every package format or the desktop driver stack. They apply from v0.1.1; the v0.1.0 downloads are unchanged.
+
+| Executable | Build baseline | Compatibility check |
+| --- | --- | --- |
+| x86-64 and ARM64 | glibc 2.17 (pinned manylinux2014 build images and signed CentOS archives) | Verify imported version nodes, then run `--version` with immediate binding in the build environment and from the tarball on Debian 9 and 10. |
+| LoongArch64 | glibc 2.36 (pinned Rust CI cross-toolchain for the LP64D new-world ABI) | Rebuild the link-time libraries against the toolchain's sysroot, then verify the executable and run `--version` with the 2.36 loader under QEMU. Also install and check the DEB with Forky libraries under QEMU. |
+
+On Debian 9 or 10, use the `.tar.gz` executable rather than the `.deb` or standalone `.AppImage`. The x86-64/ARM64 DEB install target remains Debian 12; the AppImage outer runtime has its own glibc and FUSE requirements. The legacy checks establish loader compatibility, not a working old kernel, GPU, X11/Wayland session, or keyring. An old system can load the executable but still lack the graphics support to open a window. No glibc or replacement system libraries are distributed with the native tarballs.
 
 For AppImage, install the host's `libfuse3` shared library (on Debian 12: `libfuse3-3`) and the regular application runtime libraries. Give the file execute permission with `chmod +x FILE.AppImage`. Normal mounting also needs the system `fusermount3` helper and access to `/dev/fuse`; `./FILE.AppImage --appimage-extract-and-run` does not need the mount device or helper. See [AppImage runtime build and notices](linux/appimage/README.md).
 

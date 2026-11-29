@@ -140,8 +140,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             arch: x86_64
+            builder: quay.io/pypa/manylinux2014_x86_64@sha256:e41a4e96b1e908740d0664bcaba34455a81c7219f0c0b3e093abdc058a52f551
           - runner: ubuntu-24.04-arm
             arch: aarch64
+            builder: quay.io/pypa/manylinux2014_aarch64@sha256:d89ab181c09f5a25372e3c4afa0e2d08e17f0a9feb5d94d94194b5fd9f5dcace
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     env:
@@ -154,21 +156,33 @@ jobs:
         with:
           name: license-notices
           path: dist/notices
-      - name: Build the native Bookworm executable
+      - name: Build the native executable against glibc 2.17
+        env:
+          BUILD_IMAGE: ${{ matrix.builder }}
         run: |
           mkdir -p dist/linux
+          version=$(bash packaging/version.sh)
+          bash packaging/linux/test-glibc-check.sh
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /source \
-            rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e \
-            bash packaging/linux/build-bookworm.sh /output/desktop-linux
+            "$BUILD_IMAGE" bash packaging/linux/build-glibc217.sh /output/desktop-linux "$version"
           THIRD_PARTY_NOTICES=dist/notices/THIRD-PARTY-NOTICES \
             bash packaging/linux/stage.sh dist/desktop-linux dist/linux-stage gnu "$PACKAGE_ARCH"
-          version=$(bash packaging/version.sh)
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
       - name: Test tar.gz, Debian package, and AppImage on Bookworm
         run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /tmp \
             -e PACKAGE_VERSION debian:bookworm-slim \
             bash /source/packaging/linux/ci.sh debian "$PACKAGE_ARCH"
+      - name: Run the tarball executable on Debian 9 and 10
+        run: |
+          source packaging/linux/architecture.sh
+          archive=/native-archives/mqtt-explorer-next-$PACKAGE_VERSION-linux-$(linux_tar_arch "$PACKAGE_ARCH").tar.gz
+          for image in \
+            debian:stretch-slim@sha256:abaa313c7e1dfe16069a1a42fa254014780f165d4fd084844602edbe29915e70 \
+            debian:buster-slim@sha256:bb3dc79fddbca7e8903248ab916bb775c96ec61014b3d02b4f06043b604726dc; do
+            docker run --rm -v "$PWD/packaging/linux:/checks:ro" -v "$PWD/dist/linux:/native-archives:ro" \
+              "$image" bash /checks/verify-legacy-tar.sh "$archive" "$PACKAGE_VERSION"
+          done
       - name: Test RPM on Fedora
         run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /tmp \
@@ -217,19 +231,22 @@ jobs:
         with:
           name: license-notices
           path: dist/notices
-      - name: Cross-build and check LoongArch DEB and tar.gz
+      - name: Cross-build the LoongArch executable against glibc 2.36
         run: |
           mkdir -p dist/linux
-          PACKAGE_VERSION=$(bash packaging/version.sh)
-          export PACKAGE_VERSION
+          version=$(bash packaging/version.sh)
+          docker build -t mqtt-explorer-next-loong64 packaging/linux/loong64
+          docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /source \
+            mqtt-explorer-next-loong64 bash packaging/linux/loong64/build.sh /output/desktop-linux "$version"
+          THIRD_PARTY_NOTICES=dist/notices/THIRD-PARTY-NOTICES \
+            bash packaging/linux/stage.sh dist/desktop-linux dist/linux-stage gnu loong64
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Test the LoongArch DEB and tar.gz on Forky under QEMU
+        run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /tmp \
-            -e PACKAGE_VERSION -e THIRD_PARTY_NOTICES=/output/notices/THIRD-PARTY-NOTICES \
+            -e PACKAGE_VERSION \
             debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05 \
-            bash -euc '
-              bash /source/packaging/linux/build-loong64.sh /output/desktop-linux
-              bash /source/packaging/linux/stage.sh /output/desktop-linux /output/linux-stage gnu loong64
-              bash /source/packaging/linux/ci.sh loong64 loong64
-            '
+            bash /source/packaging/linux/ci.sh loong64 loong64
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: github.event_name == 'push' || inputs.retain_packages
         with:
@@ -252,7 +269,7 @@ jobs:
         with:
           name: packages-linux-x86_64-glibc
           path: dist/input
-      - name: Stage the tested x86-64 Bookworm payload
+      - name: Stage the tested x86-64 payload
         run: |
           version=$(bash packaging/version.sh)
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"

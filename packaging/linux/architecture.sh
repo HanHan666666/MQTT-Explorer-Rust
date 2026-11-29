@@ -37,8 +37,40 @@ linux_validate_elf() {
 }
 
 linux_glibc_requirement() {
-    local versions
+    local versions requirements
     versions=$(LC_ALL=C readelf --version-info --wide -- "$1") || return
-    awk '{ for (i = 1; i < NF; i++) if ($i == "Name:" && $(i+1) ~ /^GLIBC_[0-9]/) print substr($(i+1), 7) }' <<< "$versions" |
-        sort -V | tail -n 1
+    requirements=$(awk '
+        /^Version needs section / { needs = 1; next }
+        /^Version .* section / { needs = 0 }
+        needs {
+            for (field = 1; field < NF; field++) {
+                if ($field != "Name:" || $(field+1) !~ /^GLIBC_/) continue
+                if ($(field+1) !~ /^GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?$/) {
+                    print "Unsupported glibc version node: " $(field+1) > "/dev/stderr"
+                    exit 1
+                }
+                print substr($(field+1), 7)
+            }
+        }
+    ' <<< "$versions") || return
+    printf '%s\n' "$requirements" | LC_ALL=C sort -V | tail -n 1
+}
+
+linux_check_glibc_max() {
+    local executable=$1 max=$2 required dynamic
+    if ! required=$(linux_glibc_requirement "$executable") ||
+        [[ ! $required =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ || ! $max =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+        echo "Missing or unsupported ELF glibc requirement in $executable: ${required:-none}" >&2
+        return 1
+    fi
+    if [[ $(printf '%s\n' "$required" "$max" | LC_ALL=C sort -V | tail -n 1) != "$max" ]]; then
+        echo "$executable requires glibc $required, above the $max baseline" >&2
+        return 1
+    fi
+    dynamic=$(LC_ALL=C readelf --dynamic --wide -- "$executable") || return
+    if [[ $dynamic =~ \((RELR|RELRSZ|RELRENT)\) ]] || grep -Eq '^ *0x0*(23|24|25)[[:space:]]' <<< "$dynamic"; then
+        echo "$executable uses DT_RELR, outside the native Linux release ABI" >&2
+        return 1
+    fi
+    printf '%s requires glibc %s (baseline %s)\n' "$executable" "$required" "$max"
 }

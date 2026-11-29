@@ -251,13 +251,15 @@ MQTT Explorer Next is an independent native desktop client for MQTT 3.1.1 and 5.
 | Arch Linux x86-64 | `*.pkg.tar.zst` |
 | Void Linux x86-64 glibc | Keep the `.xbps` and `x86_64-repodata` in the same local repository directory. |
 | Alpine 3.23 x86-64 | Native musl `.apk` for Alpine Linux, not Android |
-| Other x86-64 / ARM64 glibc desktops | `.tar.gz` or `.AppImage` built on Debian 12; AppImage requires system `libfuse3` even for `--appimage-extract-and-run` |
+| Other x86-64 / ARM64 glibc desktops | `.tar.gz` for the native executable, or `.AppImage` on hosts with compatible system `libfuse3` even for `--appimage-extract-and-run` |
 | Flatpak x86-64 | Standalone `.flatpak` bundle (Freedesktop Platform 26.08 required) |
 | Linyaps | Installable `.uab` for x86-64, ARM64, and LoongArch64 (Deepin 25.2.2 base) |
 | Slackware-current x86-64 | `.txz` |
 | Nix x86-64 Linux | `*-nix-x86_64-linux.tar.xz` with import instructions |
 
 The Windows executables and Linux binaries are unsigned. The macOS bundles are ad-hoc signed and not notarized. See `SHA256SUMS.txt` for checksums.
+
+The native tarball executables target glibc 2.17 (x86-64/ARM64) or 2.36 (LoongArch64). On Debian 9 and 10, CI checks that the x86-64 and ARM64 tarballs load and report their version; that does not make the DEB/AppImage or the old graphical stack supported. LoongArch64's 2.36 check uses QEMU, not native hardware.
 
 The checks do not establish upgrade compatibility or validate every graphics driver, broker, keyring, or desktop integration.
 

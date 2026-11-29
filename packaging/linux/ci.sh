@@ -84,6 +84,10 @@ case "${1:-}" in
         ;;
     loong64)
         [[ $arch == loong64 ]]
+        export DEBIAN_FRONTEND=noninteractive
+        dpkg --add-architecture loong64
+        printf 'path-exclude=/usr/share/doc/*\n' > /etc/dpkg/dpkg.cfg.d/99-cross-no-docs
+        apt-get update -qq
         apt-get install -y --no-install-recommends binutils desktop-file-utils qemu-user
         make_deb_and_tar
         apt-get install -y --no-install-recommends "$deb"
