@@ -27,6 +27,13 @@ printf '%s\n' '#include <unistd.h>' 'int native_probe(void) { return getpid() > 
 cc -shared -fPIC library.c -Wl,--version-script=exports.map -o definitions.so
 linux_check_glibc_max definitions.so 2.17
 
-cc -fPIE -pie -Wl,-z,pack-relative-relocs main.c -o packed
+lld_dir=$(realpath -- "$(rustc --print target-libdir)/../bin/gcc-ld")
+cc -B"$lld_dir" -fuse-ld=lld -fPIE -pie -Wl,--pack-dyn-relocs=relr main.c -o packed
+packed_tags=$(LC_ALL=C readelf --dynamic --wide packed)
+if [[ $packed_tags != *'(RELR)'* ]]; then
+    echo 'The packed-relative-relocation fixture has no DT_RELR tag' >&2
+    exit 1
+fi
 expect_rejection linux_check_glibc_max packed 2.99
+grep -F 'uses DT_RELR' check.log
 echo 'glibc ABI gate tests passed'
