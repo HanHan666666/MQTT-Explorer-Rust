@@ -10,8 +10,9 @@ $workspace = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $executable = Join-Path $workspace 'target/release/mqtt-explorer-rust.exe'
 $guide = Join-Path $workspace 'docs/UI.md'
 $readme = Join-Path $PSScriptRoot 'PORTABLE.md'
+$iconNotice = Join-Path $workspace 'apps/desktop/resources/ICON-NOTICE.txt'
 
-foreach ($source in @($executable, $guide, $readme)) {
+foreach ($source in @($executable, $guide, $readme, $iconNotice)) {
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
         throw "Required file is missing: $source"
     }
@@ -46,6 +47,7 @@ try {
             @{ Source = $executable; Name = 'mqtt-explorer-rust.exe' }
             @{ Source = $readme; Name = 'README.md' }
             @{ Source = $guide; Name = 'USER-GUIDE.md' }
+            @{ Source = $iconNotice; Name = 'ICON-NOTICE.txt' }
         )
         foreach ($item in $items) {
             $entry = $zip.CreateEntry($item.Name, $compression)

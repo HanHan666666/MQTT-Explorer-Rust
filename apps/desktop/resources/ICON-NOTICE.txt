@@ -1,0 +1,11 @@
+Application icon: classic MQTT Explorer v0.3.5
+Copyright © 2019 Thomas Nordquist
+
+Source: https://github.com/thomasnordquist/MQTT-Explorer/releases/tag/v0.3.5
+Source license: https://github.com/thomasnordquist/MQTT-Explorer/blob/v0.3.5/LICENSE.md
+Creative Commons Attribution-NoDerivatives 4.0 International:
+https://creativecommons.org/licenses/by-nd/4.0/
+
+The original 256 × 256 PNG frame from the Windows executable is reproduced
+byte-for-byte. The ICO container and extraction of the PNG do not change the
+artwork. No upstream endorsement or transfer of trademark rights is implied.

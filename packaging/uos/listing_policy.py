@@ -8,6 +8,10 @@ from release_assets import PROJECT
 
 REGIONS = ("1", "2")
 LANGUAGES = ("zh_CN", "en_US")
+ICON_CREDIT = (
+    "Icon: classic MQTT Explorer v0.3.5, © 2019 Thomas Nordquist, CC BY-ND 4.0. "
+    "https://github.com/thomasnordquist/MQTT-Explorer/releases/tag/v0.3.5"
+)
 
 
 class StoreError(RuntimeError):
@@ -56,14 +60,17 @@ def localized_texts(group, detail):
         previous = existing.get(lang, {})
         fields["name"] = previous.get("name") or group.app.app_name_zh
         fields["brief_info"] = previous.get("brief_info") or fields["brief_info"]
-        fields["desc_info"] = previous.get("desc_info") or fields["desc_info"]
+        description = previous.get("desc_info") or fields["desc_info"]
+        fields["desc_info"] = description if ICON_CREDIT in description else f"{description}\n\n{ICON_CREDIT}"
     return texts
 
 
 def screenshot_keys(locale):
-    return tuple(
-        shot["screen_shot_key"] for shot in (locale.get("appScreenShotList") or []) if shot.get("screen_shot_key")
-    )
+    shots = [
+        (int(shot["sort"]) if shot.get("sort") is not None else index, shot["screen_shot_key"])
+        for index, shot in enumerate(locale.get("appScreenShotList") or []) if shot.get("screen_shot_key")
+    ]
+    return tuple(key for _, key in sorted(shots))
 
 
 def store_packages(group, detail):
@@ -81,15 +88,44 @@ def store_packages(group, detail):
     return rows
 
 
+def store_codes(value):
+    entries = value.split(",") if isinstance(value, str) else (value or [])
+    return {str(entry["code"] if isinstance(entry, dict) else entry).strip() for entry in entries}
+
+
+def store_baselines(raw, expected):
+    entries = raw.get("baseline") or []
+    scoped = set()
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict):
+                code = entry.get("system_platform") or entry.get("systemPlatform")
+                if code is not None:
+                    scoped.update((str(code), identifier) for identifier in baseline_ids_from_value([entry]))
+    entry_ids = set(baseline_ids_from_value(entries))
+    flat_ids = set(baseline_ids_from_value(raw.get("supBlineVer")))
+    if flat_ids and entry_ids and flat_ids != entry_ids:
+        raise StoreError("The store returned inconsistent package baseline fields.")
+    for identifier in (entry_ids | flat_ids) - {identifier for _, identifier in scoped}:
+        matches = {pair for pair in expected if pair[1] == identifier}
+        if len(matches) != 1:
+            raise StoreError("The store returned a baseline without an unambiguous system.")
+        scoped.update(matches)
+    return scoped
+
+
 def verify_listing_policy(group, detail, *, icon_key=None):
     rows = store_packages(group, detail)
+    raw_by_arch = {
+        normalize_package_arch(normalize_origin_pkg(raw)["pkg_arch"]): raw for raw in detail["app_origin_pkgs"]
+    }
     all_systems, all_baselines = set(), set()
     for item in group.packages:
         arch = item.package.package_key
         row = rows[arch]
         systems = {target.sup_sys_code for target in item.targets}
         baselines = {(target.sup_sys_code, baseline) for target in item.targets for baseline in target.baseline_ids}
-        actual = {(str(entry["system_platform"]), str(entry["id"])) for entry in row["baseline"]}
+        actual = store_baselines(raw_by_arch[arch], baselines)
         if set(row["system_platform"]) != systems or actual != baselines or row["unsupportBaseline"]:
             raise StoreError(f"Store package {arch} differs from the requested systems, baselines or exclusions.")
         all_systems.update(systems)
@@ -97,11 +133,13 @@ def verify_listing_policy(group, detail, *, icon_key=None):
 
     basic = detail.get("app_basic_info") or {}
     fit = detail.get("app_fit_info") or {}
-    regions = {str(region["code"]) for region in (fit.get("region") or [])}
-    if regions != set(REGIONS) or set(str(basic.get("region", "")).split(",")) != regions:
+    regions = store_codes(fit.get("region"))
+    if regions != set(REGIONS) or store_codes(basic.get("region")) != regions:
         raise StoreError("The store did not record both release regions.")
-    if {str(system["code"]) for system in (fit.get("system_platform") or [])} != all_systems:
+    if store_codes(fit.get("system_platform")) != all_systems:
         raise StoreError("The listing system summary differs from the package systems.")
+    if store_codes(fit.get("arch")) != {resolve_store_arch(arch).code for arch in rows}:
+        raise StoreError("The listing architecture summary differs from the package architectures.")
     if set(baseline_ids_from_value(fit.get("baseline"))) != all_baselines:
         raise StoreError("The listing baseline summary differs from the package baselines.")
     if baseline_ids_from_value(fit.get("unsupportBaseline")):

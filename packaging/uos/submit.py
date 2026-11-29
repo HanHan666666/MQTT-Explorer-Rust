@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 from appstore.appstore_client import AppStoreClient
@@ -45,7 +46,7 @@ def prepare_group(tag, expected, assets, debs, images, cache):
         app_key=name, app_name_zh="MQTT Explorer Rust", pkg_name=name, category_id=DEVELOPMENT_CATEGORY,
         website=PROJECT, short_desc_zh=SHORT_DESCRIPTION, full_desc_zh=DESCRIPTION,
         icon_path=images / "icon.png",
-        screenshot_paths=tuple(images / f"{image}.png" for image in ("workspace", "charts", "connection")),
+        screenshot_paths=(),
     )
     if not app.icon_path.is_file() or not app.icon_path.stat().st_size:
         raise StoreError(f"{family}: the listing icon is missing or empty.")
@@ -183,7 +184,8 @@ def process_group(client, group, *, save_draft):
         } if comparison == "older" else {}
         expected_files = {arch: upload_ref.file_save_key for arch, upload_ref in files.items()} if files else old_files
         payload = build_release_payload(
-            group, files, {"icon": icon}, app_id, existing_app_detail=draft,
+            replace(group, release=replace(group.release, note="")), files, {"icon": icon},
+            app_id, existing_app_detail=draft,
             localized_lan_texts=localized_texts(group, draft), save_draft=True,
         )
         if payload["operate_type"] != int(DRAFT_STATUS) or "app_id" in payload or draft_identity(row, payload["app_info"]) != identity:

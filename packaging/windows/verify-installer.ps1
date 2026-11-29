@@ -21,6 +21,8 @@ foreach ($file in @($installerFile, $portableFile)) {
         throw "Expected a Windows executable file: $($file.FullName)"
     }
 }
+& (Join-Path $PSScriptRoot 'verify-icons.ps1') -Installer $installerFile.FullName -Portable $portableFile.FullName `
+    -Icon (Join-Path $PSScriptRoot '../../apps/desktop/resources/app.ico')
 
 $roaming = [Environment]::GetFolderPath('ApplicationData')
 $local = [Environment]::GetFolderPath('LocalApplicationData')
@@ -31,8 +33,9 @@ $localProject = Join-Path $local $projectName
 $installDir = Join-Path $local 'Programs\MQTT Explorer Rust'
 $installedExecutable = Join-Path $installDir 'mqtt-explorer-rust.exe'
 $docDir = Join-Path $installDir 'docs'
-$docNames = @('EVALUATION.md', 'USER-GUIDE.md', 'LICENSE')
+$docNames = @('EVALUATION.md', 'USER-GUIDE.md', 'LICENSE', 'ICON-NOTICE.txt')
 $docHashes = @{ LICENSE = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '../../LICENSE') -Algorithm SHA256).Hash }
+$docHashes['ICON-NOTICE.txt'] = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '../../apps/desktop/resources/ICON-NOTICE.txt') -Algorithm SHA256).Hash
 if ($Notices) {
     $noticeFile = Get-Item -LiteralPath $Notices
     if ($noticeFile -isnot [System.IO.FileInfo] -or $noticeFile.Length -eq 0) {

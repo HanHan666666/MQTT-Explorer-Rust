@@ -152,7 +152,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 ### 构建、图标与测试环境说明
 
 - **Windows 控制台模式：** 默认 Windows Release 构建以 GUI 子系统启动，不弹出终端窗口；开发构建保留控制台，排查 Release 问题可使用 `cargo run --locked -p mqtt-explorer-rust --release --features console`。本地打包便携 ZIP 请参考 [Windows 打包说明](packaging/windows/README.md)。
-- **自定义 Windows 本地可执行图标：** 构建前可将合法授权的 `.ico` 文件放置于 `apps/desktop/resources/app.ico`（已在 `.gitignore` 中忽略），`embed-resource` 会自动嵌入；未提供时使用系统默认图标。
+- **Windows 应用图标：** 构建会嵌入仓库里的 `apps/desktop/resources/app.ico`；发布流程会逐字节核对安装器和便携版的图标资源。
 - **本地可控 MQTT 测试环境：** 可使用 [本地测试夹具说明](scripts/mqtt-fixture/README.md) 启动仅绑定回环地址的 Mosquitto 容器（含 TCP、双向 TLS、WebSocket、WSS 与 HTTP `CONNECT` 代理）；生成的测试密钥请勿提交至版本库。
 - **存储与隐私说明：** 本地消息历史、遗嘱文本、配置元数据及导出文件以明文落盘；连接密码托管于系统凭据库（跨平台钥匙串行为仍需完整平台实测）。归档配额为物理文件大小的软目标，热缓存预算也不等同于进程总 RSS 上限。详见 [应用核心说明](docs/core/app-core.md) 与 [配置说明](docs/core/config.md)。
 
@@ -171,6 +171,6 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 ## 开源协议与声明
 
-本项目为独立实现，未复用原版 [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) 的任何源代码、图标、图片或品牌资产。如 [协议调研记录](docs/spikes/license.md) 所述，原版仓库在 `package.json`、`LICENSE.md` 与 GitHub 页面上的许可证声明存在冲突，尚待原作者或法律层面的明确结论。
+本项目为独立实现，未复用原版 [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) 的源代码。应用图标沿用经典版 v0.3.5 Windows 包的原图，来源和许可见[图标声明](apps/desktop/resources/ICON-NOTICE.txt)。原版 `master` 分支存在不同的许可证声明，详见[协议调研记录](docs/spikes/license.md)。
 
 本项目自身的原创实现部分采用 **[CC BY-ND 4.0](LICENSE)** 协议授权（亦已在 [`Cargo.toml`](Cargo.toml) 中声明）。[`Cargo.toml`](Cargo.toml) 与 [`Cargo.lock`](Cargo.lock) 中的第三方 Rust 依赖各自保留其原始许可证，分发相关说明请参见 [第三方许可证声明指南](packaging/licenses/README.md)。

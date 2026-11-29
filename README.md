@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 A native desktop MQTT client for Windows, macOS, and Linux, built in Rust with [GPUI](https://gpui-kit.com/) to recreate the classic Electron-based [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) workflow without Electron or Chromium overhead.
 
-This repository is an **independent Rust implementation** written from scratch: I have done my best to faithfully reproduce MQTT Explorer's features, compact two-pane layout, stacked sidebar panels, connection modal, charting, diff view, and overall user experience as close to 1:1 as possible, while also making targeted optimizations under the hood—including an async Rust core, bounded memory caches, and SQLite WAL persistence. No source code, icons, images, or brand assets from the original project are included.
+This repository is an **independent Rust implementation** written from scratch: I have done my best to faithfully reproduce MQTT Explorer's features, compact two-pane layout, stacked sidebar panels, connection modal, charting, diff view, and overall user experience as close to 1:1 as possible, while also making targeted optimizations under the hood—including an async Rust core, bounded memory caches, and SQLite WAL persistence. The unchanged classic application icon is [attributed separately](apps/desktop/resources/ICON-NOTICE.txt); no upstream application code is included.
 
 Beyond reproducing the classic feature set, this implementation also introduces new capabilities:
 - **Persistent Message History & Workspace State:** Archives message history in a local SQLite WAL database so you can reopen and browse offline history across restarts, while persisting connection profiles, subscription filters, pinned chart definitions/settings, and UI preferences.
@@ -152,7 +152,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 ### Notes on Builds, Icons, and Local Fixtures
 
 - **Windows console vs. GUI subsystem:** Standard Windows release builds launch without a terminal console. Development builds keep the console, and `cargo run --locked -p mqtt-explorer-rust --release --features console` keeps terminal diagnostics in an optimized build. See the [Windows packaging guide](packaging/windows/README.md) to build a local portable ZIP archive.
-- **Custom local Windows icon:** Place an authorized `.ico` at `apps/desktop/resources/app.ico` (gitignored) before building to embed an icon via `embed-resource`; otherwise the Windows default icon is used.
+- **Windows application icon:** Builds embed the checked-in `apps/desktop/resources/app.ico`. Release packaging checks the portable executable and installer against the same source file.
 - **Local MQTT test fixture:** The [controlled MQTT fixture](scripts/mqtt-fixture/README.md) spins up a loopback-only Mosquitto container with TCP, mutual TLS, WebSocket, WSS, and HTTP `CONNECT` proxy endpoints. Keep generated test keys in local ignored directories outside version control.
 - **Storage & privacy notes:** Local message history, Will text, configuration, and exports are stored unencrypted on disk; broker passwords use the OS credential vault (native keychain behavior still requires full cross-platform validation). Archive quotas are soft physical-disk targets, and configured hot budgets do not cap total process RSS. See [application core](docs/core/app-core.md) and [configuration](docs/core/config.md).
 
@@ -171,6 +171,6 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 ## Licensing
 
-This repository is an independent implementation and does not reuse source code, icons, images, or brand assets from the original [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer). As recorded in the [license investigation](docs/spikes/license.md), the upstream project contains conflicting license statements (`package.json`, `LICENSE.md`, and the GitHub repository page) that remain unresolved pending maintainer or legal clarification.
+This repository is an independent implementation and does not reuse source code from the original [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer). The [application icon notice](apps/desktop/resources/ICON-NOTICE.txt) identifies the original, unmodified image from the classic v0.3.5 Windows release. The [license investigation](docs/spikes/license.md) covers separate, conflicting license statements on the upstream `master` branch.
 
 This project's original implementation is licensed under **[CC BY-ND 4.0](LICENSE)** (also declared in [`Cargo.toml`](Cargo.toml)). Third-party crates in [`Cargo.toml`](Cargo.toml) and [`Cargo.lock`](Cargo.lock) retain their respective licenses; see [third-party license notices](packaging/licenses/README.md) for distribution details.

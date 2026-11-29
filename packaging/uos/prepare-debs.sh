@@ -5,8 +5,7 @@ export LC_ALL=C SOURCE_DATE_EPOCH=0
 assets=${1:?Usage: prepare-debs.sh VERIFIED_RELEASE_ASSETS NEW_OUTPUT_DIRECTORY APPROVED_ICON_PNG}
 out=$(realpath -m -- "${2:?Pass a new output directory}")
 icon=${3:?Pass the verified store icon PNG}
-icon_size=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$icon")
-[[ $icon_size =~ ^[1-9][0-9]{1,2}$ ]] || exit 2
+workspace=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 tag=${RELEASE_TAG:?Set RELEASE_TAG to the verified release tag}
 [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 2
 version=${tag#v}
@@ -38,10 +37,11 @@ for arch in amd64 arm64 loong64; do
     dpkg-deb -f "$original" | sed -e "s|^Package: $app$|Package: $store_id|" \
         -e "s|^Version: $version$|Version: $store_version|" > "$root/DEBIAN/control"
     install -Dm755 "$input/usr/bin/$app" "$payload/files/bin/$app"
-    install -Dm644 "$icon" "$payload/entries/icons/hicolor/${icon_size}x${icon_size}/apps/$store_id.png"
+    install -Dm644 "$icon" "$payload/entries/icons/hicolor/256x256/apps/$store_id.png"
     for doc in LICENSE THIRD-PARTY-NOTICES USER-GUIDE.md EVALUATION.md; do
         install -Dm644 "$input/usr/share/doc/$app/$doc" "$payload/files/share/doc/$app/$doc"
     done
+    install -m644 "$workspace/apps/desktop/resources/ICON-NOTICE.txt" "$payload/files/share/doc/$app/ICON-NOTICE.txt"
     entry=$payload/entries/applications/$store_id.desktop
     sed -e "s|^Exec=$app$|Exec=$prefix/files/bin/$app|" -e "s|^Icon=.*|Icon=$store_id|" \
         "$input/usr/share/applications/$desktop_id.desktop" > "$entry"

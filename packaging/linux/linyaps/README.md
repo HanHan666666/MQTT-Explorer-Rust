@@ -14,7 +14,7 @@ For a cross-architecture build the wrapper adds `--skip-output-check` and leaves
 
 The [hosted workflow](../../../.github/workflows/packaging.yml) reuses the tested native tarballs for x86-64 and ARM64, and runs [`build-loong64.sh NEW_EXECUTABLE deepin`](../build-loong64.sh) in Debian Forky for the LoongArch64 UAB. The latter uses a signed Deepin Crimson sysroot and tests `--version` under QEMU with Deepin libraries. This check does not run the installed UAB on LoongArch hardware. The UAB export uses a disposable Arch container with the builder's scratch directories and cache on tmpfs for OverlayFS.
 
-The desktop entry names the executable inside the sandbox; Linyaps wraps it with `ll-cli run` on installation. This is an installable UAB, not a directly runnable UABX. Installation may fetch the base. The recipe does not upload anything.
+The desktop entry names the executable inside the sandbox; Linyaps wraps it with `ll-cli run` on installation. The bundle contains the unchanged PNG frame from the Windows application icon and its attribution. The verifier checks the embedded PNG bytes and desktop entry. This is an installable UAB, not a directly runnable UABX. Installation may fetch the base. The recipe does not upload anything.
 
 In a disposable graphical session, install the UAB, check library resolution inside the container, and run a startup/exit smoke with an isolated data directory:
 

@@ -11,6 +11,7 @@ version=$3.0
 arch=$4
 app=io.github.hanhan666666.MQTTExplorerRust
 entry=bin/mqtt-explorer-rust
+workspace=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -38,6 +39,12 @@ if ! digest=$(jq -er --arg app "$app" --arg arch "$arch" --arg version "$version
   exit 1
 fi
 printf '%s  %s\n' "$digest" "$work/bundle" | sha256sum --check
-dump.erofs --cat --path="/layers/$app/binary/files/$entry" "$work/bundle" > "$work/executable"
+files=/layers/$app/binary/files
+dump.erofs --cat --path="$files/$entry" "$work/bundle" > "$work/executable"
 cmp -- "$executable" "$work/executable"
-printf 'Verified UAB %s: %s %s, payload matches staged executable\n' "$app" "$arch" "$version"
+dump.erofs --cat --path="$files/share/icons/hicolor/256x256/apps/$app.png" "$work/bundle" > "$work/icon.png"
+bash "$workspace/packaging/extract-icon.sh" > "$work/expected-icon.png"
+cmp -- "$work/expected-icon.png" "$work/icon.png"
+dump.erofs --cat --path="$files/share/applications/$app.desktop" "$work/bundle" > "$work/app.desktop"
+grep -Fxq "Icon=$app" "$work/app.desktop"
+printf 'Verified UAB %s: %s %s, staged executable and application icon match\n' "$app" "$arch" "$version"

@@ -9,7 +9,7 @@ The Gitea job rechecks the public tag and verifies the manifest and all six down
 - Deploy `master` to both GitHub and Gitea. When changing the store workflow or its scripts/listing assets, update Gitea `master` as well. The two repositories do not need matching heads to submit an existing GitHub release.
 - In GitHub Actions, set repository variable `GITEA_UOS_API_REPO` to the Gitea repository API URL ending in `/api/v1/repos/wuhan/MQTT-Explorer-Rust`. Set `GITEA_UOS_TOKEN` as a secret with Gitea repository write scope and permission to dispatch Actions on that repo. Prefer a dedicated Gitea actor limited to this repository.
 - In Gitea Actions, set `APPSTORE_USERNAME` and `APPSTORE_PASSWORD` as secrets for the developer account. Never add these to GitHub or pass them in dispatch inputs. Restrict Gitea workflow write access and use a trusted Linux runner with the `ubuntu-24.04` label, Node 24, apt access, and network access to GitHub, the Gitea uploader repository, PyPI and UnionTech.
-- Set the Gitea secret `UOS_ICON_PNG_BASE64` to the base64-encoded, approved application PNG (square, 96–512 px). There is no generated or generic fallback. The local optional Windows `app.ico` is not tracked and must not be copied automatically. The runner checks the supplied icon before any store upload.
+- The runner extracts the unchanged 256×256 PNG frame from the checked-in [Windows ICO](../../apps/desktop/resources/app.ico). There is no icon secret or generated fallback. See the [image attribution](../../apps/desktop/resources/ICON-NOTICE.txt).
 
 ## Check or retry an existing release
 
@@ -19,4 +19,4 @@ Dispatch a read-only run using the exact release tag:
 gh workflow run uos-store-dispatch.yml --ref master -f release_tag=v0.1.2
 ```
 
-Check the result in Gitea Actions. Without the icon secret, a read-only run verifies only the GitHub release assets; a draft save fails before contacting the store. To update the existing drafts manually after validation, add `-f save_draft=true`. Do not rerun the GitHub release publisher for an existing tag. The workflow does not change an in-review or published revision. If the portal has no editable draft, create one there first. After a partial or ambiguous save, inspect both drafts before retrying. Use the UOS developer portal to submit each verified draft for review.
+Check the result in Gitea Actions. To update the existing drafts manually after validation, add `-f save_draft=true`. Do not rerun the GitHub release publisher for an existing tag. The workflow does not change an in-review or published revision. If the portal has no editable draft, create one there first. After a partial or ambiguous save, inspect both drafts before retrying. Use the UOS developer portal to submit each verified draft for review.

@@ -91,6 +91,8 @@ try {
     $workspace = Join-Path $PSScriptRoot '../..'
     [System.IO.File]::Copy((Join-Path $PSScriptRoot 'setup.iss'), $stagedScript, $false)
     [System.IO.File]::Copy($source.FullName, $stagedExecutable, $false)
+    [System.IO.File]::Copy((Join-Path $workspace 'apps/desktop/resources/app.ico'), (Join-Path $staging.FullName 'app.ico'), $false)
+    [System.IO.File]::Copy((Join-Path $workspace 'apps/desktop/resources/ICON-NOTICE.txt'), (Join-Path $staging.FullName 'ICON-NOTICE.txt'), $false)
     [System.IO.File]::Copy((Join-Path $workspace 'packaging/EVALUATION.md'), (Join-Path $staging.FullName 'EVALUATION.md'), $false)
     [System.IO.File]::Copy((Join-Path $workspace 'docs/UI.md'), (Join-Path $staging.FullName 'USER-GUIDE.md'), $false)
     [System.IO.File]::Copy((Join-Path $workspace 'LICENSE'), (Join-Path $staging.FullName 'LICENSE'), $false)

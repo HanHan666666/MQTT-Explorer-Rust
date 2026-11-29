@@ -11,6 +11,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.10240
+SetupIconFile=app.ico
 UninstallDisplayIcon={app}\mqtt-explorer-rust.exe
 OutputBaseFilename=mqtt-explorer-rust-setup
 Compression=lzma2
@@ -29,6 +30,7 @@ Source: "mqtt-explorer-rust.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "EVALUATION.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "USER-GUIDE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "ICON-NOTICE.txt"; DestDir: "{app}\docs"; Flags: ignoreversion
 #ifdef IncludeNotices
 Source: "THIRD-PARTY-NOTICES"; DestDir: "{app}\docs"; Flags: ignoreversion
 #endif

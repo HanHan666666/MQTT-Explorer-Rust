@@ -55,6 +55,8 @@ cleanup() {
 trap cleanup EXIT
 mkdir -- "$work/stage"
 cp -a -- "$stage/usr" "$work/stage/"
+bash "$recipe_dir/../../extract-icon.sh" > "$work/app-icon.png"
+cp -- "$recipe_dir/../../../apps/desktop/resources/ICON-NOTICE.txt" "$work/ICON-NOTICE.txt"
 sed -e "s/@VERSION@/${version}.0/g" -e "s/@ARCH@/$arch/g" "$recipe_dir/linglong.yaml.in" > "$work/linglong.yaml"
 (
   cd -- "$work"

@@ -106,7 +106,8 @@ class ListingTests(unittest.TestCase):
         self.cache = CapabilityCache(
             "now", {key: SystemLine(key, key, "deb") for key in ("11", "22")},
             {key: SystemLine(key, key, "linglong") for key in ("11", "22")},
-            {f"{family}:22": (BaselineOption("22", "143", "2502"),) for family in ("deb", "linglong")},
+            {f"{family}:{code}": (BaselineOption(code, identifier, minor),)
+             for family in ("deb", "linglong") for code, identifier, minor in (("11", "51", "23"), ("22", "143", "2502"))},
             arch_options={code: StoreAdaptOption(code, code, system_line_codes=("11", "22")) for code in ("3", "4", "6")},
         )
         self.client = Mock()
@@ -155,7 +156,7 @@ class ListingTests(unittest.TestCase):
                 revision, payload = self.client.update_draft.call_args.args
                 self.assertEqual(revision, "current")
                 self.assertEqual(payload["operate_type"], -99)
-                self.assertNotIn("app_id", {key for key in payload})
+                self.assertNotIn("app_id", payload)
                 detail = payload["app_info"]
                 self.assertEqual(detail["app_basic_info"]["region"], "1,2")
                 self.assertEqual(detail["app_basic_info"]["app_id"], 12)
@@ -241,6 +242,25 @@ class ListingTests(unittest.TestCase):
     def test_incomplete_readback_fails_without_a_second_save(self):
         group, _ = self.prepare("deb")
         with patch.object(submit.time, "sleep"), self.assertRaisesRegex(submit.StoreError, "Draft readback incomplete"):
+            submit.process_group(self.client, group, save_draft=True)
+        self.client.update_draft.assert_called_once()
+
+    def test_readback_handles_flat_baselines_and_uses_screenshot_display_order(self):
+        group, detail = self.prepare("deb")
+        for index, shot in enumerate(detail["app_lan_infos"][0]["appScreenShotList"]):
+            shot["sort"] = index
+
+        def save_with_flat_baselines(revision, payload):
+            self.save_on_server(revision, payload)
+            recorded = self.client.get_app_detail.return_value
+            for package in recorded["app_origin_pkgs"]:
+                self.assertEqual(set(package["supBlineVer"].split(",")), {"51", "143"})
+                package.pop("baseline")
+            for locale in recorded["app_lan_infos"]:
+                locale["appScreenShotList"].reverse()
+
+        self.client.update_draft.side_effect = save_with_flat_baselines
+        with patch("builtins.print"):
             submit.process_group(self.client, group, save_draft=True)
         self.client.update_draft.assert_called_once()
 

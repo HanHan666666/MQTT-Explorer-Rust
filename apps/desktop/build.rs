@@ -12,15 +12,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:rustc-link-arg=/STACK:8388608");
     }
 
-    // Watch the directory so adding or removing the local icon triggers a relink.
+    println!("cargo:rerun-if-changed=resources/app.ico");
+    println!("cargo:rerun-if-changed=resources/app.rc");
     let resources = Path::new("resources");
-    println!("cargo:rerun-if-changed={}", resources.display());
-    if resources.join("app.ico").try_exists()? {
-        embed_resource::compile(
-            resources.join("app.rc"),
-            embed_resource::ParamsIncludeDirs([resources]),
-        )
-        .manifest_required()?;
-    }
+    embed_resource::compile(
+        resources.join("app.rc"),
+        embed_resource::ParamsIncludeDirs([resources]),
+    )
+    .manifest_required()?;
     Ok(())
 }

@@ -46,7 +46,7 @@ jobs:
           apt=(apt-get)
           if (( EUID != 0 )); then apt=(sudo apt-get); fi
           "${apt[@]}" update
-          "${apt[@]}" install -y --no-install-recommends dpkg-dev ffmpeg openssl python3-venv
+          "${apt[@]}" install -y --no-install-recommends dpkg-dev openssl python3-venv
           work=$(mktemp -d)
           printf 'UOS_WORK=%s\n' "$work" >> "$GITHUB_ENV"
           uploader_commit=1f9b4dce13fbf0ba33e2712d2c71b26f860a3073
@@ -66,21 +66,13 @@ jobs:
         run: |
           python3 packaging/uos/release_assets.py "$UOS_WORK/assets"
       - name: Prepare the approved app icon and store packages
-        id: prepare
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          UOS_SAVE_DRAFT: ${{ inputs.save_draft }}
-          UOS_ICON_PNG_BASE64: ${{ secrets.UOS_ICON_PNG_BASE64 }}
         run: |
-          if [[ -z ${UOS_ICON_PNG_BASE64:-} && $UOS_SAVE_DRAFT == false ]]; then
-            echo 'Release assets verified; skipping store preparation until the approved app icon is configured.'
-            exit 0
-          fi
-          bash packaging/uos/prepare-images.sh "$UOS_WORK/images"
+          mkdir "$UOS_WORK/images"
+          bash packaging/extract-icon.sh > "$UOS_WORK/images/icon.png"
           bash packaging/uos/prepare-debs.sh "$UOS_WORK/assets" "$UOS_WORK/debs" "$UOS_WORK/images/icon.png"
-          echo 'ready=true' >> "$GITHUB_OUTPUT"
       - name: Prepare the DEB and Linyaps drafts
-        if: ${{ steps.prepare.outputs.ready == 'true' }}
         env:
           APPSTORE_USERNAME: ${{ secrets.APPSTORE_USERNAME }}
           APPSTORE_PASSWORD: ${{ secrets.APPSTORE_PASSWORD }}

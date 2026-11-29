@@ -58,6 +58,7 @@ ring=$(crate_directory ring 0.17.14)
 rust_docs=$(rustc --print sysroot)/share/doc/rust
 {
     append_license 'Bundled Lucide and Feather icons (gpui-kit-assets 0.10.0)' "$assets/LICENSE-LUCIDE"
+    append_license 'Application icon attribution' "$workspace/apps/desktop/resources/ICON-NOTICE.txt"
     append_license 'Bundled AWS-LC (aws-lc-sys 0.47.0)' "$aws_lc/aws-lc/LICENSE"
     append_license 'AWS-LC Fiat Cryptography' "$aws_lc/aws-lc/third_party/fiat/LICENSE"
     for file in LICENSE LICENSE-BoringSSL LICENSE-other-bits third_party/fiat/LICENSE \
