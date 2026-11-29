@@ -1079,6 +1079,7 @@ impl Explorer {
                             .flex()
                             .flex_col()
                             .child(header)
+                            .children(update_ui::banner(cx))
                             .child(
                                 div()
                                     .id("modal-editor-scroll")

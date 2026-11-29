@@ -7,6 +7,7 @@
 
 mod instance;
 mod shutdown;
+mod update;
 use app_core::{APP_NAME, CoreHandle};
 use gpui_kit::{
     component::theme::{Theme, ThemeMode},
@@ -16,6 +17,10 @@ use gpui_kit::{
 const APP_ID: &str = "io.github.hanhan666666.MQTTExplorerRust";
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if update::handle_install_helper() {
+        return;
+    }
     let mut args = std::env::args().skip(1);
     let mut smoke_test = false;
     let mut data_dir = None;
@@ -97,6 +102,8 @@ fn run(
     data_dir: Option<std::path::PathBuf>,
     smoke_test: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    let _bundle_lock = update::lock_running_bundle()?;
     let dir = match data_dir {
         Some(path) => path,
         None => CoreHandle::default_directory()?,
@@ -129,6 +136,7 @@ fn run(
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         shutdown::install(controller.clone(), cx);
+        update::install(cx);
         if let Err(error) = open_explorer(&controller, cx) {
             eprintln!("Unable to open the main window: {error}");
             cx.quit();
@@ -160,6 +168,8 @@ fn run(
                 cx.update(shutdown::quit);
             })
             .detach();
+        } else {
+            update::check_on_startup(cx);
         }
     });
     drop(primary);

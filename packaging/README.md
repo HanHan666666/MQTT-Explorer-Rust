@@ -18,6 +18,8 @@ The [packaging workflow](../.github/workflows/packaging.yml) builds and checks t
 
 A runnable package needs the target's desktop and graphics stack. Match the architecture and Linux libc; the glibc artifacts are not Alpine or Void musl builds. The older [Windows portable ZIP](windows/README.md) is a separate local recipe.
 
+The desktop [updater](../docs/UI.md#updates) consumes the existing per-user Windows installer, architecture-specific macOS DMGs, and `SHA256SUMS.txt` from an exact public release tag. Keep their filenames in sync with `apps/desktop/src/update/` when changing the [release publisher](../.github/scripts/publish-release.sh). Linux only links to the release page. No account token, additional update feed, or installer is required for the check.
+
 ## Native Linux executable compatibility
 
 These baselines apply to the ELF executable inside the release tarball, not every package format or the desktop driver stack.

@@ -4065,9 +4065,17 @@ dependencies = [
  "async-channel",
  "embed-resource",
  "gpui-kit",
+ "gpui-pre-reqwest",
+ "rustix",
+ "semver",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
  "tracing-subscriber",
  "ui-gpui",
  "uuid",
+ "winreg",
 ]
 
 [[package]]

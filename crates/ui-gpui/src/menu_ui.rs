@@ -159,6 +159,7 @@ pub(super) fn init(cx: &mut App) {
             Menu::new("Application").items([
                 MenuItem::action("New Window", NewWindow),
                 MenuItem::action("About Application", AboutApplication),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action("Dev Tools", DeveloperTools),
                 MenuItem::action("Quit", QuitApplication),
@@ -223,6 +224,9 @@ impl ExplorerMenuBar {
                     .item(PopupMenuItem::new("New Window").action(Box::new(NewWindow)))
                     .item(
                         PopupMenuItem::new("About Application").action(Box::new(AboutApplication)),
+                    )
+                    .item(
+                        PopupMenuItem::new("Check for Updates…").action(Box::new(CheckForUpdates)),
                     )
                     .separator()
                     .item(PopupMenuItem::new("Dev Tools").action(Box::new(DeveloperTools)))

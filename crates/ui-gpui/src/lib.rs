@@ -20,6 +20,11 @@ mod text_menu;
 mod time_ui;
 mod toolbar_ui;
 mod topic_viewport;
+mod update_ui;
+pub use update_ui::{
+    CheckForUpdates, DismissUpdate, DownloadUpdate, InstallUpdate, OpenUpdateRelease, UpdateBanner,
+    UpdateButton, UpdateNotice,
+};
 mod value_chart;
 mod value_diff;
 
@@ -374,6 +379,8 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe_global::<UpdateBanner>(|_, cx| cx.notify())
+            .detach();
         let (core, error) = match core {
             Ok(core) => (Some(core), None),
             Err(error) => (None, Some(error.to_string())),
@@ -2776,6 +2783,9 @@ impl Render for Explorer {
                             .min_w_0()
                             .h_full()
                             .child(toolbar)
+                            .when(!self.editing && !self.drawer_open, |workspace| {
+                                workspace.children(update_ui::banner(cx))
+                            })
                             .when(self.clearing_all_history, |workspace| {
                                 workspace.child(
                                     div()

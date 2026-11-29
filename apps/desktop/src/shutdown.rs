@@ -55,6 +55,18 @@ pub(super) fn quit(cx: &mut App) {
 }
 
 pub(super) fn request(window: &mut Window, cx: &mut App) {
+    request_then(window, cx, |saved, cx| {
+        if saved {
+            super::update::quit(cx);
+        }
+    });
+}
+
+pub(super) fn request_then(
+    window: &mut Window,
+    cx: &mut App,
+    finish: impl FnOnce(bool, &mut App) + 'static,
+) {
     let state = cx.global_mut::<Shutdown>();
     if state.pending {
         return;
@@ -73,12 +85,9 @@ pub(super) fn request(window: &mut Window, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let result = core.shutdown().await;
-        cx.update(|cx| match result {
-            Ok(()) => {
-                cx.global_mut::<Shutdown>().complete = true;
-                cx.quit();
-            }
-            Err(error) => {
+        cx.update(|cx| {
+            let saved = result.is_ok();
+            if let Err(error) = result {
                 cx.global_mut::<Shutdown>().pending = false;
                 let _ = handle.update(cx, |_, window, cx| {
                     window.close_dialog(cx);
@@ -92,7 +101,10 @@ pub(super) fn request(window: &mut Window, cx: &mut App) {
                             })
                     });
                 });
+            } else {
+                cx.global_mut::<Shutdown>().complete = true;
             }
+            finish(saved, cx);
         });
     })
     .detach();

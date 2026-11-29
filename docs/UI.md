@@ -4,6 +4,16 @@ MQTT Explorer Rust connects through the application core and displays broker dat
 
 The rename introduces a new default data directory and credential service. The app does not discover earlier installations or migrate their profiles, message history, or saved credentials.
 
+## Updates
+
+The app checks its public GitHub Releases page in the background once per startup. It only offers newer stable versions and does not download or install anything without your action. Use **Application → Check for Updates…** to retry, or **Dismiss** to hide the notice until the next check. If a startup check fails, the app still opens normally.
+
+- **Windows x64:** **Download** fetches the per-user setup EXE. **Install and Quit** saves pending message history, closes the app, and starts Setup. A portable EXE can start Setup but is not replaced; launch the installed copy from the Start menu.
+- **macOS:** **Download** fetches the DMG for the running app's architecture. **Install and Quit** saves pending history, closes the app, and replaces its existing bundle. Run the app from a writable installation folder, not from the mounted DMG, and close any other copies of the same app before installing. Open the app again when installation is complete.
+- **Linux:** **View Release** opens the matching GitHub release. Update using the installation method you originally used. The app does not invoke package managers or change system files.
+
+You can also open **View Release** from a Windows or macOS offer. Downloads are checked against GitHub's published `SHA256SUMS.txt` before installation. This verifies the download against the release, not a separate publisher signature. OS trust policies still apply. Installing does not remove your profiles or history.
+
 ## Connections
 
 Start the desktop again with the same local data directory, or use **Application → New Window** (`Ctrl+N`, `Command+N` on macOS), to open another view of the same sessions and history. Each window keeps its own search, selection, and expanded topic branches. Closing one of several windows leaves the others connected. Closing the last window or choosing **Quit** stops reception and waits for pending history to be saved. If saving fails, the app keeps the window and pending history open so you can check storage and try again. Use a different `--data-dir` for an independent workspace. Close older builds before using the same directory with this version.
