@@ -27,7 +27,7 @@ gh workflow run release.yml --ref master -f validation_run=VALIDATION_RUN_ID -f 
 
 The workflow checks the run provenance, artifact contents and SHA-256 digests, and uses the version in the tested commit. It uploads a draft first, checks the uploaded assets, and creates the version tag at the tested commit before publication. It never overwrites an existing tag or release. If publication fails after creating a draft, inspect that draft and any tag before retrying. No package store is contacted.
 
-For a Linux-only supplement to an already public release, pass `-f linux_supplement=true`. This requires the tested application source to match the existing tag. It appends only the new Linux downloads with their own checksums and notices and rejects existing asset names. It does not move the tag or replace earlier downloads. If an upload is interrupted, inspect the existing assets before running publication again.
+For a Linux-only supplement to an already public release, pass `-f linux_supplement=true`. This requires the tested application source to match the existing tag. It appends only the new Linux downloads with their own checksums and notices. On retry it reuses uploaded files only if their checksums match the verified candidate. It does not move the tag or replace earlier downloads.
 
 ## What the smoke checks cover
 

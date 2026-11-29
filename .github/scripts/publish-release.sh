@@ -100,22 +100,32 @@ if [[ $linux_supplement == true ]]; then
     mv "$out/THIRD-PARTY-NOTICES" "$out/$notices"
     linux_files=("$appimage_x86" "$appimage_arm" "$tar_arm" "$deb_arm" "$rpm_arm" "$tar_loong" "$deb_loong" "$notices")
     (cd "$out"; sha256sum -- "${linux_files[@]}" > "$sums")
-    upload=()
+    selected=()
+    pending=()
     gh api "repos/$repo/releases/tags/$tag" > "$work/release.json"
     jq -e '(.draft | not) and (.prerelease | not) and (.immutable | not)' "$work/release.json" >/dev/null ||
         fail 'Expected an existing mutable, public, non-prerelease release.'
+    jq -e '.assets | arrays' "$work/release.json" > "$work/uploaded.json"
     for filename in "${linux_files[@]}" "$sums"; do
-        jq -e --arg name "$filename" '[.assets[] | select(.name == $name)] | length == 0' \
-            "$work/release.json" >/dev/null || fail "Refusing to replace release asset: $filename"
-        upload+=("$out/$filename")
+        file=$out/$filename
+        selected+=("$file")
+        if jq -e --arg name "$filename" 'any(.[]; .name == $name)' "$work/uploaded.json" >/dev/null; then
+            verify_uploaded "$work/uploaded.json" "$file"
+        else
+            pending+=("$file")
+        fi
     done
-    gh release upload "$tag" -R "$repo" "${upload[@]}"
-    gh api "repos/$repo/releases/tags/$tag" --jq '.assets' > "$work/uploaded.json"
-    verify_uploaded "$work/uploaded.json" "${upload[@]}"
+    if (( ${#pending[@]} )); then
+        gh release upload "$tag" -R "$repo" "${pending[@]}"
+    fi
+    gh api "repos/$repo/releases/tags/$tag" > "$work/release.json"
+    jq -e '.assets | arrays' "$work/release.json" > "$work/uploaded.json"
+    verify_uploaded "$work/uploaded.json" "${selected[@]}"
     jq -er '.body' "$work/release.json" | sed \
         's/^No app-store submissions were made\. AppImage is not distributed in this release\.$/No app-store submissions were made./' \
         > "$work/notes.md"
     base=https://github.com/$repo/releases/download/$tag
+    if grep -Fq "[$sums]($base/$sums)" "$work/notes.md"; then exit 0; fi
     cat >> "$work/notes.md" <<EOF
 
 ### Linux multi-architecture downloads
