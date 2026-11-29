@@ -25,14 +25,31 @@ jobs:
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+      commit: ${{ steps.publish.outputs.commit }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify the candidate and publish
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           VALIDATION_RUN: ${{ inputs.validation_run }}
           PACKAGING_RUN: ${{ inputs.packaging_run }}
         run: bash .github/scripts/publish-release.sh
+
+  uos-store:
+    needs: publish
+    permissions:
+      contents: read
+    uses: ./.github/workflows/uos-store-dispatch.yml
+    with:
+      release_tag: ${{ needs.publish.outputs.tag }}
+      source_sha: ${{ needs.publish.outputs.commit }}
+      submit: true
+      fail_open: true
+    secrets:
+      GITEA_UOS_TOKEN: ${{ secrets.GITEA_UOS_TOKEN }}

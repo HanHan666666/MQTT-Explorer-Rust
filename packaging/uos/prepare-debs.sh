@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C SOURCE_DATE_EPOCH=0
+
+assets=${1:?Usage: prepare-debs.sh VERIFIED_RELEASE_ASSETS NEW_OUTPUT_DIRECTORY}
+out=$(realpath -m -- "${2:?Usage: prepare-debs.sh VERIFIED_RELEASE_ASSETS NEW_OUTPUT_DIRECTORY}")
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tag=${RELEASE_TAG:?Set RELEASE_TAG to the verified release tag}
+[[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 2
+version=${tag#v}
+store_version=$version.0
+app=mqtt-explorer-rust
+desktop_id=io.github.hanhan666666.MQTTExplorerRust
+store_id=io.github.hanhan666666.mqttexplorerrust.native
+
+mkdir -- "$out"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+for arch in amd64 arm64 loong64; do
+    name=${app}_${version}_${arch}.deb
+    original=$assets/$name
+    if [[ $(dpkg-deb -f "$original" Package) != "$app" ||
+          $(dpkg-deb -f "$original" Version) != "$version" ||
+          $(dpkg-deb -f "$original" Architecture) != "$arch" ]]; then
+        printf 'Unexpected native DEB metadata: %s\n' "$name" >&2
+        exit 1
+    fi
+
+    input=$work/input-$arch
+    root=$work/deb-$arch
+    prefix=/opt/apps/$store_id
+    payload=$root$prefix
+    dpkg-deb -x "$original" "$input"
+    mkdir -p "$root/DEBIAN" "$payload/entries/applications"
+    dpkg-deb -f "$original" | sed -e "s|^Package: $app$|Package: $store_id|" \
+        -e "s|^Version: $version$|Version: $store_version|" > "$root/DEBIAN/control"
+    install -Dm755 "$input/usr/bin/$app" "$payload/files/bin/$app"
+    install -Dm644 "$here/icon.svg" "$payload/entries/icons/hicolor/scalable/apps/$store_id.svg"
+    for doc in LICENSE THIRD-PARTY-NOTICES USER-GUIDE.md EVALUATION.md; do
+        install -Dm644 "$input/usr/share/doc/$app/$doc" "$payload/files/share/doc/$app/$doc"
+    done
+    entry=$payload/entries/applications/$store_id.desktop
+    sed -e "s|^Exec=$app$|Exec=$prefix/files/bin/$app|" -e "s|^Icon=.*|Icon=$store_id|" \
+        "$input/usr/share/applications/$desktop_id.desktop" > "$entry"
+    printf 'StartupNotify=true\n' >> "$entry"
+    grep -Fxq "Exec=$prefix/files/bin/$app" "$entry"
+    printf '{"appid":"%s","name":"MQTT Explorer Rust","version":"%s","arch":["%s"],"permissions":{"clipboard":true}}\n' \
+        "$store_id" "$store_version" "$arch" > "$payload/info"
+    dpkg-deb --build --root-owner-group --threads-max=1 -Zxz -z6 "$root" "$out/${store_id}_${store_version}_${arch}.deb"
+done

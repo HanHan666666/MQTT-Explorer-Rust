@@ -1,6 +1,6 @@
 # Desktop packaging
 
-The [packaging workflow](../.github/workflows/packaging.yml) builds and checks the targets below. [GitHub Releases](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases) only accepts release packages from this workflow, not builds made on a developer's PC or VM. Its Actions artifacts are not automatically published. No store or distribution repository submission is part of this work.
+The [packaging workflow](../.github/workflows/packaging.yml) builds and checks the targets below. [GitHub Releases](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases) only accepts release packages from this workflow, not builds made on a developer's PC or VM. Its Actions artifacts are not automatically published. The [UOS Store handoff](uos/README.md) is separate from package builds.
 
 ## Workflow targets
 
@@ -39,7 +39,7 @@ After reviewing the notices and getting successful **Desktop validation** and **
 gh workflow run release.yml --ref master -f validation_run=VALIDATION_RUN_ID -f packaging_run=PACKAGING_RUN_ID
 ```
 
-The workflow checks the run provenance, required artifact contents, and SHA-256 digests. It creates a draft for the version in the tested commit, checks the uploaded assets, and tags the tested commit before publication. It refuses to modify existing releases or tags. If publication fails after creating a draft, inspect that draft and any tag before retrying. No package store is contacted.
+The workflow checks the run provenance, required artifact contents, and SHA-256 digests. It creates a draft for the version in the tested commit, checks the uploaded assets, and tags the tested commit before publication. It refuses to modify existing releases or tags. If publication fails after creating a draft, inspect that draft and any tag before retrying. Once the release is public, GitHub requests a separate Gitea run to submit the UOS packages for review. A failed request or store job does not fail GitHub publication.
 
 ## What the smoke checks cover
 
@@ -55,7 +55,7 @@ Before claiming desktop compatibility, test the installed package on the target 
 
 The project's original work is under [CC BY-ND 4.0](../LICENSE); third-party components retain their own licenses. [Generate and review third-party notices](licenses/README.md) before distribution. Catalogs that require a free or open-source software license may not accept a NoDerivatives license. Check each catalog's current eligibility and distribution terms before proposing a submission.
 
-Future store and catalog entry points (not submissions):
+Other store and catalog entry points (not submissions):
 
 - **Windows:** [Microsoft Store](https://learn.microsoft.com/en-us/windows/apps/publish/get-started) and [WinGet](https://learn.microsoft.com/en-us/windows/package-manager/package/).
 - **macOS:** [Mac App Store](https://developer.apple.com/app-store/submitting/) and [Homebrew Cask](https://docs.brew.sh/Acceptable-Casks).

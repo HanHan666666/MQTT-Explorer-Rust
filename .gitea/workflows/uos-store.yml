@@ -1,0 +1,82 @@
+name: Submit MQTT Explorer Rust to UOS Store
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Exact public GitHub release tag
+        required: true
+        type: string
+      source_sha:
+        description: SHA of the GitHub release tag, not the Gitea workflow SHA
+        required: true
+        type: string
+      manifest_sha256:
+        description: SHA-256 of the GitHub release's SHA256SUMS.txt asset
+        required: true
+        type: string
+      submit:
+        description: Set to true to submit for review; false checks without writes
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mqtt-explorer-rust-uos-store
+  cancel-in-progress: false
+
+jobs:
+  store:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: https://github.com/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install the pinned uploader and inspection tools
+        timeout-minutes: 8
+        run: |
+          apt=(apt-get)
+          if (( EUID != 0 )); then apt=(sudo apt-get); fi
+          "${apt[@]}" update
+          "${apt[@]}" install -y --no-install-recommends dpkg-dev ffmpeg librsvg2-bin openssl python3-venv
+          work=$(mktemp -d)
+          printf 'UOS_WORK=%s\n' "$work" >> "$GITHUB_ENV"
+          uploader_commit=1f9b4dce13fbf0ba33e2712d2c71b26f860a3073
+          git init --quiet "$work/uploader"
+          git -C "$work/uploader" fetch --quiet --depth=1 "${GITHUB_SERVER_URL%/}/actions/appstore.git" "$uploader_commit"
+          git -C "$work/uploader" checkout --quiet --detach "$uploader_commit"
+          python3 -m venv "$work/venv"
+          "$work/venv/bin/python" -m pip install -r "$work/uploader/appstore/requirements.txt"
+      - name: Test the store handoff and review guards
+        run: |
+          PYTHONPATH="$UOS_WORK/uploader" "$UOS_WORK/venv/bin/python" -B -m unittest discover -s packaging/uos
+      - name: Verify all six release assets and prepare store files
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_SHA: ${{ inputs.source_sha }}
+          RELEASE_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          python3 packaging/uos/release_assets.py "$UOS_WORK/assets"
+          bash packaging/uos/prepare-images.sh "$UOS_WORK/images"
+          bash packaging/uos/prepare-debs.sh "$UOS_WORK/assets" "$UOS_WORK/debs"
+      - name: Process the DEB and Linyaps listings
+        env:
+          APPSTORE_USERNAME: ${{ secrets.APPSTORE_USERNAME }}
+          APPSTORE_PASSWORD: ${{ secrets.APPSTORE_PASSWORD }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          UOS_SUBMIT: ${{ inputs.submit }}
+        run: |
+          export PYTHONPATH="$UOS_WORK/uploader"
+          "$UOS_WORK/venv/bin/python" packaging/uos/submit.py "$UOS_WORK/assets" "$UOS_WORK/debs" "$UOS_WORK/images"
+      - name: Remove temporary publisher files
+        if: ${{ always() }}
+        run: |
+          if [[ -n ${UOS_WORK:-} ]]; then rm -rf -- "$UOS_WORK"; fi
