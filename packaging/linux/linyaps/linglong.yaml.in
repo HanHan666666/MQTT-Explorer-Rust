@@ -5,8 +5,8 @@ package:
   name: MQTT Explorer Next
   version: "@VERSION@"
   kind: app
-  architecture: x86_64
-  description: Native desktop MQTT client (local evaluation)
+  architecture: "@ARCH@"
+  description: Native desktop MQTT client
 
 base: org.deepin.base/25.2.2
 

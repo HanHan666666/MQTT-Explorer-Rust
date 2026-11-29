@@ -1,14 +1,20 @@
-# Linyaps (Deepin) local evaluation
+# Linyaps (Deepin) UAB packages
 
-Use an x86-64 Linux system with Linyaps 1.14 (`ll-builder` and `ll-cli`) and access to its configured base repository. The [manifest](linglong.yaml.in) requests the `org.deepin.base/25.2.2` series; Linyaps resolves the available revision. The [25.2.2 base inventory](https://linyaps.org.cn/guide/reference/org.deepin.base_25.2.2_binary.list.html) lists glibc 2.38 and the native X11, Wayland, D-Bus, font and graphics libraries. The recipe relies on that base rather than copying libraries from the build host.
+Use Linux with Linyaps 1.14 (`ll-builder` and `ll-cli`), binutils, `jq`, a recent `dump.erofs` from `erofs-utils`, and access to the configured base repository. The [manifest](linglong.yaml.in) requests the `org.deepin.base/25.2.2` series; Linyaps resolves the available revision. The [25.2.2 base inventory](https://linyaps.org.cn/guide/reference/org.deepin.base_25.2.2_binary.list.html) lists glibc 2.38 and the native X11, Wayland, D-Bus, font and graphics libraries. The recipe relies on that base rather than copying libraries from the build host.
 
-From the repository root, stage an x86-64 Bookworm build with [`../stage.sh`](../stage.sh), then package it:
+Stage the target executable with [`../stage.sh`](../stage.sh), or extract the matching binary tarball with `--strip-components=1` into an empty directory. Then package it:
 
 ```sh
-bash packaging/linux/linyaps/package.sh path/to/stage 0.1.0 dist
+bash packaging/linux/linyaps/package.sh path/to/stage 0.1.0 dist arm64
 ```
 
-The wrapper does not compile Rust. It uses a fresh build directory and writes `dist/mqtt-explorer-next-0.1.0-x86_64.uab`; the Linyaps version is `0.1.0.0`. The packaged desktop entry names the executable inside the sandbox; Linyaps wraps it with `ll-cli run` on installation. This is an installable UAB, not a directly runnable UABX. Installation may fetch the base. Nothing is published by the recipe; see the [evaluation notice](../../EVALUATION.md).
+Accepted targets are `x86_64` (default), `arm64`, and `loong64` (LoongArch64 new-world ABI). The wrapper does not compile Rust. It uses a fresh build directory and writes `dist/mqtt-explorer-next-0.1.0-ARCH.uab`; the Linyaps version is `0.1.0.0`. The DEB and tar.gz built against Debian Forky for LoongArch64 are not suitable inputs if their ELF needs glibc 2.39. Use a build targeting the Deepin base instead.
+
+For a cross-architecture build the wrapper adds `--skip-output-check` and leaves the manifest's target architecture unchanged. Export still needs the target architecture's `cn.org.linyaps.builder.utils` from the Linyaps repository. Linyaps 1.14.4 can copy the target header from those utilities on an x86-64 host without emulating the application. The [verifier](verify.sh) checks the UAB architecture, app metadata, EROFS bundle digest, and staged executable bytes without launching the GUI.
+
+The [hosted workflow](../../../.github/workflows/packaging.yml) reuses the tested Bookworm tarballs for x86-64 and ARM64, and runs [`build-loong64.sh NEW_EXECUTABLE deepin`](../build-loong64.sh) in Debian Forky for the LoongArch64 UAB. The latter uses a signed Deepin Crimson sysroot and tests `--version` under QEMU with Deepin libraries. This check does not run the installed UAB on LoongArch hardware. The UAB export uses a disposable Arch container with the builder's scratch directories and cache on tmpfs for OverlayFS.
+
+The desktop entry names the executable inside the sandbox; Linyaps wraps it with `ll-cli run` on installation. This is an installable UAB, not a directly runnable UABX. Installation may fetch the base. The recipe does not upload anything.
 
 In a disposable graphical session, install the UAB, check library resolution inside the container, and run a startup/exit smoke with an isolated data directory:
 

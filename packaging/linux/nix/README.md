@@ -1,16 +1,24 @@
-# Nix evaluation derivation
+# Nix package
 
-This local derivation takes an existing x86_64 glibc staging tree and relocates its ELF dependencies for Nix. On a Nix-enabled Linux machine, use an absolute staging path and the tested Nixpkgs revision:
+The release builder takes an existing x86-64 glibc staging tree with the user
+guide, project license, and generated third-party notices. From the repository
+root on an x86-64 Linux Docker host, substitute the path to that staging tree:
 
 ```sh
-nixpkgs=https://github.com/NixOS/nixpkgs/archive/5b31ff946309736077f0c4ee23bb85d0a0a1c181.tar.gz
-nix-build packaging/linux/nix/default.nix -I "nixpkgs=$nixpkgs" \
-    --arg stage /absolute/path/to/stage --argstr version 0.1.0
-profile="$(mktemp -d)/profile"
-nix-env --profile "$profile" --install "$(readlink -f result)"
-"$profile/bin/mqtt-explorer-next" --version
+mkdir -p dist/nix
+docker run --rm --platform linux/amd64 -v "$PWD:/source:ro" \
+    -v "$PWD/dist/nix:/output" -w /source \
+    nixos/nix@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470 \
+    bash packaging/linux/nix/package.sh /source/dist/linux-stage 0.1.0 /output
 ```
 
-On 2026-11-29, Nix 2.36.0 built the optimized Bookworm ELF with this NixOS 26.05 revision in a disposable x86_64 `nixos/nix` container (`--option sandbox false` for that container). Installation to the temporary profile preserved the desktop entry and both guides. The installed command printed `MQTT Explorer Next 0.1.0`, and glibc's loader resolved all linked libraries from the Nix store. This did not test graphical startup, launcher integration, or dynamically loaded graphics libraries.
+The builder uses Nix 2.36.0 and checksum-pinned Nixpkgs
+`5b31ff946309736077f0c4ee23bb85d0a0a1c181`. It resolves signed runtime dependencies
+from `cache.nixos.org`, tests the app-only export in a fresh store, and checks
+`--version` in a temporary profile. It does not test graphical startup, launcher
+integration or dynamically loaded graphics libraries.
 
-In a graphical session with a working Vulkan driver, run `result/bin/mqtt-explorer-next --smoke-test --data-dir "$(mktemp -d)"`, then verify the desktop entry, graphics driver, portal, and Secret Service on the target system. No project license is asserted; see the [evaluation notice](../../EVALUATION.md).
+`mqtt-explorer-next-0.1.0-nix-x86_64-linux.tar.xz` includes installation
+instructions. It contains only the app's store export and lists its exact runtime
+dependencies, which users fetch from the signed Nix binary cache. It is not an
+offline installer.
