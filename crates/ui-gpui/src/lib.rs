@@ -15,6 +15,7 @@ mod publish_payload;
 mod selection;
 mod settings_ui;
 mod sidebar_ui;
+mod stats_ui;
 mod syntax_ui;
 mod text_menu;
 mod time_ui;
@@ -2296,49 +2297,6 @@ impl Render for Explorer {
             connection_state,
             None | Some(session_manager::State::Stopped)
         );
-        let stats = self
-            .snapshot
-            .as_ref()
-            .map(|s| {
-                let (dropped, rejected, oversized, invalid, sub_errors, request_errors, reconnects, received, received_bytes) =
-                    s.connections
-                        .iter()
-                        .fold((0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64), |(a, b, c, d, e, f, g, h, i), s| {
-                            (
-                                a.saturating_add(s.qos0_dropped),
-                                b.saturating_add(s.unacknowledged_rejected),
-                                c.saturating_add(s.oversized),
-                                d.saturating_add(s.invalid_messages),
-                                e.saturating_add(s.subscription_errors),
-                                f.saturating_add(s.request_errors),
-                                g.saturating_add(s.reconnects),
-                                h.saturating_add(s.received_messages),
-                                i.saturating_add(s.received_bytes),
-                            )
-                        });
-                format!(
-                    "Received {} ({} B)  ·  Hot {} B  ·  Archive {} B  ·  Dropped {}  ·  Rejected {}  ·  Oversized {}  ·  Invalid {}  ·  Subscription errors {}  ·  Request errors {}  ·  Reconnects {}  ·  Evicted {}{}{}",
-                    received,
-                    received_bytes,
-                    s.hot_bytes,
-                    s.archive_bytes,
-                    dropped,
-                    rejected,
-                    oversized,
-                    invalid,
-                    sub_errors,
-                    request_errors,
-                    reconnects,
-                    s.evicted_messages,
-                    match s.quota_level { app_core::QuotaLevel::Normal => "", app_core::QuotaLevel::Warning => "  ·  Archive quota warning (80%)", app_core::QuotaLevel::Critical => "  ·  ARCHIVE QUOTA CRITICAL (95%)" },
-                    if s.degraded {
-                        "  ·  Storage degraded"
-                    } else {
-                        ""
-                    }
-                )
-            })
-            .unwrap_or_else(|| "Waiting for application service".into());
         let browsing_topics = self.search.is_empty();
         let topics_truncated =
             !browsing_topics && self.snapshot.as_ref().is_some_and(|s| s.topics_truncated);
@@ -2567,7 +2525,6 @@ impl Render for Explorer {
         let detail = self.detail_sidebar(
             (window.viewport_size().width * (1. - self.split_fraction)).max(ui_px(250., cx)),
             connection_state == Some(session_manager::State::Connected),
-            stats,
             cx,
         );
         // This is view state, not a one-off notice. Leaving History or resuming

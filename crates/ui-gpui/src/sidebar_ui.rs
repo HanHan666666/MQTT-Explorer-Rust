@@ -1,4 +1,4 @@
-//! The stacked Topic, Value, Publish and Stats workspace.
+//! The stacked Topic, Value and Publish panels and shared sidebar layout.
 
 use super::*;
 use app_core::{Compression, CompressionError, ValueFallback, ValueSource, codecs};
@@ -64,7 +64,7 @@ fn decode_item(
     )
 }
 
-fn card(id: &'static str, label: &'static str, cx: &App) -> Stateful<Div> {
+pub(super) fn card(id: &'static str, label: &'static str, cx: &App) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Group)
@@ -81,7 +81,7 @@ fn card(id: &'static str, label: &'static str, cx: &App) -> Stateful<Div> {
 
 /// Use a real disclosure control for keyboard and screen-reader activation.
 /// Header tools are siblings, so using Copy or Delete never folds the card.
-fn card_header(
+pub(super) fn card_header(
     id: &'static str,
     title: &'static str,
     open: bool,
@@ -265,14 +265,13 @@ impl Explorer {
         &mut self,
         width: Pixels,
         connected: bool,
-        stats: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let scrollbar = self.detail_scroll.clone();
         let topic = self.topic_details(connected, cx);
         let value = self.value_details(connected, cx);
         let publish = self.publish_details(cx);
-        let stats = self.topic_stats(stats, cx);
+        let stats = self.stats_panel(cx);
         div()
             .w(width)
             .h_full()
@@ -1480,97 +1479,6 @@ impl Explorer {
                             .child("Showing first 20 matching filters; refine the search"),
                     )
                 })
-            })
-            .into_any_element()
-    }
-
-    fn topic_stats(&self, stats: String, cx: &mut Context<Self>) -> AnyElement {
-        let degraded = self.snapshot.as_ref().is_some_and(|s| s.degraded);
-        card("statistics-panel", "Topic statistics", cx)
-            .child(card_header(
-                "stats-panel",
-                "Stats",
-                self.stats_open,
-                |this, _| this.stats_open = !this.stats_open,
-                [],
-                cx,
-            ))
-            .when(self.stats_open, |d| {
-                d.child(
-                    div()
-                        .px(ui_px(24., cx))
-                        .pb(ui_px(24., cx))
-                        .flex()
-                        .flex_col()
-                        .gap(ui_px(8., cx))
-                        .when_some(self.selection.topic_stats(), |d, topic| {
-                            d.child(
-                                div()
-                                    .pt(ui_px(3., cx))
-                                    .text_size(ui_px(14., cx))
-                                    .child(div().child(format!("Messages: #{}", topic.messages)))
-                                    .child(
-                                        div().child(format!(
-                                            "Subtopics: {}",
-                                            topic.topics_with_payload
-                                        )),
-                                    )
-                                    .child(div().child(format!(
-                                        "Messages Subtopics: #{}",
-                                        topic.subtree_messages
-                                    ))),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("stats-diagnostics")
-                                .focusable()
-                                .tab_stop(true)
-                                .role(Role::Button)
-                                .aria_label("Connection diagnostics")
-                                .aria_expanded(self.diagnostics_open)
-                                .cursor_pointer()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .focus(|d| d.bg(rgba(0x335c6730)))
-                                .child(if self.diagnostics_open {
-                                    "▾ Connection diagnostics"
-                                } else {
-                                    "▸ Connection diagnostics"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.diagnostics_open = !this.diagnostics_open;
-                                    cx.notify();
-                                })),
-                        )
-                        .when(self.diagnostics_open, |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .children(
-                                        stats
-                                            .split("  ·  ")
-                                            .map(|line| div().child(line.to_owned())),
-                                    ),
-                            )
-                        })
-                        .when(degraded, |d| {
-                            d.child(
-                                Button::new("retry-archive")
-                                    .label("Retry archive")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(core) = this.core.clone() {
-                                            this.action(
-                                                async move { core.flush().await },
-                                                "Archive retry completed",
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                        }),
-                )
             })
             .into_any_element()
     }
