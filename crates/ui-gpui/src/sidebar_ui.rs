@@ -541,6 +541,7 @@ impl Explorer {
         let compression = self.value_compression();
         let selection = self.selected_connection.zip(self.selection.topic());
         let format_menu = icon_button("value-format", IconName::Ellipsis, "Value format", cx)
+            .w(ui_px(36., cx))
             .h(ui_px(36., cx))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 [
@@ -611,6 +612,7 @@ impl Explorer {
             .flex()
             .flex_shrink_0()
             .items_center()
+            .gap(ui_px(6., cx))
             .child(
                 div()
                     .id("value-view-mode")
