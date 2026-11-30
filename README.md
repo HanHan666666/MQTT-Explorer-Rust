@@ -11,6 +11,7 @@ This repository is an **independent Rust implementation** written from scratch: 
 Beyond reproducing the classic feature set, this implementation also introduces new capabilities:
 - **Persistent Message History & Workspace State:** Archives message history in a local SQLite WAL database so you can reopen and browse offline history across restarts, while persisting connection profiles, subscription filters, pinned chart definitions/settings, and UI preferences.
 - **Compressed Payload Decompression (`LZ4`, `Gzip`, `Zstd`):** Automatically detects or lets you manually select **LZ4** (Frame & Block), **Gzip**, and **Zstandard (`zstd`)** decompression via `Value → … → Decode as…`, integrated across Value previews and diffs, Topic Tree and History summaries, live charts, and CSV / JSONL exports while keeping original wire bytes intact on disk.
+- **Open and Compare Payloads Externally:** Use `↗` in the Value panel to inspect a full payload in your default app or compare two messages in a tool such as VS Code, IntelliJ IDEA, Zed, WinMerge, or Beyond Compare.
 
 > [!NOTE]
 > **Development status: functional alpha.** Core broker connections, topic browsing, payload inspection/decompression, live charting, publishing, and history export are implemented and exercised on Windows and headless Linux, while full cross-platform v1 acceptance gates remain open. See [validation status](docs/VALIDATION.md) and [reference layout differences](docs/design/reference-layout.md) for verified behavior and known limits.
@@ -71,7 +72,7 @@ Captured directly from the running native desktop application using sample telem
   - Views for `Text (UTF-8)`, `Formatted JSON`, `Hex`, and `Base64`, with JSON and XML syntax coloring (up to 256 KiB) and automatic Hex fallback for binary payloads.
   - Automatic detection or explicit `Decode as...` selection for **Gzip**, **Zstandard (`zstd`)**, **LZ4 Frame**, and **LZ4 Block**, applied across Value previews, inline Tree/History summaries, charts, and exports.
   - Color-coded side-by-side line diff (`<>`) between the previous and latest message or any selected historical message, plus copy and single-topic retained-message clearing.
-  - In single-value mode, use the external-open button next to the Value format menu to open the full payload in the system's default application. In diff mode, use the same button to [compare the two messages in an installed editor or export both files](docs/external-comparison.md). Switching modes never launches another app.
+  - In single-value mode, `↗` opens the full payload using the system's file association. In diff mode, it sends the same pair to your chosen tool, older on the left and newer on the right. The app remembers your choice; use the adjacent arrow to switch tools, choose a launcher manually, or export both files. See [supported tools and setup](docs/external-comparison.md).
 - **Charts**
   - Automatic discovery of numeric JSON fields (including numeric strings, booleans, `on`/`off`, and comma decimals) and scalar numeric topics.
   - Hover sparkline preview (up to 48 samples) and persistent per-connection pinned chart cards (up to 64 saved definitions, up to 12 displayed cards, 500-sample history) with configurable axes, interpolation, size, and color.
