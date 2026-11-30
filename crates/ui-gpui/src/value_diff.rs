@@ -102,8 +102,7 @@ pub(super) struct ValueComparison {
     pub(super) copy_override: Option<SharedString>,
     pub(super) source: ValueSource,
     pub(super) fallback: Option<ValueFallback>,
-    /// Match chart actions to the decoded value on screen while a reload runs.
-    pub(super) chart_compression: Compression,
+    pub(super) displayed_compression: Compression,
     overrides: VecDeque<((ConnectionId, String), Compression)>,
     highlight_theme: Option<SharedString>,
     task: Option<Task<()>>,
@@ -125,7 +124,7 @@ impl ValueComparison {
             copy_override: None,
             source: ValueSource::Original,
             fallback: None,
-            chart_compression: Compression::Auto,
+            displayed_compression: Compression::Auto,
             overrides: VecDeque::new(),
             highlight_theme: None,
             task: None,
@@ -140,7 +139,7 @@ impl ValueComparison {
         self.copy_override = None;
         self.source = ValueSource::Original;
         self.fallback = None;
-        self.chart_compression = Compression::Auto;
+        self.displayed_compression = Compression::Auto;
     }
 
     pub(super) fn copy_value(&self, preview: &EditorState) -> SharedString {
@@ -308,7 +307,7 @@ impl Explorer {
                 comparison.chart_fields = ready.fields.into();
                 comparison.source = ready.source;
                 comparison.fallback = ready.fallback;
-                comparison.chart_compression = compression;
+                comparison.displayed_compression = compression;
                 if matches!(comparison.status, Comparison::Changes { .. }) {
                     comparison
                         .model

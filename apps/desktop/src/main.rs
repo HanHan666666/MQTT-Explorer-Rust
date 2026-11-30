@@ -5,6 +5,7 @@
     windows_subsystem = "windows"
 )]
 
+mod external_values;
 mod instance;
 mod shutdown;
 mod update;
@@ -140,6 +141,7 @@ fn run(
         cx.set_app_identity(APP_ID, APP_NAME);
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        external_values::install(cx);
         shutdown::install(controller.clone(), cx);
         update::install(cx);
         if let Err(error) = open_explorer(&controller, cx) {

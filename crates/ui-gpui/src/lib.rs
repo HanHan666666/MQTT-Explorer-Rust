@@ -28,6 +28,8 @@ pub use update_ui::{
 };
 mod value_chart;
 mod value_diff;
+mod value_open;
+pub use value_open::ExternalValueOpener;
 
 use app_core::{CoreHandle, Format, Snapshot};
 use connection_ui::TransportChoice;
@@ -363,6 +365,7 @@ pub struct Explorer {
     preview_lines: usize,
     detail_scroll: ScrollHandle,
     value_comparison: value_diff::ValueComparison,
+    opening_value: bool,
     list_scroll: UniformListScrollHandle,
     topic_widths: topic_viewport::TopicWidths,
     expansion_timing: Option<Instant>,
@@ -702,6 +705,7 @@ impl Explorer {
             preview_lines: 1,
             detail_scroll: ScrollHandle::new(),
             value_comparison: value_diff::ValueComparison::new(cx),
+            opening_value: false,
             list_scroll: UniformListScrollHandle::new(),
             topic_widths: Default::default(),
             expansion_timing: None,

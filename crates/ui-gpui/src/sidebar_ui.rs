@@ -571,6 +571,19 @@ impl Explorer {
                     move |menu, _, _| decode_menu(menu, view.clone(), compression, selection)
                 })
             });
+        let message = meta.id;
+        let open_value = icon_button(
+            "value-open-external",
+            IconName::ExternalLink,
+            "Open value in default application",
+            cx,
+        )
+        .w(ui_px(36., cx))
+        .h(ui_px(36., cx))
+        .disabled(self.opening_value || !cx.has_global::<ExternalValueOpener>())
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_external_value(message, window, cx);
+        }));
         let source = self.value_comparison.source;
         let decode_label = match source {
             ValueSource::Decompressed { codec, bytes } => Some(format!(
@@ -656,7 +669,8 @@ impl Explorer {
                         }),
                     ),
             )
-            .child(format_menu);
+            .child(format_menu)
+            .child(open_value);
 
         let details = div()
             .text_size(ui_px(14., cx))
