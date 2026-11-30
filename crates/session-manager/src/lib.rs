@@ -348,7 +348,7 @@ impl SessionManager {
         limits: Limits,
         subscriptions: Vec<Subscription>,
     ) -> Result<(SessionHandle, mpsc::Receiver<ReceivedEnvelope>), Error> {
-        self.start_inner(profile, secret, limits, subscriptions, None)
+        self.start_inner(profile, secret, limits, subscriptions, None, true)
     }
 
     pub fn start_with_subscription_journal(
@@ -359,8 +359,19 @@ impl SessionManager {
         subscriptions: Vec<Subscription>,
         journal: Arc<dyn SubscriptionJournal>,
     ) -> Result<(SessionHandle, mpsc::Receiver<ReceivedEnvelope>), Error> {
-        let journal = (profile.protocol == ProtocolVersion::V311).then_some(journal);
-        self.start_inner(profile, secret, limits, subscriptions, journal)
+        self.start_inner(profile, secret, limits, subscriptions, Some(journal), true)
+    }
+
+    /// End a failed first connection attempt, but retry after a successful CONNACK.
+    pub fn start_interactive(
+        &mut self,
+        profile: ConnectionProfile,
+        secret: SecretConnectOptions,
+        limits: Limits,
+        subscriptions: Vec<Subscription>,
+        journal: Arc<dyn SubscriptionJournal>,
+    ) -> Result<(SessionHandle, mpsc::Receiver<ReceivedEnvelope>), Error> {
+        self.start_inner(profile, secret, limits, subscriptions, Some(journal), false)
     }
 
     fn start_inner(
@@ -370,6 +381,7 @@ impl SessionManager {
         limits: Limits,
         subscriptions: Vec<Subscription>,
         journal: Option<Arc<dyn SubscriptionJournal>>,
+        retry_initial_failure: bool,
     ) -> Result<(SessionHandle, mpsc::Receiver<ReceivedEnvelope>), Error> {
         self.entries.retain(|_, e| !e.task.is_finished());
         if self.entries.contains_key(&profile.id) {
@@ -410,6 +422,7 @@ impl SessionManager {
             incoming_capacity: limits.payload_bytes.get(),
         };
         let id = profile.id;
+        let journal = journal.filter(|_| profile.protocol == ProtocolVersion::V311);
         let task = tokio::spawn(run(
             options,
             limits,
@@ -424,6 +437,7 @@ impl SessionManager {
             initial_client,
             initial_driver,
             journal,
+            retry_initial_failure,
         ));
         self.entries.insert(
             id,
@@ -762,10 +776,7 @@ async fn drive(
                 status.send_modify(|s| s.persistent_session_unavailable = true);
                 break;
             }
-            Err(_) => {
-                status.send_modify(|s| s.state = State::Backoff);
-                break;
-            }
+            Err(_) => break,
         }
     }
     (driver, false)
@@ -786,11 +797,13 @@ async fn run(
     mut client: mqtt::Client,
     mut driver: mqtt::Driver,
     journal: Option<Arc<dyn SubscriptionJournal>>,
+    retry_initial_failure: bool,
 ) -> Result<(), Error> {
     let mut subscriptions: BTreeMap<TopicFilter, QoS> =
         initial.into_iter().map(|s| (s.filter, s.qos)).collect();
     let mut backoff = limits.retry_initial;
     let mut first = true;
+    let mut ever_connected = false;
     let mut stop_result = Ok(());
     'session: loop {
         if *stop.borrow() {
@@ -837,6 +850,7 @@ async fn run(
                 _ = reset_rx.changed() => { reset_connection = true; break; }
                 event = connections.recv() => match event {
                     Some(session_present) => {
+                        ever_connected = true;
                         connected = true;
                         backoff = limits.retry_initial;
                         if let Some(journal) = &journal {
@@ -935,11 +949,14 @@ async fn run(
                 Err(_) => break,
             }
         }
-        if status.borrow().authentication_rejected || status.borrow().persistent_session_unavailable
+        ever_connected |= connections.try_recv().is_ok();
+        if (!retry_initial_failure && !ever_connected)
+            || status.borrow().authentication_rejected
+            || status.borrow().persistent_session_unavailable
         {
             break;
         }
-        if !first {
+        if !first || status.borrow().state != State::Backpressure {
             status.send_modify(|s| s.state = State::Backoff);
         }
         first = false;

@@ -54,6 +54,107 @@ fn temp_path() -> PathBuf {
 }
 
 #[tokio::test]
+async fn interactive_first_failure_stops_but_established_sessions_reconnect() {
+    timeout(Duration::from_secs(15), async {
+        for (protocol, refused, success) in [
+            (
+                ProtocolVersion::V311,
+                &[0x20, 2, 0, 3][..],
+                &[0x20, 2, 0, 0][..],
+            ),
+            (
+                ProtocolVersion::V5,
+                &[0x20, 3, 0, 0x88, 0][..],
+                &[0x20, 3, 0, 0, 0][..],
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut profile = profile(listener.local_addr().unwrap().port());
+            profile.protocol = protocol;
+            let id = profile.id;
+            let path = temp_path();
+            let core = CoreHandle::open(path.clone()).unwrap();
+            core.upsert_profile_with_password(profile, None)
+                .await
+                .unwrap();
+
+            core.connect_interactive(id).await.unwrap();
+            let (mut first, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut first).await.0, 0x10);
+            first.write_all(refused).await.unwrap();
+            drop(first);
+            loop {
+                let snapshot = core
+                    .workspace_snapshot_at(Some(id), None, String::new(), 0)
+                    .await
+                    .unwrap();
+                let connection = snapshot
+                    .connections
+                    .iter()
+                    .find(|connection| connection.id == id)
+                    .unwrap();
+                if connection.state == ConnectionState::Stopped {
+                    assert!(!connection.authentication_rejected);
+                    break;
+                }
+                assert_eq!(
+                    connection.state,
+                    ConnectionState::Connecting,
+                    "first failure must not enter backoff"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                timeout(Duration::from_millis(1200), listener.accept())
+                    .await
+                    .is_err()
+            );
+
+            core.connect_interactive(id).await.unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut second).await.0, 0x10);
+            second.write_all(success).await.unwrap();
+            loop {
+                let snapshot = core
+                    .workspace_snapshot_at(Some(id), None, String::new(), 0)
+                    .await
+                    .unwrap();
+                if snapshot.connections.iter().any(|connection| {
+                    connection.id == id && connection.state == ConnectionState::Connected
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            drop(second);
+            let (mut reconnected, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut reconnected).await.0, 0x10);
+            reconnected.write_all(success).await.unwrap();
+            loop {
+                let snapshot = core
+                    .workspace_snapshot_at(Some(id), None, String::new(), 0)
+                    .await
+                    .unwrap();
+                if snapshot.connections.iter().any(|connection| {
+                    connection.id == id
+                        && connection.state == ConnectionState::Connected
+                        && connection.reconnects == 1
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            core.disconnect(id).await.unwrap();
+            assert_eq!(packet(&mut reconnected).await.0, 0xe0);
+            core.shutdown().await.unwrap();
+            let _ = std::fs::remove_dir_all(path);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn retained_clear_sends_an_empty_qos1_publish_and_reports_the_broker_result() {
     timeout(Duration::from_secs(10), async {
         for (protocol, response, expected) in [

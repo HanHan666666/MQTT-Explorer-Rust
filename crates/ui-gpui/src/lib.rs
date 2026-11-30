@@ -774,6 +774,7 @@ impl Explorer {
         if let Some(id) = self.connecting_profile {
             if let Some(reason) = stopped_reason(id) {
                 self.connecting_profile = None;
+                self.notice.clear();
                 self.error = Some(reason.into());
             } else {
                 match snapshot
@@ -795,17 +796,17 @@ impl Explorer {
                             return;
                         }
                     }
-                    Some(session_manager::State::Backoff) => {
-                        self.error =
-                            Some("Connection failed; retrying. Choose Cancel to stop.".into());
-                    }
                     Some(
-                        session_manager::State::Connecting | session_manager::State::Backpressure,
+                        session_manager::State::Connecting
+                        | session_manager::State::Backoff
+                        | session_manager::State::Backpressure,
                     ) => {}
                     Some(session_manager::State::Stopped) | None => {
                         self.connecting_profile = None;
-                        self.error =
-                            Some("The connection stopped. Choose Connect to try again.".into());
+                        self.notice.clear();
+                        self.error = Some(
+                            "Could not connect. Check the broker address, port, and network, then choose Connect to try again.".into(),
+                        );
                     }
                 }
             }
@@ -1937,7 +1938,7 @@ impl Explorer {
                 )
                 .await;
             let connect = if saved.is_ok() && connect_after_save {
-                core.connect(id).await
+                core.connect_interactive(id).await
             } else {
                 Ok(())
             };

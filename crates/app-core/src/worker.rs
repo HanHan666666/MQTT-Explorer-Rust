@@ -375,7 +375,7 @@ enum Request {
     Delete(ConnectionId, Reply<()>),
     Settings(Reply<AppSettings>),
     SetSettings(Option<AppSettings>, AppSettings, Reply<AppSettings>),
-    Connect(ConnectionId, Reply<()>),
+    Connect(ConnectionId, bool, Reply<()>),
     Disconnect(ConnectionId, Reply<()>),
     Subscriptions(ConnectionId, Reply<Vec<Subscription>>),
     ReplaceSubscriptions(ConnectionId, Vec<Subscription>, Reply<()>),
@@ -686,9 +686,17 @@ impl CoreHandle {
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn connect(&self, id: ConnectionId) -> Result<(), CoreError> {
+        self.request_connect(id, false).await
+    }
+    /// Start or join a session for the connection editor. A new session does not
+    /// retry until it has successfully connected once.
+    pub async fn connect_interactive(&self, id: ConnectionId) -> Result<(), CoreError> {
+        self.request_connect(id, true).await
+    }
+    async fn request_connect(&self, id: ConnectionId, interactive: bool) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
-        self.send(Request::Connect(id, tx))?;
+        self.send(Request::Connect(id, interactive, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn disconnect(&self, id: ConnectionId) -> Result<(), CoreError> {
@@ -2394,7 +2402,7 @@ impl Worker {
         }
         result
     }
-    fn connect(&mut self, id: ConnectionId) -> Result<(), CoreError> {
+    fn connect(&mut self, id: ConnectionId, interactive: bool) -> Result<(), CoreError> {
         if self
             .handles
             .get(&id)
@@ -2492,9 +2500,19 @@ impl Worker {
         );
         let (handle, mut incoming) = {
             let _guard = self.runtime.enter();
-            self.sessions
-                .start_with_subscription_journal(profile, secret, limits, subscriptions, journal)
-                .map_err(|_| CoreError::Connection)?
+            if interactive {
+                self.sessions
+                    .start_interactive(profile, secret, limits, subscriptions, journal)
+            } else {
+                self.sessions.start_with_subscription_journal(
+                    profile,
+                    secret,
+                    limits,
+                    subscriptions,
+                    journal,
+                )
+            }
+            .map_err(|_| CoreError::Connection)?
         };
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = self.next_generation;
@@ -2650,8 +2668,8 @@ impl Worker {
                         self.settings.clone()
                     }));
                 }
-                Request::Connect(id, tx) => {
-                    let result = self.connect(id);
+                Request::Connect(id, interactive, tx) => {
+                    let result = self.connect(id, interactive);
                     let _ = tx.send(result);
                 }
                 Request::Disconnect(id, tx) => {
