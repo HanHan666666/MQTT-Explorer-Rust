@@ -4063,6 +4063,7 @@ version = "0.1.3"
 dependencies = [
  "app-core",
  "async-channel",
+ "async-process",
  "decoder",
  "embed-resource",
  "gpui-kit",

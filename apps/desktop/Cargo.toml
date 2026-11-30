@@ -14,6 +14,7 @@ ui-gpui = { path = "../../crates/ui-gpui" }
 app-core = { path = "../../crates/app-core" }
 tracing-subscriber.workspace = true
 async-channel = "2.5"
+async-process = "=2.5.0"
 uuid.workspace = true
 release-http = { package = "gpui-pre-reqwest", version = "=0.12.15", default-features = false, features = ["rustls-tls-native-roots"] }
 semver = "=1.0.28"

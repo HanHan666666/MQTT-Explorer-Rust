@@ -146,6 +146,13 @@ fn default_auto_expand_limit() -> u32 {
 fn default_show_activity() -> bool {
     true
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalDiffPreference {
+    pub tool: String,
+    pub executable: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub hot_bytes: u64,
@@ -167,6 +174,8 @@ pub struct AppSettings {
     pub time_format: TimeFormat,
     #[serde(default)]
     pub saved_charts: Vec<SavedChart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_diff: Option<ExternalDiffPreference>,
 }
 impl Default for AppSettings {
     fn default() -> Self {
@@ -183,6 +192,7 @@ impl Default for AppSettings {
             quick_preview: false,
             time_format: TimeFormat::default(),
             saved_charts: Vec::new(),
+            external_diff: None,
         }
     }
 }
@@ -211,7 +221,8 @@ impl AppSettings {
             show_activity,
             quick_preview,
             time_format,
-            saved_charts
+            saved_charts,
+            external_diff
         );
         Some(merged)
     }
@@ -995,6 +1006,32 @@ mod tests {
             );
             assert_eq!(serde_json::to_value(format).unwrap(), stored);
         }
+    }
+    #[test]
+    fn external_diff_preference_survives_reopen_and_merges_with_other_edits() {
+        let path =
+            std::env::temp_dir().join(format!("mqtt-config-diff-{}.db", uuid::Uuid::new_v4()));
+        let mut store = ConfigStore::open(&path).unwrap();
+        let base = store.settings().unwrap();
+        let preference = ExternalDiffPreference {
+            tool: "idea".into(),
+            executable: Some(PathBuf::from("/custom install/idea")),
+        };
+        let edited = AppSettings {
+            external_diff: Some(preference.clone()),
+            ..base.clone()
+        };
+        let current = AppSettings {
+            quick_preview: true,
+            ..base.clone()
+        };
+        let merged = current.merge_preferences(&base, &edited).unwrap();
+        store.set_settings(&merged).unwrap();
+        drop(store);
+        let saved = ConfigStore::open(&path).unwrap().settings().unwrap();
+        assert_eq!(saved.external_diff, Some(preference));
+        assert!(saved.quick_preview);
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn ui_settings_round_trip_and_expand_limit_is_validated() {

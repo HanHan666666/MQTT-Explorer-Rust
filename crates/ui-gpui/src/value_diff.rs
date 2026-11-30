@@ -92,6 +92,7 @@ pub(super) struct DiffTarget {
 
 pub(super) struct ValueComparison {
     pub(super) displayed: Option<MessageId>,
+    pub(super) displayed_pair: Option<[MessageId; 2]>,
     pub(super) enabled: bool,
     pub(super) status: Comparison,
     pub(super) selected_is_latest: bool,
@@ -112,6 +113,7 @@ impl ValueComparison {
     pub(super) fn new(cx: &mut Context<Explorer>) -> Self {
         Self {
             displayed: None,
+            displayed_pair: None,
             enabled: true,
             status: Comparison::None,
             selected_is_latest: true,
@@ -134,6 +136,7 @@ impl ValueComparison {
     pub(super) fn reset(&mut self) {
         self.task = None;
         self.displayed = None;
+        self.displayed_pair = None;
         self.status = Comparison::None;
         self.chart_fields = Rc::default();
         self.copy_override = None;
@@ -263,6 +266,9 @@ impl Explorer {
             .topic()
             .filter(|_| self.value_comparison.enabled)
             .and_then(|topic| reference_message(rows, topic, id));
+        let pair = reference.map(|(reference, selected_is_latest)| {
+            ordered_pair(id, reference.id, selected_is_latest)
+        });
         let target = reference.map(|(reference, selected_is_latest)| {
             if meta.payload_len.max(reference.payload_len) > MAX_INPUT_BYTES {
                 Err(Comparison::TooLarge)
@@ -301,6 +307,7 @@ impl Explorer {
                 let comparison = &mut this.value_comparison;
                 comparison.task = None;
                 comparison.displayed = Some(id);
+                comparison.displayed_pair = pair;
                 comparison.status = ready.status;
                 comparison.selected_is_latest = ready.selected_is_latest;
                 comparison.copy_override = ready.copy_override;
@@ -328,6 +335,18 @@ impl Explorer {
                 cx.notify();
             });
         }));
+    }
+}
+
+fn ordered_pair(
+    selected: MessageId,
+    reference: MessageId,
+    selected_is_latest: bool,
+) -> [MessageId; 2] {
+    if selected_is_latest {
+        [reference, selected]
+    } else {
+        [selected, reference]
     }
 }
 
@@ -597,7 +616,10 @@ fn compare(older: &str, newer: &str, language: &'static str) -> (Comparison, Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{Comparison, Format, VALUE_DIFF_PATH, compare, compare_values, reference_message};
+    use super::{
+        Comparison, Format, VALUE_DIFF_PATH, compare, compare_values, ordered_pair,
+        reference_message,
+    };
     use domain::{ConnectionId, MessageId, MessageMeta, PayloadState, QoS, TopicId};
 
     #[test]
@@ -625,6 +647,11 @@ mod tests {
         assert_eq!(reference(0), Some((rows[2].id, true)));
         assert_eq!(reference(3), Some((rows[0].id, false)));
         assert_eq!(reference(1), None);
+        let pair = |index| {
+            reference(index).map(|(id, is_latest)| ordered_pair(rows[index].id, id, is_latest))
+        };
+        assert_eq!(pair(0), Some([rows[2].id, rows[0].id]));
+        assert_eq!(pair(3), Some([rows[3].id, rows[0].id]));
     }
 
     #[test]

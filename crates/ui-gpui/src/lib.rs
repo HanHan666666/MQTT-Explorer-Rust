@@ -29,7 +29,7 @@ pub use update_ui::{
 mod value_chart;
 mod value_diff;
 mod value_open;
-pub use value_open::ExternalValueOpener;
+pub use value_open::{ExternalDiff, ExternalDiffAction, ExternalDiffTool, ExternalValueOpener};
 
 use app_core::{CoreHandle, Format, Snapshot};
 use connection_ui::TransportChoice;
@@ -381,6 +381,8 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe_global::<ExternalDiff>(|_, cx| cx.notify())
+            .detach();
         cx.observe_global::<UpdateBanner>(|_, cx| cx.notify())
             .detach();
         let (core, error) = match core {

@@ -140,7 +140,12 @@ pub(super) fn card_header(
         )
 }
 
-fn icon_button(id: &'static str, icon: IconName, label: &'static str, cx: &App) -> Button {
+pub(super) fn icon_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    cx: &App,
+) -> Button {
     Button::new(id)
         .ghost()
         .compact()
@@ -571,19 +576,7 @@ impl Explorer {
                     move |menu, _, _| decode_menu(menu, view.clone(), compression, selection)
                 })
             });
-        let message = meta.id;
-        let open_value = icon_button(
-            "value-open-external",
-            IconName::ExternalLink,
-            "Open value in default application",
-            cx,
-        )
-        .w(ui_px(36., cx))
-        .h(ui_px(36., cx))
-        .disabled(self.opening_value || !cx.has_global::<ExternalValueOpener>())
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.open_external_value(message, window, cx);
-        }));
+        let open_value = self.external_value_controls(meta.id, cx);
         let source = self.value_comparison.source;
         let decode_label = match source {
             ValueSource::Decompressed { codec, bytes } => Some(format!(
