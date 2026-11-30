@@ -15,8 +15,8 @@ pub use session_manager::{PublishOutcome, State as ConnectionState};
 pub use worker::{
     ArchiveMetrics, ConnectionSummary, CoreError, CoreHandle, ExportFormat, ExportStats,
     HistoryCursor, HistoryExportStats, HistoryPage, LIST_PREVIEW_BATCH, ListPreviewKey,
-    MAX_CHART_SAMPLE_BYTES, PublishReceipt, QuotaLevel, Snapshot, TOPIC_WINDOW_SIZE, TopicRow,
-    TopicRows, TopicStats,
+    MAX_CHART_SAMPLE_BYTES, PublishReceipt, QuotaLevel, ShutdownProgress, Snapshot,
+    TOPIC_WINDOW_SIZE, TopicRow, TopicRows, TopicStats,
 };
 
 pub use config::{AppSettings, ThemeMode};

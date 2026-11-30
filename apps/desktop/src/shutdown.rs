@@ -1,6 +1,6 @@
 //! Keep the last window alive until the archive has finished writing.
 
-use app_core::{CoreError, CoreHandle};
+use app_core::{CoreError, CoreHandle, ShutdownProgress};
 use gpui_kit::{component::WindowExt, *};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,18 @@ struct Shutdown {
 }
 
 impl Global for Shutdown {}
+
+struct SavingStatus(Option<ShutdownProgress>);
+
+impl Render for SavingStatus {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let text = match self.0 {
+            Some(ShutdownProgress { saved, total }) => format!("Saved {saved} / {total} messages"),
+            None => "Preparing to save…".into(),
+        };
+        div().child(text)
+    }
+}
 
 pub(super) fn install(core: CoreHandle, cx: &mut App) {
     cx.set_global(Shutdown {
@@ -75,18 +87,37 @@ pub(super) fn request_then(
     state.pending = true;
     let core = state.core.clone();
     let handle = window.window_handle();
-    window.open_dialog(cx, |dialog, _, _| {
-        dialog
-            .title("Saving message history…")
-            .child("The application will close when saving is complete.")
-            .centered()
-            .overlay_closable(false)
-            .close_button(false)
-            .keyboard(false)
+    let status = cx.new(|_| SavingStatus(None));
+    window.open_dialog(cx, {
+        let status = status.clone();
+        move |dialog, _, _| {
+            dialog
+                .title("Saving message history…")
+                .child(status.clone())
+                .child("The application will close when saving is complete.")
+                .centered()
+                .overlay_closable(false)
+                .close_button(false)
+                .keyboard(false)
+        }
     });
     cx.spawn(async move |cx| {
         let started = Instant::now();
-        let result = core.shutdown().await;
+        let (progress, mut updates) = tokio::sync::watch::channel(None);
+        let shutdown = core.shutdown_with_progress(progress);
+        tokio::pin!(shutdown);
+        let result = loop {
+            tokio::select! {
+                result = &mut shutdown => break result,
+                Ok(()) = updates.changed() => {
+                    let latest = *updates.borrow_and_update();
+                    cx.update(|cx| status.update(cx, |status, cx| {
+                        status.0 = latest;
+                        cx.notify();
+                    }));
+                }
+            }
+        };
         cx.update(|cx| {
             let saved = result.is_ok();
             if let Err(error) = result {

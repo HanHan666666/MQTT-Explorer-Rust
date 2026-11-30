@@ -1,4 +1,4 @@
-use app_core::{ConnectionState, CoreHandle, PayloadLookup, PublishOutcome};
+use app_core::{ConnectionState, CoreHandle, PayloadLookup, PublishOutcome, ShutdownProgress};
 use bytes::Bytes;
 use domain::{
     ConnectionId, ConnectionProfile, ProtocolVersion, QoS, TopicFilter, TopicName, Transport,
@@ -830,12 +830,14 @@ async fn live_archive_write_refusal_keeps_pending_history_until_retry() {
         assert!(older.next.is_none());
         let ids: Vec<_> = page.messages.into_iter().chain(older.messages).map(|m| m.id).collect();
         // A failed close must leave the same worker alive for a second attempt.
-        let error = core.shutdown().await.unwrap_err();
+        let (progress, updates) = tokio::sync::watch::channel(None);
+        let error = core.shutdown_with_progress(progress).await.unwrap_err();
         assert!(matches!(error, app_core::CoreError::ArchiveWrite {
             sqlite_code: rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER,
             pending: 3,
             ..
         }));
+        assert_eq!(*updates.borrow(), Some(ShutdownProgress { saved: 0, total: 3 }));
         assert!(!error.to_string().contains("test refusal"));
         for (id, seq) in ids.iter().zip([3, 2, 1]) {
             assert!(matches!(core.payload(*id).await.unwrap(), PayloadLookup::Present(b) if b.as_ref() == [seq, 0, 255, seq]));
@@ -845,7 +847,9 @@ async fn live_archive_write_refusal_keeps_pending_history_until_retry() {
             assert_eq!(db.query_row("SELECT count(*) FROM archived_messages", [], |r| r.get::<_, u32>(0)).unwrap(), 1);
             db.execute_batch("DROP TRIGGER refuse_live_write;").unwrap();
         }
-        core.shutdown().await.unwrap();
+        let (progress, updates) = tokio::sync::watch::channel(None);
+        core.shutdown_with_progress(progress).await.unwrap();
+        assert_eq!(*updates.borrow(), Some(ShutdownProgress { saved: 3, total: 3 }));
         broker.await.unwrap();
         let reopened = CoreHandle::open(path.clone()).unwrap();
         assert_eq!(reopened.profiles().await.unwrap().len(), 2);

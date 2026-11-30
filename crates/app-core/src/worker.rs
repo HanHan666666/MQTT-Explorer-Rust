@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use topic_engine::{Limits as TopicLimits, RowOrder, TopicTrie};
 
 pub const MAX_CHART_SAMPLE_BYTES: usize = 4 * 1024;
@@ -311,6 +311,12 @@ pub struct HistoryExportStats {
     pub decode_fallbacks: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShutdownProgress {
+    pub saved: usize,
+    pub total: usize,
+}
+
 type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
 struct ProfileEdit {
     original: Option<ConnectionProfile>,
@@ -459,7 +465,7 @@ enum Request {
     Clear(ConnectionId, Reply<()>),
     ClearAllHistory(Reply<u64>),
     Flush(Reply<()>),
-    Shutdown(Reply<()>),
+    Shutdown(Option<watch::Sender<Option<ShutdownProgress>>>, Reply<()>),
 }
 struct PayloadOwner {
     bytes: Bytes,
@@ -1361,9 +1367,25 @@ impl CoreHandle {
     /// refuses a write, the worker and pending messages remain available for
     /// recovery; callers may correct the storage problem and retry.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
+        self.request_shutdown(None).await
+    }
+
+    /// Reports the pending message count and subsequent committed batches.
+    /// The caller can initialize the channel with `None` until shutdown starts.
+    pub async fn shutdown_with_progress(
+        &self,
+        progress: watch::Sender<Option<ShutdownProgress>>,
+    ) -> Result<(), CoreError> {
+        self.request_shutdown(Some(progress)).await
+    }
+
+    async fn request_shutdown(
+        &self,
+        progress: Option<watch::Sender<Option<ShutdownProgress>>>,
+    ) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
-        self.send(Request::Shutdown(tx))?;
+        self.send(Request::Shutdown(progress, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
 }
@@ -1756,7 +1778,12 @@ impl Worker {
         result.map(|_| true)
     }
     fn flush_all(&mut self) -> Result<(), CoreError> {
-        while self.flush_one(false)? {}
+        self.flush_all_reporting(|_| {})
+    }
+    fn flush_all_reporting(&mut self, mut remaining: impl FnMut(usize)) -> Result<(), CoreError> {
+        while self.flush_one(false)? {
+            remaining(self.hot.unarchived_count());
+        }
         self.degraded = false;
         Ok(())
     }
@@ -2967,7 +2994,7 @@ impl Worker {
                     let result = self.flush_all();
                     let _ = tx.send(result);
                 }
-                Request::Shutdown(tx) => {
+                Request::Shutdown(progress, tx) => {
                     if self.export_slot.available_permits() == 0 {
                         let _ = tx.send(Err(CoreError::Busy));
                         continue;
@@ -2979,7 +3006,17 @@ impl Worker {
                     // accepted or acknowledged. Do not add it to the archive
                     // after taking the final flush boundary.
                     self.generations.clear();
-                    match self.flush_all() {
+                    let total = self.hot.unarchived_count();
+                    let report = |remaining| {
+                        if let Some(progress) = &progress {
+                            let _ = progress.send(Some(ShutdownProgress {
+                                saved: total - remaining,
+                                total,
+                            }));
+                        }
+                    };
+                    report(total);
+                    match self.flush_all_reporting(report) {
                         Ok(()) => return Some((tx, Ok(()))),
                         Err(error) => {
                             // The user still needs the worker to read or export
