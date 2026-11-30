@@ -53,6 +53,12 @@ pub enum CoreError {
     Configuration,
     #[error("storage operation failed or capacity exhausted")]
     Storage,
+    #[error("{reason} (SQLite code {sqlite_code}). Pending messages: {pending}.")]
+    ArchiveWrite {
+        reason: &'static str,
+        sqlite_code: i32,
+        pending: usize,
+    },
     #[error("connection operation failed")]
     Connection,
     #[error("the filter was saved locally, but the broker update failed: {0}")]
@@ -1715,7 +1721,7 @@ impl Worker {
         let result = records.and_then(|records| {
             self.archive
                 .append_batch(&records)
-                .map_err(|_| CoreError::Storage)
+                .map_err(|error| archive_write_error(error, self.hot.unarchived_count()))
         });
         let append_time = append_started.elapsed();
         let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1754,7 +1760,7 @@ impl Worker {
         self.degraded = false;
         Ok(())
     }
-    fn flush_bounded(&mut self) -> Result<(), CoreError> {
+    fn flush_on_drop(&mut self) -> Result<(), CoreError> {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while self.hot.unarchived_count() > 0 {
             if std::time::Instant::now() >= deadline {
@@ -2557,7 +2563,7 @@ impl Worker {
                 for h in self.handles.values() {
                     h.stop();
                 }
-                let _ = self.flush_bounded();
+                let _ = self.flush_on_drop();
                 return None;
             };
             match request {
@@ -2973,7 +2979,7 @@ impl Worker {
                     // accepted or acknowledged. Do not add it to the archive
                     // after taking the final flush boundary.
                     self.generations.clear();
-                    match self.flush_bounded() {
+                    match self.flush_all() {
                         Ok(()) => return Some((tx, Ok(()))),
                         Err(error) => {
                             // The user still needs the worker to read or export
@@ -2984,6 +2990,32 @@ impl Worker {
                 }
             }
         }
+    }
+}
+
+fn archive_write_error(error: archive_sqlite::repository::Error, pending: usize) -> CoreError {
+    use archive_sqlite::repository::Error;
+    use rusqlite::{Error as SqliteError, ErrorCode};
+
+    let Error::Sqlite(SqliteError::SqliteFailure(error, _)) = error else {
+        return CoreError::Storage;
+    };
+    let reason = match error.code {
+        ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => {
+            "The history database is busy or locked"
+        }
+        ErrorCode::DiskFull => "The disk or database is full",
+        ErrorCode::ReadOnly | ErrorCode::PermissionDenied => "The history database is not writable",
+        ErrorCode::SystemIoFailure => "The history database reported an I/O error",
+        ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => {
+            "SQLite could not read the history database format"
+        }
+        _ => "SQLite refused to save message history",
+    };
+    CoreError::ArchiveWrite {
+        reason,
+        sqlite_code: error.extended_code,
+        pending,
     }
 }
 

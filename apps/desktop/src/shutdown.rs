@@ -2,6 +2,7 @@
 
 use app_core::{CoreError, CoreHandle};
 use gpui_kit::{component::WindowExt, *};
+use std::time::{Duration, Instant};
 
 struct Shutdown {
     core: CoreHandle,
@@ -84,21 +85,20 @@ pub(super) fn request_then(
             .keyboard(false)
     });
     cx.spawn(async move |cx| {
+        let started = Instant::now();
         let result = core.shutdown().await;
         cx.update(|cx| {
             let saved = result.is_ok();
             if let Err(error) = result {
                 cx.global_mut::<Shutdown>().pending = false;
+                let description = shutdown_failure(&error, started.elapsed());
                 let _ = handle.update(cx, |_, window, cx| {
                     window.close_dialog(cx);
                     window.open_alert_dialog(cx, move |alert, _, _| {
                         alert
                             .centered()
                             .title("Could not close the application")
-                            .description(match error {
-                                CoreError::Busy => "Wait for active work, including any exports, to finish. Then try closing again.",
-                                _ => "The history archive did not finish saving. Check available disk space and whether the data folder is writable, then try closing again. The application is still open so you can retry.",
-                            })
+                            .description(description.clone())
                     });
                 });
             } else {
@@ -108,4 +108,36 @@ pub(super) fn request_then(
         });
     })
     .detach();
+}
+
+fn shutdown_failure(error: &CoreError, elapsed: Duration) -> SharedString {
+    match error {
+        CoreError::Busy => "Wait for active work, including any exports, to finish. Then try closing again.".into(),
+        CoreError::ArchiveWrite { .. } => format!(
+            "{error} Close attempt took {:.1} s. The application is still open. After resolving the problem, try closing again.",
+            elapsed.as_secs_f64()
+        ).into(),
+        _ => "The history archive did not finish saving. The application is still open so you can retry.".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shutdown_failure;
+    use app_core::CoreError;
+    use std::time::Duration;
+
+    #[test]
+    fn archive_write_alert_preserves_the_reason_and_pending_count() {
+        let error = CoreError::ArchiveWrite {
+            reason: "The history database is busy or locked",
+            sqlite_code: 5,
+            pending: 42,
+        };
+        let message = shutdown_failure(&error, Duration::from_millis(5200));
+        assert!(message.contains("busy or locked (SQLite code 5)"));
+        assert!(message.contains("Pending messages: 42"));
+        assert!(message.contains("5.2 s"));
+        assert!(message.contains("The application is still open"));
+    }
 }

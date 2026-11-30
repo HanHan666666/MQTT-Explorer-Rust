@@ -102,6 +102,8 @@ Choose **Settings → Clear all history** to start with an empty local message h
 
 ## Application menus
 
+Closing the last window or choosing **Quit** stops reception and keeps the saving dialog open until the pending history is saved. If SQLite rejects a write, the application stays open and the dialog shows the reason, SQLite code, pending message count and elapsed time. Resolve the storage problem and try closing again, or use **Retry archive** in Stats. Do not force quit while messages are still pending.
+
 The menu bar provides **Application** (About Application, Dev Tools and Quit), **Edit** (Undo, Redo, Cut, Copy, Paste and Select All) and **View** (Default size, Increase size and Reduce size). View zoom changes in 10% steps from 50% to 200%; use Ctrl+0, Ctrl+Plus or Ctrl+Minus, or Command equivalents on macOS. On Windows and Linux, F10 opens the menu bar and Alt+A, Alt+E and Alt+V open the respective menus. Arrow keys, Enter and Escape navigate and close menus. Dev Tools displays native GPUI and service diagnostics; it is not Electron's browser developer tools.
 
 **History → Export JSONL** writes one message per line. Readable UTF-8 appears directly in `payload`. Quotes, tabs and line breaks use standard JSON escapes. Binary data appears in `payload_base64`. Each row includes `payload_encoding` so scripts can distinguish the two. **Export CSV** stores payload bytes as Base64, including the expanded bytes of successfully decoded messages.

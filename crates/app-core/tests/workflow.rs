@@ -830,7 +830,13 @@ async fn live_archive_write_refusal_keeps_pending_history_until_retry() {
         assert!(older.next.is_none());
         let ids: Vec<_> = page.messages.into_iter().chain(older.messages).map(|m| m.id).collect();
         // A failed close must leave the same worker alive for a second attempt.
-        assert!(matches!(core.shutdown().await, Err(app_core::CoreError::Storage)));
+        let error = core.shutdown().await.unwrap_err();
+        assert!(matches!(error, app_core::CoreError::ArchiveWrite {
+            sqlite_code: rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER,
+            pending: 3,
+            ..
+        }));
+        assert!(!error.to_string().contains("test refusal"));
         for (id, seq) in ids.iter().zip([3, 2, 1]) {
             assert!(matches!(core.payload(*id).await.unwrap(), PayloadLookup::Present(b) if b.as_ref() == [seq, 0, 255, seq]));
         }
