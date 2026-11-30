@@ -147,7 +147,7 @@ def run(args):
     log = directory / "core.jsonl"
     with log.open("w", encoding="utf-8") as stdout, (directory / "core.stderr").open("w", encoding="utf-8") as stderr:
         command = [str(args.probe.resolve()), str(path), str(args.port), str(args.seconds),
-                   str(args.archive_mib), str(args.hot_mib), str(args.qos)]
+                   str(args.hot_mib), str(args.qos)]
         with subprocess.Popen(command, stdout=stdout, stderr=stderr) as core:
             try:
                 deadline = time.monotonic() + 15
@@ -176,7 +176,7 @@ def run(args):
     # alone only proves that the core can clear its backlog eventually.
     peak_pending = max(sample["received"] - sample["archived"] for sample in history if "received" in sample)
     result = {"probe_exit": code, "publisher": traffic, "payload_bytes": args.payload_bytes, "qos": args.qos,
-              "hot_mib": args.hot_mib, "archive_mib": args.archive_mib, "last_during_send": before_drain,
+              "hot_mib": args.hot_mib, "last_during_send": before_drain,
               "before_explicit_flush": final, "after_flush": history[-1], "peak_pending": peak_pending,
               "reopened_archive": files, "archive_file_bytes": os.path.getsize(path / "history.sqlite")}
     if sys.platform.startswith("linux"):
@@ -198,7 +198,6 @@ if __name__ == "__main__":
     parser.add_argument("--rate", type=int, default=8000, choices=range(500, 8001, 500), metavar="500..8000 (steps of 500)")
     parser.add_argument("--seconds", type=int, default=180, choices=range(1, 901), metavar="1..900")
     parser.add_argument("--payload-bytes", type=int, default=64, choices=range(8, 513), metavar="8..512")
-    parser.add_argument("--archive-mib", type=int, default=4096)
     parser.add_argument("--hot-mib", type=int, default=1)
     parser.add_argument("--qos", type=int, default=0, choices=(0, 1))
     run(parser.parse_args())

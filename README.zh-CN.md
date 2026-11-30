@@ -52,7 +52,7 @@
 
 - **原生复刻经典体验，告别 Electron 开销：** 使用 GPU 加速的 `gpui-kit` 桌面框架还原 MQTT Explorer 标志性的 64 px 顶部工具栏、可拖拽 60/40 分栏、20 px 高密度虚拟主题树行、居中连接配置弹窗、300 px 持久设置抽屉，以及可折叠的 `Topic` / `Value` / `Publish` / `Stats` 堆叠面板。
 - **异步与计算彻底脱离 UI 线程：** 网络收发（`tokio`）、主题前缀树索引、SQLite WAL 批量归档（`rusqlite`）与大负载解码解压均在后台工作线程执行，高频消息冲击下不卡顿界面输入与滚动。
-- **严格的有界内存与磁盘预算：** 支持可配置热缓存上限（默认 256 MiB；在 `<= 2 GiB` 内存的 Linux 环境中自动启用 Compact 模式，热缓存收敛至 16 MiB）、默认 2 GiB 软磁盘配额，以及 500 行窗口化的虚拟列表加载。其中 Linux 小内存模式专为树莓派等低内存设备优化，但由于作者没有树莓派设备，尚未在真机上实际运行过，欢迎社区开发者帮忙测试。
+- **有界运行内存：** 支持可配置热缓存上限（默认 256 MiB；在 `<= 2 GiB` 内存的 Linux 环境中自动启用 Compact 模式，热缓存收敛至 16 MiB），以及 500 行窗口化的虚拟列表加载。应用不限制本地历史归档大小，归档会随消息接收增长。其中 Linux 小内存模式专为树莓派等低内存设备优化，但由于作者没有树莓派设备，尚未在真机上实际运行过，欢迎社区开发者帮忙测试。
 - **内存安全与清晰分层：** 采用安全 Rust 实现，将纯领域模型、MQTT 协议适配、会话调度、存储引擎与 GPUI 视图严格解耦。
 
 ---
@@ -108,7 +108,7 @@
 | `crates/mqtt-adapter` | 统一适配 MQTT 3.1.1（`rumqttc-v4-next`）与 MQTT 5.0（`rumqttc-next`）、TLS、WebSocket、代理与遗嘱配置 |
 | `crates/topic-engine` | 有界主题前缀树、段字符串驻留（Interner）、MQTT 通配符匹配（`+`、`#`、`$SYS`）及可见行索引 |
 | `crates/message-store` | 内存热数据缓存、字节与元数据预算控制、待归档队列追踪与淘汰机制 |
-| `crates/archive-sqlite` | SQLite WAL + BLOB 批量写入引擎、Schema v2 主题聚合计数、分页历史查询与配额裁剪 |
+| `crates/archive-sqlite` | SQLite WAL + BLOB 批量写入引擎、Schema v2 主题聚合计数与分页历史查询 |
 | `crates/decoder` | 有界工作池解码器（`UTF-8`、基于 `serde-transcode` 的流式 `JSON`、`Hex`、`Base64`）及解压（`Gzip`、`Zstd`、`LZ4`） |
 | `crates/domain` | 纯协议无关领域类型、ID、QoS、MQTT 5 属性与错误定义（不依赖 GPUI 或任何 I/O） |
 
@@ -154,7 +154,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 - **Windows 控制台模式：** 默认 Windows Release 构建以 GUI 子系统启动，不弹出终端窗口；开发构建保留控制台，排查 Release 问题可使用 `cargo run --locked -p mqtt-explorer-rust --release --features console`。本地打包便携 ZIP 请参考 [Windows 打包说明](packaging/windows/README.md)。
 - **Windows 应用图标：** 构建会嵌入仓库里的 `apps/desktop/resources/app.ico`；发布流程会逐字节核对安装器和便携版的图标资源。
 - **本地可控 MQTT 测试环境：** 可使用 [本地测试夹具说明](scripts/mqtt-fixture/README.md) 启动仅绑定回环地址的 Mosquitto 容器（含 TCP、双向 TLS、WebSocket、WSS 与 HTTP `CONNECT` 代理）；生成的测试密钥请勿提交至版本库。
-- **存储与隐私说明：** 本地消息历史、遗嘱文本、配置元数据及导出文件以明文落盘；连接密码托管于系统凭据库（跨平台钥匙串行为仍需完整平台实测）。归档配额为物理文件大小的软目标，热缓存预算也不等同于进程总 RSS 上限。详见 [应用核心说明](docs/core/app-core.md) 与 [配置说明](docs/core/config.md)。
+- **存储与隐私说明：** 本地消息历史、遗嘱文本、配置元数据及导出文件以明文落盘；连接密码托管于系统凭据库（跨平台钥匙串行为仍需完整平台实测）。可在 Stats 查看归档占用，按需在设置中清理历史。热缓存预算不等同于进程总 RSS 上限。详见 [应用核心说明](docs/core/app-core.md) 与 [配置说明](docs/core/config.md)。
 
 ---
 

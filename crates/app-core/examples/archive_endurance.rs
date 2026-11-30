@@ -12,27 +12,24 @@ use std::{
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.len() != 6 {
-        return Err("usage: archive_endurance <new-directory> <port> <seconds:1..900> <archive-MiB:512..8192> <hot-MiB:1..256> <qos:0|1>".into());
+    if args.len() != 5 {
+        return Err("usage: archive_endurance <new-directory> <port> <seconds:1..900> <hot-MiB:1..256> <qos:0|1>".into());
     }
     let path = PathBuf::from(&args[0]);
     let port = args[1].parse()?;
     let seconds: u64 = args[2].parse()?;
-    let quota: u64 = args[3].parse()?;
-    let hot: u64 = args[4].parse()?;
-    let qos = match args[5].as_str() {
+    let hot: u64 = args[3].parse()?;
+    let qos = match args[4].as_str() {
         "0" => QoS::AtMostOnce,
         "1" => QoS::AtLeastOnce,
         _ => return Err("QoS must be 0 or 1".into()),
     };
-    if !(1..=900).contains(&seconds) || !(512..=8192).contains(&quota) || !(1..=256).contains(&hot)
-    {
-        return Err("duration or storage budget outside probe limits".into());
+    if !(1..=900).contains(&seconds) || !(1..=256).contains(&hot) {
+        return Err("duration or hot budget outside probe limits".into());
     }
     std::fs::create_dir(&path)?;
     let core = CoreHandle::open(path.clone())?;
     let settings = app_core::AppSettings {
-        archive_bytes: quota * 1024 * 1024,
         hot_bytes: hot * 1024 * 1024,
         max_payload_bytes: hot.min(16) * 1024 * 1024,
         ..Default::default()

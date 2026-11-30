@@ -328,14 +328,10 @@ impl Explorer {
                                 .child(
                                     text_menu::input(&self.fields.hot_limit, |input| input.aria_label("Hot budget bytes")),
                                 )
-                                .child(div().text_sm().child("Archive quota (bytes)"))
-                                .child(
-                                    text_menu::input(&self.fields.archive_limit, |input| input.aria_label("Archive quota bytes")),
-                                )
                                 .child(
                                     Button::new("save-storage-settings")
                                         .disabled(self.preferences_pending)
-                                        .label("Save storage limits")
+                                        .label("Save hot payload budget")
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.save_settings(cx)),
                                         ),

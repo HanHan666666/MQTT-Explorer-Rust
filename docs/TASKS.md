@@ -101,19 +101,19 @@ Gate: automated tests connect, exchange messages and recover without UI.
 - [ ] Implement MessageMeta, PayloadState, hot store and global memory budget.
 - [ ] Implement archive queue bounded by count and bytes, SQLite schema/migrations and single batched writer.
 - [ ] Release hot bytes only after archive commit and implement cold paged reads.
-- [ ] Implement quota, retention, disk failure handling, retry and visible status.
+- [ ] Complete disk failure handling, retry and visible status.
 - [ ] Test storage pressure, lossless round trips, crash recovery and failure cases.
 
 Completed subtasks:
 
 - [x] Implement bounded hot storage, a SQLite archive, post-commit release, cold reads and history paging through the application core.
-- [x] Exercise archive round trips, quota eviction and visible storage degradation in tests.
+- [x] Exercise archive round trips, shutdown with an archive larger than the former quota, and visible storage degradation in tests.
 - [x] Verify failed-batch rollback after reopen, future-schema preservation, and deletion of one profile's committed archive without affecting another profile.
 - [x] Check six local databases after the 2026-11-16 host power loss: integrity checks returned `ok` and foreign-key checks reported no errors. This observation does not replace systematic crash recovery tests.
 
-Physical DB/WAL quota is a soft target and can be exceeded transiently; exhaustive fault, recovery and sustained-load tests remain open. See [validation](VALIDATION.md).
+Archive size is diagnostic only; exhaustive fault, recovery and sustained-load tests remain open. See [validation](VALIDATION.md).
 
-Gate: old messages archive and reload intact under memory pressure; memory and disk do not grow without bound.
+Gate: old messages archive and reload intact under memory pressure; in-memory resources remain bounded and archive disk usage is visible.
 
 ## Phase 5 — Decoder and application core
 
@@ -174,7 +174,7 @@ Gate: input, scrolling, switching and history remain usable during high-frequenc
 ## Phase 7 — Stability and release
 
 - [ ] Run a 24-hour endurance test and investigate memory growth and resource leaks.
-- [ ] Stress SQLite quota, WAL and checkpoint behavior.
+- [ ] Stress SQLite WAL and checkpoint behavior under disk pressure.
 - [ ] Test packaging and upgrades on all three platforms.
 - [ ] Review licenses and third-party dependencies.
 - [ ] Write release notes, user documentation and diagnostic guidance.

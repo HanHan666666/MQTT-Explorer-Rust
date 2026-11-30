@@ -149,6 +149,7 @@ fn default_show_activity() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub hot_bytes: u64,
+    /// Legacy preference kept for older builds sharing the settings format. Not enforced.
     pub archive_bytes: u64,
     pub max_payload_bytes: u64,
     pub metadata_count: u64,
@@ -247,9 +248,6 @@ impl AppSettings {
             return Err(ConfigError::Settings(
                 "hot budget must cover one maximum payload",
             ));
-        }
-        if self.archive_bytes == 0 || self.archive_bytes > i64::MAX as u64 {
-            return Err(ConfigError::Settings("archive budget out of range"));
         }
         if self.metadata_count == 0 || self.metadata_count > 1_000_000 {
             return Err(ConfigError::Settings("metadata count out of range"));

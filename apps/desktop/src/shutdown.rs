@@ -97,7 +97,7 @@ pub(super) fn request_then(
                             .title("Could not close the application")
                             .description(match error {
                                 CoreError::Busy => "Wait for active work, including any exports, to finish. Then try closing again.",
-                                _ => "Pending messages could not be saved. Check archive storage under Settings, then try closing again.",
+                                _ => "The history archive did not finish saving. Check available disk space and whether the data folder is writable, then try closing again. The application is still open so you can retry.",
                             })
                     });
                 });

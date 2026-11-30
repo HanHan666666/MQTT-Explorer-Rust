@@ -1,7 +1,7 @@
 //! Topic statistics and workspace diagnostics.
 
 use super::*;
-use app_core::{ConnectionSummary, QuotaLevel, TopicStats};
+use app_core::{ConnectionSummary, TopicStats};
 use gpui_kit::component::{Icon, tooltip::Tooltip};
 use sidebar_ui::{card, card_header};
 
@@ -42,26 +42,11 @@ impl Explorer {
                         .child(topic)
                         .child(self.diagnostics_toggle(cx))
                         .when_some(self.snapshot.as_ref(), |body, snapshot| {
-                            let theme = cx.theme();
-                            let (quota_message, quota_color) = match snapshot.quota_level {
-                                QuotaLevel::Normal => (None, theme.foreground),
-                                QuotaLevel::Warning => (
-                                    Some("Archive usage has reached 80% of its limit."),
-                                    theme.warning,
-                                ),
-                                QuotaLevel::Critical => (
-                                    Some("Archive usage has reached 95% of its limit."),
-                                    theme.danger,
-                                ),
-                            };
-                            body.when_some(quota_message, |body, message| {
-                                body.child(storage_warning("stats-quota", message, quota_color, cx))
-                            })
-                            .when(snapshot.degraded, |body| {
+                            body.when(snapshot.degraded, |body| {
                                 body.child(storage_warning(
                                     "stats-storage-degraded",
                                     "Archive writes are degraded. Check storage, then retry.",
-                                    theme.danger,
+                                    cx.theme().danger,
                                     cx,
                                 ))
                                 .child(
@@ -261,9 +246,16 @@ fn storage_section(snapshot: &Snapshot, cx: &App) -> Stateful<Div> {
         .child(hint("Shared by all profiles in this workspace.", cx))
         .children(
             [
-                Metric::bytes("Payload cache in RAM", snapshot.hot_bytes as u64, "Current hot payload bytes, not total application memory."),
-                Metric::bytes("Archive on disk", snapshot.archive_bytes, "Disk space used by the history database and its SQLite sidecar files."),
-                Metric::count("Old messages pruned", snapshot.evicted_messages, "Archive rows removed to stay within the storage quota since startup. Not incoming drops."),
+                Metric::bytes(
+                    "Payload cache in RAM",
+                    snapshot.hot_bytes as u64,
+                    "Current hot payload bytes, not total application memory.",
+                ),
+                Metric::bytes(
+                    "Archive on disk",
+                    snapshot.archive_bytes,
+                    "Disk space used by the history database and its SQLite sidecar files.",
+                ),
             ]
             .map(|row| row.render(cx)),
         )

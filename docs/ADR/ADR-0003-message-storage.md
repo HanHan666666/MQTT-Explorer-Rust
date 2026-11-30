@@ -4,7 +4,7 @@ Status: **Proposed**
 
 ## Context
 
-Complete payloads and large histories must remain available under bounded memory and disk use, including storage failures.
+Complete payloads and large histories must remain available under bounded memory use, including storage failures. An application-imposed disk quota could prune history and still reject a pending write, preventing normal shutdown.
 
 ## Options
 
@@ -12,7 +12,7 @@ Memory-only history, a custom append-only segment store with SQLite metadata, or
 
 ## Proposed decision
 
-Use bounded hot memory and SQLite WAL+BLOB cold archive, with a dedicated batched writer and limited readers. Release original bytes only after commit; retain visible failure and backpressure states.
+Use bounded hot memory and SQLite WAL+BLOB cold archive, with a dedicated batched writer and limited readers. Report archive disk usage without enforcing a quota. Retain history unless the user explicitly clears it or deletes its profile. Release original bytes only after commit; retain visible failure and backpressure states.
 
 ## Validation
 

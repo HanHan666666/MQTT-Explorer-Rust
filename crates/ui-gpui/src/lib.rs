@@ -215,7 +215,6 @@ struct Fields {
     proxy_port: Entity<InputState>,
     expiry: Entity<InputState>,
     hot_limit: Entity<InputState>,
-    archive_limit: Entity<InputState>,
 }
 impl Fields {
     fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
@@ -261,7 +260,6 @@ impl Fields {
                 InputState::new(window, cx).placeholder("Session expiry seconds (optional)")
             }),
             hot_limit: cx.new(|cx| InputState::new(window, cx)),
-            archive_limit: cx.new(|cx| InputState::new(window, cx)),
         }
     }
 }
@@ -505,7 +503,6 @@ impl Explorer {
             &fields.proxy_port,
             &fields.expiry,
             &fields.hot_limit,
-            &fields.archive_limit,
             &subscription_search,
         ] {
             subscriptions.push(cx.subscribe(state, |this, state, event, cx| {
@@ -740,24 +737,12 @@ impl Explorer {
             let first = self.settings.is_none();
             if self.settings_open
                 && let Some(old) = &self.settings
+                && old.hot_bytes != snapshot.preferences.hot_bytes
             {
-                for (field, before, after) in [
-                    (
-                        &self.fields.hot_limit,
-                        old.hot_bytes,
-                        snapshot.preferences.hot_bytes,
-                    ),
-                    (
-                        &self.fields.archive_limit,
-                        old.archive_bytes,
-                        snapshot.preferences.archive_bytes,
-                    ),
-                ] {
-                    if before != after {
-                        field.update(cx, |s, cx| s.set_value(after.to_string(), window, cx));
-                        self.notice = "Storage limits were updated in another window".into();
-                    }
-                }
+                self.fields.hot_limit.update(cx, |s, cx| {
+                    s.set_value(snapshot.preferences.hot_bytes.to_string(), window, cx)
+                });
+                self.notice = "The hot payload budget was updated in another window".into();
             }
             self.accept_preferences((*snapshot.preferences).clone(), cx);
             if first {
@@ -1650,9 +1635,6 @@ impl Explorer {
             self.fields.hot_limit.update(cx, |s, cx| {
                 s.set_value(settings.hot_bytes.to_string(), window, cx)
             });
-            self.fields.archive_limit.update(cx, |s, cx| {
-                s.set_value(settings.archive_bytes.to_string(), window, cx)
-            });
         }
         cx.notify();
     }
@@ -1782,16 +1764,12 @@ impl Explorer {
         let Some(mut settings) = self.settings.clone() else {
             return;
         };
-        let (Ok(hot), Ok(archive)) = (
-            self.fields.hot_limit.read(cx).value().parse::<u64>(),
-            self.fields.archive_limit.read(cx).value().parse::<u64>(),
-        ) else {
-            self.error = Some("Enter byte limits as whole numbers".into());
+        let Ok(hot) = self.fields.hot_limit.read(cx).value().parse::<u64>() else {
+            self.error = Some("Enter the hot payload budget as a whole number of bytes".into());
             cx.notify();
             return;
         };
         settings.hot_bytes = hot;
-        settings.archive_bytes = archive;
         if let Err(error) = settings.validate() {
             self.error = Some(error.to_string());
             cx.notify();

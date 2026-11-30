@@ -264,7 +264,9 @@ pub struct Snapshot {
     pub hot_bytes: usize,
     pub archive_bytes: u64,
     pub archive_metrics: ArchiveMetrics,
+    /// Legacy diagnostic; the application no longer enforces an archive quota.
     pub quota_level: QuotaLevel,
+    /// Legacy diagnostic; the application no longer prunes history automatically.
     pub evicted_messages: u64,
     pub degraded: bool,
 }
@@ -1419,7 +1421,6 @@ struct Worker {
     runtime: tokio::runtime::Runtime,
     degraded: bool,
     export_slot: Arc<Semaphore>,
-    evicted_messages: u64,
     archive_metrics: ArchiveMetrics,
     received: HashMap<ConnectionId, (u64, u64)>,
     tree_revisions: HashMap<ConnectionId, u64>,
@@ -1515,16 +1516,6 @@ impl Worker {
         self.pending_hydration.remove(&id);
         Ok(())
     }
-    fn rehydrate_loaded_aggregates(&mut self) -> Result<(), CoreError> {
-        // Retention has already committed and may have removed cached messages.
-        self.topic_previews = TopicPreviews::default();
-        let ids: Vec<_> = self.tries.keys().copied().collect();
-        self.pending_hydration.extend(ids.iter().copied());
-        for id in ids {
-            self.hydrate_aggregates(id)?;
-        }
-        Ok(())
-    }
     fn apply_tree_settings(&mut self, previous: &AppSettings) {
         let expand_changed = previous.auto_expand_limit != self.settings.auto_expand_limit;
         if !expand_changed && previous.topic_order == self.settings.topic_order {
@@ -1602,7 +1593,6 @@ impl Worker {
             runtime,
             degraded: false,
             export_slot,
-            evicted_messages: 0,
             archive_metrics: ArchiveMetrics::default(),
             received: HashMap::new(),
             tree_revisions: HashMap::new(),
@@ -1713,52 +1703,13 @@ impl Worker {
                 })
             })
             .collect();
-        let mut append_time = Duration::ZERO;
-        let result = records.and_then(|r| {
-            let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
-            let batch_bytes = r
-                .iter()
-                .try_fold(0u64, |n, v| n.checked_add(v.payload.len() as u64))
-                .ok_or(CoreError::Storage)?;
-            if sizes.total().saturating_add(batch_bytes) > self.settings.archive_bytes {
-                if self.export_slot.available_permits() == 0 {
-                    return Err(CoreError::Storage);
-                }
-                let stats = self
-                    .archive
-                    .prune(archive_sqlite::repository::RetentionPolicy {
-                        max_logical_bytes: Some(
-                            self.settings
-                                .archive_bytes
-                                .saturating_sub(batch_bytes)
-                                .saturating_mul(3)
-                                / 4,
-                        ),
-                        max_messages: None,
-                        before: None,
-                        max_tombstones: 10_000,
-                    })
-                    .map_err(|_| CoreError::Storage)?;
-                self.evicted_messages = self.evicted_messages.saturating_add(stats.messages);
-                if stats.messages > 0 {
-                    self.rehydrate_loaded_aggregates()?;
-                }
-                let sizes = self
-                    .archive
-                    .reclaim_after_prune(self.settings.archive_bytes.saturating_sub(batch_bytes))
-                    .map_err(|_| CoreError::Storage)?;
-                if sizes.total().saturating_add(batch_bytes) > self.settings.archive_bytes {
-                    return Err(CoreError::Storage);
-                }
-            }
-            let append_started = Instant::now();
-            let result = self
-                .archive
-                .append_batch(&r)
-                .map_err(|_| CoreError::Storage);
-            append_time = append_started.elapsed();
-            result
+        let append_started = Instant::now();
+        let result = records.and_then(|records| {
+            self.archive
+                .append_batch(&records)
+                .map_err(|_| CoreError::Storage)
         });
+        let append_time = append_started.elapsed();
         let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.archive_metrics.batches = self.archive_metrics.batches.saturating_add(1);
         self.archive_metrics.total_micros =
@@ -1772,21 +1723,13 @@ impl Worker {
             self.hot
                 .commit_archive(batch.token, &ids)
                 .map_err(|_| CoreError::Storage)?;
-            // Commit is final. Any subsequent maintenance failure must never
-            // return this batch to Hot and retry its already committed IDs.
-            let quota = self.enforce_quota();
             if topic_timing_enabled() {
                 eprintln!(
-                    "topic-perf flush records={} append_us={} other_us={} quota_ok={}",
+                    "topic-perf flush records={} append_us={} other_us={}",
                     ids.len(),
                     append_time.as_micros(),
-                    started.elapsed().saturating_sub(append_time).as_micros(),
-                    quota.is_ok()
+                    started.elapsed().saturating_sub(append_time).as_micros()
                 );
-            }
-            if quota.is_err() {
-                self.degraded = true;
-                return Err(CoreError::Storage);
             }
         } else {
             self.archive_metrics.failed_batches =
@@ -1797,45 +1740,6 @@ impl Worker {
             self.degraded = true;
         }
         result.map(|_| true)
-    }
-    fn enforce_quota(&mut self) -> Result<(), CoreError> {
-        let sizes = self.archive.file_sizes().map_err(|_| CoreError::Storage)?;
-        let physical = sizes.total();
-        if physical <= self.settings.archive_bytes {
-            return Ok(());
-        }
-        if self.export_slot.available_permits() == 0 {
-            return Err(CoreError::Storage);
-        }
-        let logical = self
-            .archive
-            .logical_bytes()
-            .map_err(|_| CoreError::Storage)?;
-        let target = logical
-            .saturating_sub(physical - self.settings.archive_bytes)
-            .saturating_mul(3)
-            / 4;
-        let pruned = self
-            .archive
-            .prune(archive_sqlite::repository::RetentionPolicy {
-                max_logical_bytes: Some(target),
-                max_messages: None,
-                before: None,
-                max_tombstones: 10_000,
-            })
-            .map_err(|_| CoreError::Storage)?;
-        self.evicted_messages = self.evicted_messages.saturating_add(pruned.messages);
-        if pruned.messages > 0 {
-            self.rehydrate_loaded_aggregates()?;
-        }
-        let sizes = self
-            .archive
-            .reclaim_after_prune(self.settings.archive_bytes)
-            .map_err(|_| CoreError::Storage)?;
-        if sizes.total() > self.settings.archive_bytes {
-            return Err(CoreError::Storage);
-        }
-        Ok(())
     }
     fn flush_all(&mut self) -> Result<(), CoreError> {
         while self.flush_one(false)? {}
@@ -1994,12 +1898,11 @@ impl Worker {
         if topic_timing_enabled() {
             for connection in &connections {
                 eprintln!(
-                    "topic-perf live received={} dropped={} rejected={} pending={} evicted={}",
+                    "topic-perf live received={} dropped={} rejected={} pending={}",
                     connection.received_messages,
                     connection.qos0_dropped,
                     connection.unacknowledged_rejected,
-                    self.hot.unarchived_count(),
-                    self.evicted_messages
+                    self.hot.unarchived_count()
                 );
             }
         }
@@ -2059,18 +1962,8 @@ impl Worker {
             hot_bytes: self.hot.hot_bytes(),
             archive_metrics: self.archive_metrics,
             archive_bytes,
-            quota_level: if archive_bytes.saturating_mul(100)
-                >= self.settings.archive_bytes.saturating_mul(95)
-            {
-                QuotaLevel::Critical
-            } else if archive_bytes.saturating_mul(100)
-                >= self.settings.archive_bytes.saturating_mul(80)
-            {
-                QuotaLevel::Warning
-            } else {
-                QuotaLevel::Normal
-            },
-            evicted_messages: self.evicted_messages,
+            quota_level: QuotaLevel::Normal,
+            evicted_messages: 0,
             degraded: self.degraded,
         })
     }
@@ -2721,7 +2614,6 @@ impl Worker {
                         // Visual preferences update while the existing broker
                         // sessions and hot-store contents continue untouched.
                         if s.hot_bytes == self.settings.hot_bytes
-                            && s.archive_bytes == self.settings.archive_bytes
                             && s.max_payload_bytes == self.settings.max_payload_bytes
                             && s.metadata_count == self.settings.metadata_count
                             && s.read_cache_bytes == self.settings.read_cache_bytes
@@ -2744,14 +2636,7 @@ impl Worker {
                         for id in ids {
                             let _ = self.runtime.block_on(self.sessions.stop(id));
                         }
-                        // A quota increase must be available to the recovery flush.
-                        // Otherwise a full old quota prevents saving the very
-                        // setting that would let pending payloads become durable.
-                        let previous_quota = self.settings.archive_bytes;
-                        self.settings.archive_bytes = previous_quota.max(s.archive_bytes);
-                        let flushed = self.flush_all();
-                        self.settings.archive_bytes = previous_quota;
-                        flushed?;
+                        self.flush_all()?;
                         self.config
                             .set_settings(&s)
                             .map_err(|_| CoreError::Configuration)?;

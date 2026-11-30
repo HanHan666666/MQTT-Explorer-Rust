@@ -168,7 +168,6 @@ async fn run() -> Result<()> {
     core.set_settings(AppSettings {
         hot_bytes,
         max_payload_bytes: payload_bytes,
-        archive_bytes: 256 * 1024 * 1024,
         metadata_count: 100_000,
         read_cache_bytes: payload_bytes,
         ..Default::default()
@@ -248,7 +247,7 @@ async fn run() -> Result<()> {
             "received_per_send_second": send_seconds.map(|seconds| received as f64 / seconds),
             "flush_seconds": flush_seconds, "flush_ok": flush_result.is_ok(), "flush_error": flush_result.err().map(|e| e.to_string()),
             "samples": samples, "before_flush": before_flush, "after_flush": after_flush,
-            "data_directory": dir, "notes": ["RSS is process-wide and includes fixture; null when unavailable", "queue high-water includes reserved slots; in-flight bytes include queued and processing envelopes and bounded properties", "archive timings cover record preparation through append including pre-append quota maintenance, but exclude post-append quota enforcement", "archive_bytes is DB + WAL + SHM snapshot", "QoS 0 sent minus received is not necessarily identical to the reported drop counter"]
+            "data_directory": dir, "notes": ["RSS is process-wide and includes fixture; null when unavailable", "queue high-water includes reserved slots; in-flight bytes include queued and processing envelopes and bounded properties", "archive timings cover record preparation through append", "archive_bytes is DB + WAL + SHM snapshot", "QoS 0 sent minus received is not necessarily identical to the reported drop counter"]
         }))?
     );
     Ok(())

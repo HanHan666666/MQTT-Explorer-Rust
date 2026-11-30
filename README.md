@@ -52,7 +52,7 @@ Captured directly from the running native desktop application using sample telem
 
 - **Faithful UX without Electron:** Recreates MQTT Explorer's 64 px toolbar, 60/40 resizable topic-tree/detail split, 20 px virtualized tree rows, centered connection dialog, persistent 300 px Settings drawer, and stacked `Topic` / `Value` / `Publish` / `Stats` panels in native GPU-accelerated GPUI.
 - **Off-UI-thread architecture:** Networking (`tokio`), topic indexing, SQLite WAL archiving (`rusqlite`), and payload decoding/decompression run on dedicated background workers so high-frequency bursts do not block UI input.
-- **Bounded memory & disk budgets:** Configurable hot payload cache (256 MiB default, or 16 MiB in Linux Compact mode on `<= 2 GiB` systems), 2 GiB soft SQLite archive quota, and windowed 500-row virtual topic/history views. Linux Compact mode is specifically optimized for low-memory devices like Raspberry Pi, though it has not yet been tested on real Raspberry Pi hardware as I do not own one—community testing and feedback are very welcome!
+- **Bounded live memory:** Configurable hot payload cache (256 MiB default, or 16 MiB in Linux Compact mode on `<= 2 GiB` systems) and windowed 500-row virtual topic/history views. The local history archive has no application-imposed size cap and can grow with traffic. Linux Compact mode is specifically optimized for low-memory devices like Raspberry Pi, though it has not yet been tested on real Raspberry Pi hardware as I do not own one—community testing and feedback are very welcome!
 - **Safety & separation:** Written in safe Rust with clean crate boundaries separating pure domain logic, MQTT adapters, storage, decoding, and GPUI presentation.
 
 ---
@@ -109,7 +109,7 @@ The repository records controlled single-machine measurements in [`docs/benchmar
 | `crates/mqtt-adapter` | Unified MQTT 3.1.1 (`rumqttc-v4-next`) and 5.0 (`rumqttc-next`) transport, TLS, WebSocket, proxy, and Will adapter |
 | `crates/topic-engine` | Bounded topic trie, interned segment strings, MQTT wildcard matching (`+`, `#`, `$SYS`), visible-row indexing |
 | `crates/message-store` | In-memory hot payload cache, byte/metadata limits, pending-archive tracking, eviction |
-| `crates/archive-sqlite` | SQLite WAL + BLOB batch archive, schema v2 per-topic aggregates, paged history queries, quota pruning |
+| `crates/archive-sqlite` | SQLite WAL + BLOB batch archive, schema v2 per-topic aggregates, paged history queries |
 | `crates/decoder` | Bounded worker-pool decoder (`UTF-8`, `JSON` streaming via `serde-transcode`, `Hex`, `Base64`) and decompression (`Gzip`, `Zstd`, `LZ4`) |
 | `crates/domain` | Protocol-neutral domain types, IDs, QoS, MQTT 5 properties, and errors (no GPUI or I/O dependencies) |
 
@@ -155,7 +155,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 - **Windows console vs. GUI subsystem:** Standard Windows release builds launch without a terminal console. Development builds keep the console, and `cargo run --locked -p mqtt-explorer-rust --release --features console` keeps terminal diagnostics in an optimized build. See the [Windows packaging guide](packaging/windows/README.md) to build a local portable ZIP archive.
 - **Windows application icon:** Builds embed the checked-in `apps/desktop/resources/app.ico`. Release packaging checks the portable executable and installer against the same source file.
 - **Local MQTT test fixture:** The [controlled MQTT fixture](scripts/mqtt-fixture/README.md) spins up a loopback-only Mosquitto container with TCP, mutual TLS, WebSocket, WSS, and HTTP `CONNECT` proxy endpoints. Keep generated test keys in local ignored directories outside version control.
-- **Storage & privacy notes:** Local message history, Will text, configuration, and exports are stored unencrypted on disk; broker passwords use the OS credential vault (native keychain behavior still requires full cross-platform validation). Archive quotas are soft physical-disk targets, and configured hot budgets do not cap total process RSS. See [application core](docs/core/app-core.md) and [configuration](docs/core/config.md).
+- **Storage & privacy notes:** Local message history, Will text, configuration, and exports are stored unencrypted on disk; broker passwords use the OS credential vault (native keychain behavior still requires full cross-platform validation). Inspect archive size in Stats and use the history-clearing actions in Settings when needed. Configured hot budgets do not cap total process RSS. See [application core](docs/core/app-core.md) and [configuration](docs/core/config.md).
 
 ---
 

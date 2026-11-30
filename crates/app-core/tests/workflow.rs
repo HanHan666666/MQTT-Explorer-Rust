@@ -840,12 +840,13 @@ async fn history_cursor_stays_stable_during_new_arrivals() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn archive_quota_exposes_eviction_or_degradation() {
+async fn legacy_archive_quota_does_not_prune_history_or_block_shutdown() {
     timeout(Duration::from_secs(30), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
         let (advance_tx, advance_rx) = tokio::sync::oneshot::channel::<()>();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
         let broker = tokio::spawn(async move {
             let mut first_tx = Some(first_tx);
             let mut advance_rx = Some(advance_rx);
@@ -858,133 +859,92 @@ async fn archive_quota_exposes_eviction_or_degradation() {
                 let mut frame = vec![0x32, 0x85, 0x08, 0, 1, b't', id[0], id[1]];
                 frame.extend(std::iter::repeat_n((i % 251) as u8, 1024));
                 stream.write_all(&frame).await.unwrap();
-                let read =
-                    timeout(Duration::from_secs(5), async { packet(&mut stream).await }).await;
-                let Ok((header, ack)) = read else {
-                    return false;
-                };
-                if header != 0x40 || &ack[..2] != id.as_slice() {
-                    return false;
-                }
+                let (header, ack) = packet(&mut stream).await;
+                assert_eq!((header, ack.as_slice()), (0x40, id.as_slice()));
                 if i == 0 {
                     first_tx.take().unwrap().send(()).unwrap();
                     advance_rx.take().unwrap().await.unwrap();
                 }
             }
-            true
-        });
-        let path = temp_path();
-        let core = CoreHandle::open(path.clone()).unwrap();
-        const QUOTA: u64 = 128 * 1024;
-        core.set_settings(app_core::config::AppSettings {
-            hot_bytes: 2048,
-            max_payload_bytes: 1024,
-            metadata_count: 500,
-            archive_bytes: QUOTA,
-            read_cache_bytes: 1024,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let p = profile(port);
-        let id = p.id;
-        core.upsert_profile_with_password(p, None).await.unwrap();
-        core.connect(id).await.unwrap();
-        first_rx.await.unwrap();
-        let initial = core.snapshot(Some(id), None, String::new()).await.unwrap();
-        let oldest = initial.messages.first().expect("first accepted message").id;
-        advance_tx.send(()).unwrap();
-        let completed = broker.await.unwrap();
-        let flushed = core.flush().await;
-        let snapshot = core.snapshot(Some(id), None, String::new()).await.unwrap();
-        let oldest_payload = core.payload(oldest).await.unwrap();
-        if completed && flushed.is_ok() {
-            assert!(
-                matches!(
-                    oldest_payload,
-                    PayloadLookup::Expired | PayloadLookup::Unknown
-                ),
-                "quota maintenance must expose eviction"
-            );
-            // SQLite file growth can temporarily exceed the target by a batch;
-            // this test does not assert a strict filesystem quota.
-            assert!(
-                snapshot.archive_bytes <= QUOTA + 64 * 1024,
-                "archive did not stabilize near quota"
-            );
-        } else {
-            assert!(
-                snapshot.degraded
-                    || snapshot
-                        .connections
-                        .iter()
-                        .any(|c| c.unacknowledged_rejected > 0),
-                "failed admission must be visible"
-            );
-        }
-        let _ = core.shutdown().await;
-        let _ = std::fs::remove_dir_all(path);
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn increasing_archive_quota_recovers_pending_payload_without_losing_it() {
-    timeout(Duration::from_secs(20), async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
-        let broker = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            packet(&mut stream).await;
-            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
-            stream
-                .write_all(&[0x32, 9, 0, 1, b't', 0, 1, 0, 255, 1, 2])
-                .await
-                .unwrap();
-            assert_eq!(packet(&mut stream).await.0, 0x40);
             accepted_tx.send(()).unwrap();
             assert_eq!(packet(&mut stream).await.0, 0xe0);
         });
         let path = temp_path();
+        std::fs::create_dir(&path).unwrap();
+        const OLD_QUOTA: u64 = 128 * 1024;
+        app_core::config::ConfigStore::open(path.join("config.sqlite"))
+            .unwrap()
+            .set_settings(&app_core::AppSettings {
+                hot_bytes: 2048,
+                max_payload_bytes: 1024,
+                metadata_count: 500,
+                archive_bytes: OLD_QUOTA,
+                read_cache_bytes: 1024,
+                ..Default::default()
+            })
+            .unwrap();
         let core = CoreHandle::open(path.clone()).unwrap();
-        let mut settings = app_core::AppSettings {
-            hot_bytes: 8,
-            max_payload_bytes: 4,
-            metadata_count: 10,
-            archive_bytes: 1,
-            read_cache_bytes: 4,
-            ..Default::default()
-        };
-        core.set_settings(settings.clone()).await.unwrap();
         let p = profile(port);
         let id = p.id;
         core.upsert_profile_with_password(p, None).await.unwrap();
-        core.connect(id).await.unwrap();
-        accepted_rx.await.unwrap();
-        let message = core
-            .snapshot(Some(id), None, String::new())
+        let other = profile(port);
+        core.upsert_profile_with_password(other.clone(), None)
             .await
-            .unwrap()
-            .messages[0]
-            .id;
-        assert!(core.flush().await.is_err());
-        settings.archive_bytes = 1024 * 1024;
-        core.set_settings(settings).await.unwrap();
-        broker.await.unwrap();
+            .unwrap();
+        let unrelated = domain::MessageId::new();
+        let mut archive =
+            archive_sqlite::repository::Repository::open(path.join("history.sqlite")).unwrap();
+        archive
+            .append_batch(&[archive_sqlite::repository::ArchiveRecord {
+                topic: TopicName::new("unrelated").unwrap(),
+                meta: domain::MessageMeta {
+                    id: unrelated,
+                    connection_id: other.id,
+                    topic_id: domain::TopicId(1),
+                    received_at: std::time::SystemTime::UNIX_EPOCH,
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    duplicate: false,
+                    payload_len: 4,
+                    properties: None,
+                    payload_state: domain::PayloadState::Hot,
+                },
+                payload: Bytes::from_static(b"keep"),
+            }])
+            .unwrap();
+        drop(archive);
+        core.connect(id).await.unwrap();
+        first_rx.await.unwrap();
+        let initial = core.snapshot(Some(id), None, String::new()).await.unwrap();
+        let oldest = initial.messages.first().expect("first accepted message").id;
+        core.flush().await.unwrap();
+        advance_tx.send(()).unwrap();
+        accepted_rx.await.unwrap();
+        let snapshot = core.snapshot(Some(id), None, String::new()).await.unwrap();
+        assert!(!snapshot.degraded);
+        assert_eq!(snapshot.archive_metrics.failed_batches, 0);
+        assert!(snapshot.archive_bytes > OLD_QUOTA);
+        let latest = snapshot.messages[0].id;
         core.shutdown().await.unwrap();
+        broker.await.unwrap();
         let reopened = CoreHandle::open(path.clone()).unwrap();
-        assert!(matches!(
-            reopened.payload(message).await.unwrap(),
-            PayloadLookup::Present(bytes) if bytes.as_ref() == [0, 255, 1, 2]
-        ));
-        assert!(
-            !reopened
-                .snapshot(Some(id), None, String::new())
-                .await
-                .unwrap()
-                .degraded
+        assert_eq!(reopened.settings().await.unwrap().archive_bytes, OLD_QUOTA);
+        assert_eq!(reopened.profiles().await.unwrap().len(), 2);
+        let topic = reopened
+            .topic_id(id, TopicName::new("t").unwrap())
+            .await
+            .unwrap();
+        let history = reopened.history(id, topic, None, 200).await.unwrap();
+        assert_eq!(history.messages.len(), 160);
+        for (message, value) in [(oldest, 0), (latest, 159)] {
+            assert_eq!(
+                reopened.payload(message).await.unwrap(),
+                PayloadLookup::Present(Bytes::from(vec![value; 1024]))
+            );
+        }
+        assert_eq!(
+            reopened.payload(unrelated).await.unwrap(),
+            PayloadLookup::Present(Bytes::from_static(b"keep"))
         );
         reopened.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(path);
