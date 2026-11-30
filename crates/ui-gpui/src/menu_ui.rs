@@ -4,6 +4,7 @@ use gpui_kit::base::actions::{SelectLeft, SelectRight};
 use gpui_kit::component::{
     Sizable as _,
     input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
+    link::Link,
     menu::{PopupMenu, PopupMenuItem},
 };
 
@@ -356,11 +357,20 @@ impl Explorer {
     }
     pub(super) fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.open_alert_dialog(cx, |alert, _, _| {
-            alert.title(app_core::APP_NAME).description(concat!(
-                "Independent native MQTT client built with Rust and GPUI. Version ",
-                env!("CARGO_PKG_VERSION"),
-                ". Layout and interactions follow MQTT Explorer."
-            ))
+            alert
+                .title(app_core::APP_NAME)
+                .description(concat!(
+                    "Independent native MQTT client built with Rust and GPUI. Version ",
+                    env!("CARGO_PKG_VERSION"),
+                    ". Layout and interactions follow MQTT Explorer."
+                ))
+                .child(
+                    div().flex().child(
+                        Link::new("about-github")
+                            .href("https://github.com/HanHan666666/MQTT-Explorer-Rust")
+                            .child("GitHub project page"),
+                    ),
+                )
         });
     }
     pub(super) fn show_dev_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
