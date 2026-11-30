@@ -249,6 +249,7 @@ struct ExpandedPayload {
     codec: Codec,
     bytes: Vec<u8>,
     text_len: usize,
+    validated_json: bool,
 }
 
 fn expand(
@@ -271,21 +272,44 @@ fn expand(
     };
     // Some publishers compress a C string with its final NUL. Omit it from
     // textual output only when the remainder is a complete JSON object or array.
-    let json_without_nul = (probe || text_output)
-        .then(|| {
-            bytes
-                .strip_suffix(&[0])
-                .filter(|text| is_structured_json(text))
-        })
-        .flatten();
-    if probe && json_without_nul.is_none() && !is_structured_json(&bytes) {
+    let without_nul = bytes.strip_suffix(&[0]);
+    let json_candidate = without_nul.unwrap_or(&bytes);
+    let validated_json =
+        (probe || (text_output && without_nul.is_some())) && is_structured_json(json_candidate);
+    if probe && !validated_json {
         return Ok(None);
     }
-    let text_len = json_without_nul.map_or(bytes.len(), <[u8]>::len);
+    let text_len = if validated_json {
+        json_candidate.len()
+    } else {
+        bytes.len()
+    };
     Ok(Some(ExpandedPayload {
         codec,
         bytes,
         text_len,
+        validated_json,
+    }))
+}
+
+pub struct ExpandedFilePayload {
+    pub codec: Codec,
+    pub bytes: Vec<u8>,
+    pub validated_json: bool,
+}
+
+pub fn expand_for_file(
+    payload: &[u8],
+    mode: Compression,
+) -> Result<Option<ExpandedFilePayload>, CompressionError> {
+    let expanded = expand(payload, mode, MANUAL_OUTPUT, true).map_err(|(_, error)| error)?;
+    Ok(expanded.map(|mut value| {
+        value.bytes.truncate(value.text_len);
+        ExpandedFilePayload {
+            codec: value.codec,
+            bytes: value.bytes,
+            validated_json: value.validated_json,
+        }
     }))
 }
 
@@ -295,11 +319,7 @@ pub fn expand_for_export(
     payload: &[u8],
     mode: Compression,
 ) -> Result<Option<(Codec, Vec<u8>)>, CompressionError> {
-    let expanded = expand(payload, mode, MANUAL_OUTPUT, true).map_err(|(_, error)| error)?;
-    Ok(expanded.map(|mut value| {
-        value.bytes.truncate(value.text_len);
-        (value.codec, value.bytes)
-    }))
+    Ok(expand_for_file(payload, mode)?.map(|value| (value.codec, value.bytes)))
 }
 
 /// Synchronous bounded transform for callers that already own a blocking lane.
@@ -586,6 +606,30 @@ mod tests {
     fn encode_zstd(data: &[u8]) -> Vec<u8> {
         use ruzstd::encoding::{CompressionLevel, compress_to_vec};
         compress_to_vec(data, CompressionLevel::Fastest)
+    }
+
+    #[test]
+    fn file_expansion_reports_json_already_validated_by_the_decoder() {
+        let json = br#"{"x":1}"#;
+        let terminated_json = [json.as_slice(), b"\0"].concat();
+        let invalid_json = b"{bad}\0";
+        for (wire, codec, expected, validated_json) in [
+            (
+                b"\x74{\"x\":\"A\x01\x00\x80\",\"y\":7}".to_vec(),
+                Codec::Lz4Block,
+                br#"{"x":"AAAAAAAAA","y":7}"#.as_slice(),
+                true,
+            ),
+            (b"\x80{\"x\":1}\0".to_vec(), Codec::Lz4Block, json, true),
+            (encode_gzip(&terminated_json), Codec::Gzip, json, true),
+            (encode_gzip(json), Codec::Gzip, json, false),
+            (encode_gzip(invalid_json), Codec::Gzip, invalid_json, false),
+        ] {
+            let expanded = expand_for_file(&wire, Compression::Auto).unwrap().unwrap();
+            assert_eq!(expanded.codec, codec);
+            assert_eq!(expanded.bytes, expected);
+            assert_eq!(expanded.validated_json, validated_json);
+        }
     }
 
     #[test]

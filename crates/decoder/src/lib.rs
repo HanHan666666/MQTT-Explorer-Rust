@@ -6,8 +6,9 @@
 
 mod compression;
 pub use compression::{
-    Codec, Compression, CompressionError, ValueFallback, ValuePreview, ValueSource, codecs,
-    expand_for_export, preview_value as preview_bounded_value,
+    Codec, Compression, CompressionError, ExpandedFilePayload, ValueFallback, ValuePreview,
+    ValueSource, codecs, expand_for_export, expand_for_file,
+    preview_value as preview_bounded_value,
 };
 
 use std::{

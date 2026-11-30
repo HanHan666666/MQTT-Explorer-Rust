@@ -6,7 +6,7 @@ use std::{
     sync::Mutex,
 };
 
-use decoder::{Compression, Format, Limits, decode, expand_for_export};
+use decoder::{Compression, Format, Limits, decode, expand_for_file};
 use gpui_kit::App;
 use tempfile::TempDir;
 use ui_gpui::ExternalValueOpener;
@@ -36,13 +36,15 @@ impl ExternalValues {
         compression: Compression,
         launch: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        let expanded = expand_for_export(payload, compression).map_err(|error| {
+        let expanded = expand_for_file(payload, compression).map_err(|error| {
             io::Error::other(format!(
                 "Could not decompress value: {error}. Choose Original under Decode as… to open the wire bytes."
             ))
         })?;
-        let value = expanded.as_ref().map_or(payload, |(_, bytes)| bytes);
-        let extension = value_extension(value);
+        let (value, validated_json) = expanded.as_ref().map_or((payload, false), |expanded| {
+            (expanded.bytes.as_slice(), expanded.validated_json)
+        });
+        let extension = value_extension(value, validated_json);
         let mut builder = tempfile::Builder::new();
         builder.prefix("mqtt-explorer-value-");
         #[cfg(unix)]
@@ -68,7 +70,7 @@ impl ExternalValues {
     }
 }
 
-fn value_extension(payload: &[u8]) -> &'static str {
+fn value_extension(payload: &[u8], validated_json: bool) -> &'static str {
     let Ok(text) = std::str::from_utf8(payload) else {
         return "bin";
     };
@@ -79,15 +81,16 @@ fn value_extension(payload: &[u8]) -> &'static str {
         return "bin";
     }
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if decode(
-        text.as_bytes(),
-        Format::Json,
-        Limits {
-            max_input_bytes: text.len(),
-            max_output_bytes: 0,
-        },
-    )
-    .is_ok()
+    if validated_json
+        || decode(
+            text.as_bytes(),
+            Format::Json,
+            Limits {
+                max_input_bytes: text.len(),
+                max_output_bytes: 0,
+            },
+        )
+        .is_ok()
     {
         return "json";
     }
@@ -122,7 +125,7 @@ mod tests {
             (&b"hello\nworld"[..], "txt"),
             (&b"MZ\0\x80payload"[..], "bin"),
         ] {
-            assert_eq!(value_extension(value), extension);
+            assert_eq!(value_extension(value, false), extension);
         }
     }
 
@@ -161,6 +164,18 @@ mod tests {
         }
         assert_eq!(values.recent.len(), MAX_TEMP_VALUES);
         assert!(!oldest.unwrap().exists());
+    }
+
+    #[test]
+    fn opens_json_validated_during_raw_lz4_detection() {
+        let mut values = ExternalValues::default();
+        values
+            .open(b"\x80{\"x\":1}\0", Compression::Auto, |path| {
+                assert_eq!(path.file_name().unwrap(), "payload.json");
+                assert_eq!(fs::read(path)?, br#"{"x":1}"#);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
