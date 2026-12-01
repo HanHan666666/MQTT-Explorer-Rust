@@ -144,6 +144,89 @@ fn imports_connection_settings_and_credentials_without_touching_source() {
 }
 
 #[test]
+fn imports_upstream_qos_profiles_alongside_older_string_subscriptions() {
+    let scratch = Scratch::new();
+    let mut beta = legacy("Beta broker", "beta.invalid");
+    beta["configVersion"] = json!(1);
+    beta["subscriptions"] = json!([
+        {"topic": "a/#", "qos": 0},
+        {"topic": "b/+", "qos": 1},
+        {"topic": "c", "qos": 0},
+        {"topic": "c", "qos": 2}
+    ]);
+    let mut invalid = beta.clone();
+    invalid["name"] = json!("Invalid QoS");
+    invalid["subscriptions"][0]["qos"] = json!(3);
+    let (source, original) = settings_file(
+        &scratch.0,
+        json!({
+            "old": legacy("Old broker", "old.invalid"), "beta": beta, "invalid": invalid
+        }),
+    );
+    let path = scratch.0.join("config.sqlite");
+    let mut config = ConfigStore::open(&path).unwrap();
+    initialize_from(&mut config, &TestVault::default(), &scratch.0, || {
+        read_first_settings(&electron_paths(&scratch.0))
+    })
+    .unwrap();
+    drop(config);
+
+    let config = ConfigStore::open(path).unwrap();
+    let profiles = config.profiles().unwrap();
+    assert_eq!(profiles.len(), 3);
+    let filters = |name| {
+        let profile = profiles
+            .iter()
+            .find(|profile| profile.name == name)
+            .unwrap();
+        config
+            .subscriptions(profile.id)
+            .unwrap()
+            .into_iter()
+            .map(|subscription| (subscription.filter.as_str().to_owned(), subscription.qos))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        filters("Old broker"),
+        [
+            ("#".into(), QoS::AtMostOnce),
+            ("$SYS/#".into(), QoS::AtMostOnce)
+        ]
+    );
+    assert_eq!(
+        filters("Beta broker"),
+        [
+            ("a/#".into(), QoS::AtMostOnce),
+            ("b/+".into(), QoS::AtLeastOnce),
+            ("c".into(), QoS::ExactlyOnce)
+        ]
+    );
+    assert_eq!(fs::read(source).unwrap(), original);
+}
+
+#[test]
+fn falls_back_to_another_upstream_folder_when_first_file_has_no_usable_profiles() {
+    let scratch = Scratch::new();
+    settings_file(&scratch.0, json!({"empty-profile": {"host": ""}}));
+    let alternate = scratch.0.join("MQTT Explorer").join("settings.json");
+    fs::create_dir(alternate.parent().unwrap()).unwrap();
+    fs::write(
+        &alternate,
+        serde_json::to_vec(&json!({
+            "ConnectionManager_connections": {"valid": legacy("Alternate", "alternate.invalid")}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let paths = electron_paths(&scratch.0);
+    assert!(paths.contains(&scratch.0.join("MQTT-Explorer").join("settings.json")));
+    let profiles = read_first_settings(&paths);
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].profile.name, "Alternate");
+}
+
+#[test]
 fn no_source_still_seeds_once_even_after_deleting_profiles() {
     let scratch = Scratch::new();
     let config_path = scratch.0.join("config.sqlite");

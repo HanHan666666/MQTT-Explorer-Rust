@@ -6,7 +6,7 @@ use domain::{
 };
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
+    collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -28,7 +28,7 @@ struct ImportProfile {
 #[derive(Deserialize)]
 struct ElectronSettings {
     #[serde(rename = "ConnectionManager_connections")]
-    connections: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    connections: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -47,7 +47,7 @@ struct ElectronConnection {
     client_id: Option<String>,
     username: Option<String>,
     password: Option<String>,
-    subscriptions: Option<Vec<String>>,
+    subscriptions: Option<Vec<ElectronSubscription>>,
     #[serde(flatten)]
     tls_files: ElectronTlsFiles,
 }
@@ -70,6 +70,13 @@ struct EmbeddedFile {
 enum Port {
     Number(u16),
     Text(String),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ElectronSubscription {
+    Filter(String),
+    WithQos { topic: String, qos: u8 },
 }
 
 pub(crate) fn initialize(
@@ -153,15 +160,16 @@ fn initialize_from(
     result.map(|_| ())
 }
 
-fn electron_paths(config_root: &Path) -> [PathBuf; 2] {
-    ["mqtt-explorer", "MQTT Explorer"].map(|name| config_root.join(name).join("settings.json"))
+fn electron_paths(config_root: &Path) -> [PathBuf; 3] {
+    ["mqtt-explorer", "MQTT Explorer", "MQTT-Explorer"]
+        .map(|name| config_root.join(name).join("settings.json"))
 }
 
 fn read_first_settings(paths: &[PathBuf]) -> Vec<ImportProfile> {
     for path in paths {
         match read_settings(path) {
-            Ok(Some(profiles)) => return profiles,
-            Ok(None) => {}
+            Ok(Some(profiles)) if !profiles.is_empty() => return profiles,
+            Ok(_) => {}
             Err(_) => eprintln!("Could not read legacy MQTT Explorer connection settings."),
         }
     }
@@ -317,23 +325,37 @@ fn tcp_host(host: url::Host<String>) -> String {
     }
 }
 
-fn subscriptions(filters: Vec<String>) -> Option<Vec<Subscription>> {
-    if filters.len() > MAX_SUBSCRIPTIONS
-        || filters.iter().map(String::len).sum::<usize>() > MAX_PROFILE_BYTES / 4
-    {
+fn subscriptions(filters: Vec<ElectronSubscription>) -> Option<Vec<Subscription>> {
+    if filters.len() > MAX_SUBSCRIPTIONS {
         return None;
     }
-    let mut seen = HashSet::new();
-    let mut subscriptions = Vec::new();
-    for filter in filters {
-        if seen.insert(filter.clone()) {
-            subscriptions.push(Subscription {
-                filter: TopicFilter::new(filter).ok()?,
-                qos: QoS::AtMostOnce,
-            });
+    let mut subscriptions = BTreeMap::new();
+    let mut bytes = 0;
+    for subscription in filters {
+        let (filter, qos) = match subscription {
+            ElectronSubscription::Filter(filter) => (filter, QoS::AtMostOnce),
+            ElectronSubscription::WithQos { topic, qos } => (
+                topic,
+                match qos {
+                    0 => QoS::AtMostOnce,
+                    1 => QoS::AtLeastOnce,
+                    2 => QoS::ExactlyOnce,
+                    _ => return None,
+                },
+            ),
+        };
+        bytes += filter.len();
+        if bytes > MAX_PROFILE_BYTES / 4 {
+            return None;
         }
+        subscriptions.insert(TopicFilter::new(filter).ok()?, qos);
     }
-    Some(subscriptions)
+    Some(
+        subscriptions
+            .into_iter()
+            .map(|(filter, qos)| Subscription { filter, qos })
+            .collect(),
+    )
 }
 
 fn default_filters() -> Result<Vec<Subscription>, ConfigError> {
