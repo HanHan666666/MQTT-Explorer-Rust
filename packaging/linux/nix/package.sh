@@ -19,7 +19,7 @@ filename=$app-$version-nix-x86_64-linux.tar.xz
 destination=$out/$filename
 [[ ! -e $destination && ! -L $destination ]] || fail "output already exists: $destination"
 [[ -f $stage/usr/bin/$app && -x $stage/usr/bin/$app ]] || fail "missing staged executable: $stage/usr/bin/$app"
-docs=(LICENSE THIRD-PARTY-NOTICES USER-GUIDE.md)
+docs=(LICENSE THIRD-PARTY-NOTICES USER-GUIDE.md ICON-NOTICE.txt)
 for doc in "${docs[@]}"; do
     [[ -s $stage/usr/share/doc/$app/$doc ]] || fail "missing staged document: $doc"
 done
@@ -45,13 +45,14 @@ mkdir "$work/nixpkgs" "$work/package" "$source_tree"
 tar -xzf "$nixpkgs_archive" -C "$work/nixpkgs" --strip-components=1
 pkgs="import $work/nixpkgs { system = \"x86_64-linux\"; }"
 
-tool_paths=$(nix-build -E "let pkgs = $pkgs; in [ pkgs.binutils-unwrapped pkgs.gawk pkgs.xz.bin ]" \
+tool_paths=$(nix-build -E "let pkgs = $pkgs; in [ pkgs.binutils-unwrapped pkgs.gawk pkgs.xz.bin pkgs.diffutils ]" \
     --no-out-link --option sandbox false "${cache_options[@]}")
 mapfile -t tools <<< "$tool_paths"
-[[ ${#tools[@]} == 3 && -x ${tools[0]}/bin/readelf && -x ${tools[1]}/bin/awk && -x ${tools[2]}/bin/xz ]] ||
-    fail 'could not realise binutils, awk and xz'
-export PATH="${tools[0]}/bin:${tools[1]}/bin:${tools[2]}/bin:$PATH"
+[[ ${#tools[@]} == 4 && -x ${tools[0]}/bin/readelf && -x ${tools[1]}/bin/awk && -x ${tools[2]}/bin/xz && -x ${tools[3]}/bin/cmp ]] ||
+    fail 'could not realise binutils, awk, xz and diffutils'
+export PATH="${tools[0]}/bin:${tools[1]}/bin:${tools[2]}/bin:${tools[3]}/bin:$PATH"
 linux_validate_elf "$stage/usr/bin/$app" gnu x86_64
+sh "$recipe/../verify-icon.sh" "$stage/usr/share"
 cp -a -- "$stage/usr" "$source_tree/"
 
 built=$(nix-build "$recipe/default.nix" --arg pkgs "$pkgs" --arg stage "$source_tree" \
@@ -119,9 +120,11 @@ nix --extra-experimental-features nix-command store verify --store "$verify_stor
 [[ $(nix-store --store "$verify_store" --query --requisites "$built" | sort) == "$(cat "$work/closure")" ]] ||
     fail 'the imported closure differs from the built closure'
 nix-store --store "$verify_store" --verify-path "$built"
+sh "$recipe/../verify-icon.sh" "$verify_store$built/share"
 
 profile=$work/profile
 nix-env --option sandbox false --profile "$profile" --install "$built"
+sh "$recipe/../verify-icon.sh" "$profile/share"
 reported_version=$(HOME="$work/verify-home" timeout 20 "$profile/bin/$app" --version)
 [[ $reported_version == "MQTT Explorer Rust $version" ]] || fail "unexpected installed version: $reported_version"
 

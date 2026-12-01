@@ -22,6 +22,8 @@ for tool in xbps-create xbps-rindex xbps-uhelper; do
   command -v "$tool" >/dev/null || die "$tool is required (use ghcr.io/void-linux/void-glibc-full)"
 done
 [ "$(xbps-uhelper arch)" = x86_64 ] || die 'requires a glibc x86_64 Void Linux packager'
+recipe_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+sh "$recipe_dir/../verify-icon.sh" "$stage/usr/share"
 
 pkgver="$name-${version}_1"
 archive="$pkgver.x86_64.xbps"

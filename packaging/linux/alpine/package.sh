@@ -11,6 +11,7 @@ stage=$(realpath -e -- "$1")
 version=$2
 output=$(realpath -m -- "$3")
 name=mqtt-explorer-rust
+recipe_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export LC_ALL=C
 [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
     echo 'VERSION must be MAJOR.MINOR.PATCH.' >&2; exit 2;
@@ -32,6 +33,7 @@ if [[ $elf_headers != *'[Requesting program interpreter: /lib/ld-musl-x86_64.so.
     echo "Expected a dynamically linked musl executable with interpreter /lib/ld-musl-x86_64.so.1: $executable" >&2
     exit 1
 fi
+sh "$recipe_dir/../verify-icon.sh" "$stage/usr/share"
 mkdir -p -- "$output"
 archive="$name-$version-r0.apk"
 [[ ! -e $output/$archive && ! -L $output/$archive ]] || {

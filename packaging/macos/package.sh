@@ -56,7 +56,16 @@ if [[ ${THIRD_PARTY_NOTICES+x} ]]; then
     esac
 fi
 work=$(mktemp -d "$temp_dir/mqtt-explorer-rust-package.XXXXXXXX")
-trap 'rm -rf -- "$work"' EXIT
+mountpoint="$work/mount"
+attached=false
+cleanup() {
+    if [[ $attached == true ]] && ! hdiutil detach "$mountpoint"; then
+        printf 'Could not detach %s. Temporary files remain in %s.\n' "$mountpoint" "$work" >&2
+        return 1
+    fi
+    rm -rf -- "$work"
+}
+trap 'status=$?; cleanup || status=$?; exit "$status"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -69,6 +78,9 @@ chmod 755 "$app/Contents/MacOS/mqtt-explorer-rust"
 cp -X "$workspace/packaging/EVALUATION.md" "$resources/EVALUATION.md"
 cp -X "$workspace/docs/UI.md" "$resources/USER-GUIDE.md"
 cp -X "$workspace/LICENSE" "$resources/LICENSE"
+cp -X "$workspace/apps/desktop/resources/ICON-NOTICE.txt" "$resources/ICON-NOTICE.txt"
+bash "$workspace/packaging/macos/icon.sh" > "$resources/AppIcon.icns"
+cp -X "$resources/AppIcon.icns" "$stage/.VolumeIcon.icns"
 if [[ -n $notices ]]; then
     cp -X "$notices" "$resources/THIRD-PARTY-NOTICES"
 fi
@@ -88,6 +100,8 @@ cat > "$plist" <<EOF
     <string>io.github.hanhan666666.MQTTExplorerRust</string>
     <key>CFBundleExecutable</key>
     <string>mqtt-explorer-rust</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundlePackageType</key>
@@ -102,4 +116,12 @@ EOF
 plutil -lint "$plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-hdiutil create -srcfolder "$stage" -volname 'MQTT Explorer Rust' -fs HFS+ -format UDZO "$image"
+mkdir "$mountpoint"
+writable_image="$work/writable.dmg"
+hdiutil create -srcfolder "$stage" -volname 'MQTT Explorer Rust' -fs HFS+ -format UDRW "$writable_image"
+hdiutil attach -nobrowse -noautoopen -mountpoint "$mountpoint" "$writable_image"
+attached=true
+xcrun SetFile -a C "$mountpoint"
+hdiutil detach "$mountpoint"
+attached=false
+hdiutil convert "$writable_image" -format UDZO -o "$image"

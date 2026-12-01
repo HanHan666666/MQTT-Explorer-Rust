@@ -17,6 +17,8 @@ store_id=io.github.hanhan666666.mqttexplorerrust.native
 mkdir -- "$out"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+sh "$workspace/packaging/extract-icon.sh" > "$work/expected-icon.png"
+cmp -s "$work/expected-icon.png" "$icon" || { echo 'The UOS repack icon does not match app.ico.' >&2; exit 1; }
 
 for arch in amd64 arm64 loong64; do
     name=${app}_${version}_${arch}.deb
@@ -49,5 +51,9 @@ for arch in amd64 arm64 loong64; do
     grep -Fxq "Exec=$prefix/files/bin/$app" "$entry"
     printf '{"appid":"%s","name":"MQTT Explorer Rust","version":"%s","arch":["%s"],"permissions":{"clipboard":true}}\n' \
         "$store_id" "$store_version" "$arch" > "$payload/info"
-    dpkg-deb --build --root-owner-group --threads-max=1 -Zxz -z6 "$root" "$out/${store_id}_${store_version}_${arch}.deb"
+    artifact="$work/${store_id}_${store_version}_${arch}.deb"
+    dpkg-deb --build --root-owner-group --threads-max=1 -Zxz -z6 "$root" "$artifact"
+    dpkg-deb -x "$artifact" "$work/check-$arch"
+    sh "$workspace/packaging/linux/verify-icon.sh" "$work/check-$arch$prefix/entries" "$store_id"
+    mv -- "$artifact" "$out/"
 done

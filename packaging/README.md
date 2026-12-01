@@ -18,6 +18,8 @@ The [packaging workflow](../.github/workflows/packaging.yml) builds and checks t
 
 A runnable package needs the target's desktop and graphics stack. Match the architecture and Linux libc; the glibc artifacts are not Alpine or Void musl builds. The older [Windows portable ZIP](windows/README.md) is a separate local recipe.
 
+Every application package uses the original artwork in [`app.ico`](../apps/desktop/resources/app.ico). Windows embeds the ICO, Linux installs its unchanged PNG frame and uses it in the desktop entry, and macOS wraps that same PNG in the ICNS used by the app bundle and mounted disk image. No artwork is generated or resized. The package checks compare the icon bytes and verify the launcher references before release. A Linux tarball includes the icon and desktop entry; extracting it alone does not install them into the desktop menu.
+
 The desktop [updater](../docs/UI.md#updates) consumes the existing per-user Windows installer, architecture-specific macOS DMGs, and `SHA256SUMS.txt` from an exact public release tag. Keep their filenames in sync with `apps/desktop/src/update/` when changing the [release publisher](../.github/scripts/publish-release.sh). Linux only links to the release page. No account token, additional update feed, or installer is required for the check.
 
 ## Native Linux executable compatibility

@@ -113,7 +113,7 @@ MQTT Explorer Rust uses its own data directory and credential namespace. On firs
 | Slackware-current x86-64 | `.txz` |
 | Nix x86-64 Linux | `*-nix-x86_64-linux.tar.xz` with import instructions |
 
-The Windows executables and Linyaps packages use the unchanged classic application icon, attributed in `THIRD-PARTY-NOTICES`. The Windows executables and Linux binaries are unsigned. The macOS bundles are ad-hoc signed and not notarized. See `SHA256SUMS.txt` for checksums.
+All application packages use the unchanged classic application icon, attributed in `THIRD-PARTY-NOTICES`. The Windows executables and Linux binaries are unsigned. The macOS bundles are ad-hoc signed and not notarized. See `SHA256SUMS.txt` for checksums.
 
 The native tarball executables target glibc 2.17 (x86-64/ARM64) or 2.36 (LoongArch64). On Debian 9 and 10, CI checks that the x86-64 and ARM64 tarballs load and report their version; that does not make the DEB/AppImage or the old graphical stack supported. LoongArch64's 2.36 check uses QEMU, not native hardware.
 

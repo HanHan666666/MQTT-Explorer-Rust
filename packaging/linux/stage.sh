@@ -26,10 +26,14 @@ fi
 mkdir -- "$stage"
 install -Dm755 "$executable" "$stage/usr/bin/mqtt-explorer-rust"
 install -Dm644 "$linux_dir/$app_id.desktop" "$stage/usr/share/applications/$app_id.desktop"
+icon_dir="$stage/usr/share/icons/hicolor/256x256/apps"
+install -d "$icon_dir"
+sh "$workspace/packaging/extract-icon.sh" > "$icon_dir/$app_id.png"
+chmod 644 "$icon_dir/$app_id.png"
 doc="$stage/usr/share/doc/mqtt-explorer-rust"
 install -Dm644 "$workspace/docs/UI.md" "$doc/USER-GUIDE.md"
 install -Dm644 "$workspace/packaging/EVALUATION.md" "$doc/EVALUATION.md"
-install -m644 "$workspace/LICENSE" "$doc/LICENSE"
+install -m644 "$workspace/LICENSE" "$workspace/apps/desktop/resources/ICON-NOTICE.txt" "$doc/"
 if [[ -f "$notices" ]]; then
     install -m644 "$notices" "$doc/THIRD-PARTY-NOTICES"
 fi

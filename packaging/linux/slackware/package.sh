@@ -21,6 +21,8 @@ done
 export LC_ALL=C
 readelf -h "$stage/usr/bin/$name" | grep -Eq 'Machine:.*(X86-64|x86-64)' || die 'expected an x86_64 executable'
 readelf -lW "$stage/usr/bin/$name" | grep -Fq '[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]' || die 'expected a glibc executable'
+recipe_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+sh "$recipe_dir/../verify-icon.sh" "$stage/usr/share"
 
 mkdir -p "$output"
 output=$(cd "$output" && pwd -P)

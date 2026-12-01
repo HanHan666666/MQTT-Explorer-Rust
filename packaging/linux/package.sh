@@ -24,6 +24,7 @@ fi
 
 source "$linux_dir/architecture.sh"
 linux_validate_elf "$executable" gnu "$arch"
+sh "$linux_dir/verify-icon.sh" "$stage/usr/share"
 tar_arch=$(linux_tar_arch "$arch")
 stem=$app-$version-linux-$tar_arch
 
@@ -97,9 +98,8 @@ EOF
         mkdir "$appdir"
         cp -a -- "$stage/usr" "$appdir/"
         ln -s -- "usr/share/applications/$app_id.desktop" "$appdir/$app_id.desktop"
-        install -m644 /usr/share/icons/Adwaita/512x512/places/network-workgroup.png "$appdir/network-workgroup.png"
-        install -m644 /usr/share/doc/adwaita-icon-theme/copyright \
-            "$appdir/usr/share/doc/$app/ADWAITA-ICON-NOTICE"
+        ln -s -- "usr/share/icons/hicolor/256x256/apps/$app_id.png" "$appdir/$app_id.png"
+        ln -s -- "$app_id.png" "$appdir/.DirIcon"
         install -m644 "$runtime.notices" "$appdir/usr/share/doc/$app/APPIMAGE-RUNTIME-NOTICES"
         install -m755 "$linux_dir/appimage/AppRun" "$appdir/AppRun"
         ARCH=$arch APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL:-appimagetool}" \

@@ -11,11 +11,13 @@ app=mqtt-explorer-rust
 app_id=io.github.hanhan666666.MQTTExplorerRust
 arch=x86_64
 runtime_branch=26.08
+recipe_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 stage=$(realpath -e -- "$1")
 version=$2
 out=$(realpath -e -- "$3")
 executable="$stage/usr/bin/$app"
 desktop="$stage/usr/share/applications/$app_id.desktop"
+icon="share/icons/hicolor/256x256/apps/$app_id.png"
 documentation="$stage/usr/share/doc/$app"
 bundle="$out/$app-$version-linux-$arch.flatpak"
 
@@ -34,6 +36,7 @@ if [[ ! -x $executable || ! -f $desktop || ! -d $documentation ]] ||
     echo 'Expected an x86-64 glibc staging tree from packaging/linux/stage.sh.' >&2
     exit 2
 fi
+sh "$recipe_dir/../verify-icon.sh" "$stage/usr/share"
 
 work=$(mktemp -d -- "$out/.flatpak.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -43,7 +46,8 @@ artifact="$work/$app.flatpak"
 
 install -Dm755 "$executable" "$build/files/bin/$app"
 install -Dm644 "$desktop" "$build/files/share/applications/$app_id.desktop"
-for name in EVALUATION.md USER-GUIDE.md LICENSE THIRD-PARTY-NOTICES; do
+install -Dm644 "$stage/usr/$icon" "$build/files/$icon"
+for name in EVALUATION.md USER-GUIDE.md ICON-NOTICE.txt LICENSE THIRD-PARTY-NOTICES; do
     if [[ -f $documentation/$name || $name == EVALUATION.md || $name == USER-GUIDE.md ]]; then
         install -Dm644 "$documentation/$name" "$build/files/share/doc/$app/$name"
     fi

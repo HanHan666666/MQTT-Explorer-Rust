@@ -11,6 +11,8 @@ if [[ $EUID != 0 || ( ! -f /.dockerenv && ( ${GITHUB_ACTIONS:-} != true || ${RUN
 fi
 
 bundle=$(realpath -e -- "$1")
+recipe_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+app_id=io.github.hanhan666666.MQTTExplorerRust
 if [[ ! -f $bundle || ! -r $bundle ]]; then
     echo "Expected a readable Flatpak bundle: $bundle" >&2
     exit 2
@@ -88,9 +90,9 @@ fi
 runuser -u "$account" -- env -u DBUS_SYSTEM_BUS_ADDRESS "${bus_env[@]}" \
     HOME="$home" XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache" \
     XDG_DATA_HOME="$home/data" XDG_STATE_HOME="$home/state" XDG_RUNTIME_DIR="$home/runtime" \
-    FLATPAK_USER_DIR="$home/flatpak" dbus-run-session -- bash -s -- "$work/input.flatpak" <<'SESSION'
+    FLATPAK_USER_DIR="$home/flatpak" dbus-run-session -- bash -s -- "$work/input.flatpak" "$app_id" <<'SESSION'
 set -euo pipefail
-app_id=io.github.hanhan666666.MQTTExplorerRust
+app_id=$2
 app_ref="app/$app_id/x86_64/stable"
 runtime=org.freedesktop.Platform/x86_64/26.08
 timeout -k 5s 60s flatpak --user remote-add flathub https://flathub.org/repo/flathub.flatpakrepo
@@ -132,5 +134,8 @@ if [[ ! -s $smoke_data/config.sqlite || ! -s $smoke_data/history.sqlite ]]; then
     echo 'Flatpak did not initialize both isolated startup databases.' >&2
     exit 1
 fi
-echo 'Verified Flatpak installation, X11 startup and isolated databases.'
 SESSION
+
+sh "$recipe_dir/../verify-icon.sh" "$home/flatpak/app/$app_id/x86_64/stable/active/files/share"
+sh "$recipe_dir/../verify-icon.sh" "$home/flatpak/exports/share"
+echo 'Verified Flatpak installation, exported icon, X11 startup and isolated databases.'

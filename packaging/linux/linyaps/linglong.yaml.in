@@ -18,7 +18,4 @@ build: |
   app=io.github.hanhan666666.MQTTExplorerRust
   mkdir -p "$PREFIX"
   cp -a /project/stage/usr/. "$PREFIX/"
-  install -Dm644 /project/app-icon.png "$PREFIX/share/icons/hicolor/256x256/apps/$app.png"
-  install -Dm644 /project/ICON-NOTICE.txt "$PREFIX/share/doc/mqtt-explorer-rust/ICON-NOTICE.txt"
-  sed -i -e "s|^Exec=mqtt-explorer-rust$|Exec=$PREFIX/bin/mqtt-explorer-rust|" \
-    -e "s|^Icon=network-workgroup$|Icon=$app|" "$PREFIX/share/applications/$app.desktop"
+  sed -i "s|^Exec=mqtt-explorer-rust$|Exec=$PREFIX/bin/mqtt-explorer-rust|" "$PREFIX/share/applications/$app.desktop"

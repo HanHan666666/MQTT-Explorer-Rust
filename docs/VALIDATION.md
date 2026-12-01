@@ -4,6 +4,10 @@ Status: functional alpha, with full v1 acceptance still open. This page records 
 
 ## Branding verification
 
+The v0.1.4 release icon audit checked all 23 published application artifacts against the release checksum manifest. Both Windows executables contained the exact ICO frame; the three Linyaps UABs contained and exported the exact PNG and matching desktop entry. Both macOS DMGs lacked the bundle icon resource and its plist key. The other 16 Linux artifacts used `network-workgroup`; only the two AppImages bundled that generic icon.
+
+The icon fix passed local checks with rebuilt Debian packages and tarballs for all three architectures, both AppImages, the Arch package, the installed Flatpak and its exported desktop icon, and all three repacked UOS DEBs. These packaging checks reused the v0.1.4 Linux executables. The [release workflow checks](../packaging/README.md#what-the-smoke-checks-cover) inspect the final packages separately; package contents alone do not establish Finder or desktop-menu behavior on a user's device.
+
 MQTT Explorer Rust 0.1.2 passed the Windows workspace checks and launched with a disposable data directory, which initialized both SQLite databases. The locked CLI branding test checks `--help` and `--version`. A Linux Xvfb launch verified the window title, X11 class, and default data location under an isolated `XDG_DATA_HOME`. The eight [README screenshots](../README.md#screenshots) were captured with Openbox, software OpenGL, and synthetic messages from a disposable loopback MQTT broker. Dated reports link to their original captures at an immutable source commit.
 
 ## Native Linux ABI checks

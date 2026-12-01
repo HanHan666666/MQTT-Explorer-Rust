@@ -30,6 +30,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Test the application icon checks
+        run: bash packaging/test-icons.sh
       - name: Generate release notices from the locked graph
         run: |
           mkdir -p dist/notices
@@ -375,7 +377,7 @@ jobs:
       - name: Install and smoke-test using Alpine 3.23
         run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist/alpine:/artifacts:ro" alpine:3.23 \
-            sh -ec 'apk add --no-cache dbus xvfb xvfb-run xauth mesa-vulkan-swrast font-dejavu; apk add --no-cache --allow-untrusted /artifacts/*.apk; mqtt-explorer-rust --version; sh /source/packaging/linux/verify-startup.sh mqtt-explorer-rust'
+            sh -ec 'apk add --no-cache dbus xvfb xvfb-run xauth mesa-vulkan-swrast font-dejavu; apk add --no-cache --allow-untrusted /artifacts/*.apk; sh /source/packaging/linux/verify-icon.sh /usr/share; mqtt-explorer-rust --version; sh /source/packaging/linux/verify-startup.sh mqtt-explorer-rust'
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: github.event_name == 'push' || inputs.retain_packages
         with:

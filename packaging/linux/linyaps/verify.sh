@@ -39,12 +39,15 @@ if ! digest=$(jq -er --arg app "$app" --arg arch "$arch" --arg version "$version
   exit 1
 fi
 printf '%s  %s\n' "$digest" "$work/bundle" | sha256sum --check
-files=/layers/$app/binary/files
-dump.erofs --cat --path="$files/$entry" "$work/bundle" > "$work/executable"
+layer=/layers/$app/binary
+dump.erofs --cat --path="$layer/files/$entry" "$work/bundle" > "$work/executable"
 cmp -- "$executable" "$work/executable"
-dump.erofs --cat --path="$files/share/icons/hicolor/256x256/apps/$app.png" "$work/bundle" > "$work/icon.png"
-bash "$workspace/packaging/extract-icon.sh" > "$work/expected-icon.png"
-cmp -- "$work/expected-icon.png" "$work/icon.png"
-dump.erofs --cat --path="$files/share/applications/$app.desktop" "$work/bundle" > "$work/app.desktop"
-grep -Fxq "Icon=$app" "$work/app.desktop"
+for tree in files entries; do
+  share="$work/$tree/share"
+  mkdir -p "$share/icons/hicolor/256x256/apps" "$share/applications"
+  for asset in "icons/hicolor/256x256/apps/$app.png" "applications/$app.desktop"; do
+    dump.erofs --cat --path="$layer/$tree/share/$asset" "$work/bundle" > "$share/$asset"
+  done
+  sh "$workspace/packaging/linux/verify-icon.sh" "$share"
+done
 printf 'Verified UAB %s: %s %s, staged executable and application icon match\n' "$app" "$arch" "$version"

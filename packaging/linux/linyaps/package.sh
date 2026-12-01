@@ -25,6 +25,7 @@ case $arch in
   *) die "unsupported target architecture: $arch" ;;
 esac
 linux_validate_elf "$executable" gnu "$elf_arch"
+sh "$recipe_dir/../verify-icon.sh" "$stage/usr/share"
 glibc_min=$(linux_glibc_requirement "$executable")
 [[ $glibc_min =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die 'could not determine ELF glibc requirement'
 [[ $(printf '%s\n' 2.38 "$glibc_min" | sort -V | tail -n 1) == 2.38 ]] ||
@@ -55,8 +56,6 @@ cleanup() {
 trap cleanup EXIT
 mkdir -- "$work/stage"
 cp -a -- "$stage/usr" "$work/stage/"
-bash "$recipe_dir/../../extract-icon.sh" > "$work/app-icon.png"
-cp -- "$recipe_dir/../../../apps/desktop/resources/ICON-NOTICE.txt" "$work/ICON-NOTICE.txt"
 sed -e "s/@VERSION@/${version}.0/g" -e "s/@ARCH@/$arch/g" "$recipe_dir/linglong.yaml.in" > "$work/linglong.yaml"
 (
   cd -- "$work"

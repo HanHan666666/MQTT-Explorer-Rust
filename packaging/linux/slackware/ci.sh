@@ -20,13 +20,14 @@ app=mqtt-explorer-rust
 archive=$app-$version-x86_64-1.txz
 binary=usr/bin/$app
 desktop=usr/share/applications/io.github.hanhan666666.MQTTExplorerRust.desktop
+icon=usr/share/icons/hicolor/256x256/apps/io.github.hanhan666666.MQTTExplorerRust.png
 doc=usr/share/doc/$app
-documents='LICENSE THIRD-PARTY-NOTICES USER-GUIDE.md EVALUATION.md'
+documents='LICENSE THIRD-PARTY-NOTICES USER-GUIDE.md EVALUATION.md ICON-NOTICE.txt'
 [ -x "$stage/$binary" ] && [ -s "$stage/$desktop" ] || die 'STAGE must contain the Linux executable and desktop entry'
 for file in $documents; do
     [ -s "$stage/$doc/$file" ] || die "missing staged document: $file"
 done
-for path in "/$binary" "/$desktop" "/$doc" "$output/$archive"; do
+for path in "/$binary" "/$desktop" "/$icon" "/$doc" "$output/$archive"; do
     [ ! -e "$path" ] && [ ! -L "$path" ] || die "refusing to overwrite: $path"
 done
 
@@ -102,6 +103,7 @@ xz --test "$pkg"
 installpkg "$pkg"
 cmp "$stage/$binary" "/$binary"
 cmp "$stage/$desktop" "/$desktop"
+sh "$recipe/../verify-icon.sh" /usr/share
 for file in $documents; do cmp "$stage/$doc/$file" "/$doc/$file"; done
 libraries=$(ldd "/$binary")
 printf '%s\n' "$libraries"
@@ -110,7 +112,7 @@ reported=$(HOME="$work/home" timeout 20 "/$binary" --version)
 [ "$reported" = "MQTT Explorer Rust $version" ] || die "unexpected installed version: $reported"
 printf '%s\n' "$reported"
 removepkg "${archive%.txz}"
-for path in "/$binary" "/$desktop"; do
+for path in "/$binary" "/$desktop" "/$icon"; do
     [ ! -e "$path" ] && [ ! -L "$path" ] || die "uninstall left: $path"
 done
 for file in $documents; do

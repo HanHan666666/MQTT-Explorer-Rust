@@ -23,6 +23,10 @@ check_version() {
     "$@" --version | grep -Fx "MQTT Explorer Rust $version"
 }
 
+check_icon() {
+    sh "$source_dir/verify-icon.sh" "$1"
+}
+
 make_deb_and_tar() {
     desktop-file-validate "$stage"/usr/share/applications/*.desktop
     package deb
@@ -35,6 +39,8 @@ make_deb_and_tar() {
     tar -xzf "$out/$app-$version-linux-$tar_arch.tar.gz" -C tar-files --strip-components=1
     diff -r "$stage/usr" deb-files/usr
     diff -r "$stage/usr" tar-files/usr
+    check_icon deb-files/usr/share
+    check_icon tar-files/usr/share
 }
 
 case "${1:-}" in
@@ -42,12 +48,13 @@ case "${1:-}" in
         [[ $(dpkg --print-architecture) == "$deb_arch" && $arch != loong64 ]]
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
-        apt-get install -y --no-install-recommends adwaita-icon-theme autoconf automake binutils \
-            build-essential ca-certificates clang curl desktop-file-utils libfuse3-dev libtool libzstd-dev \
+        apt-get install -y --no-install-recommends autoconf automake binutils \
+            build-essential ca-certificates clang curl desktop-file-utils file libfuse3-dev libtool libzstd-dev \
             pkg-config squashfs-tools zlib1g-dev
         make_deb_and_tar
         apt-get install -y --no-install-recommends "$deb"
         cmp "$stage/usr/bin/$app" "/usr/bin/$app"
+        check_icon /usr/share
         check_version "/usr/bin/$app"
         check_version "tar-files/usr/bin/$app"
 
@@ -58,6 +65,11 @@ case "${1:-}" in
         linux_validate_elf "$appimage" gnu "$arch"
         "$appimage" --appimage-extract > /dev/null
         cmp "$stage/usr/bin/$app" "squashfs-root/usr/bin/$app"
+        check_icon squashfs-root/usr/share
+        app_id=io.github.hanhan666666.MQTTExplorerRust
+        cmp "squashfs-root/$app_id.desktop" "squashfs-root/usr/share/applications/$app_id.desktop"
+        cmp "squashfs-root/$app_id.png" "squashfs-root/usr/share/icons/hicolor/256x256/apps/$app_id.png"
+        cmp "squashfs-root/.DirIcon" "squashfs-root/$app_id.png"
         cmp "appimage-tools/runtime-$arch.notices" "squashfs-root/usr/share/doc/$app/APPIMAGE-RUNTIME-NOTICES"
         check_version "$appimage" --appimage-extract-and-run
 
@@ -70,12 +82,13 @@ case "${1:-}" in
         ;;
     fedora)
         [[ $(uname -m) == "$arch" && $arch != loong64 ]]
-        dnf -y install rpm-build binutils
+        dnf -y install rpm-build binutils diffutils
         package rpm
         rpm=$out/$app-$version-1.$arch.rpm
         [[ $(rpm -qp --queryformat '%{ARCH} %{VERSION} %{RELEASE}' "$rpm") == "$arch $version 1" ]]
         dnf -y install "$rpm"
         linux_validate_elf "/usr/bin/$app" gnu "$arch"
+        check_icon /usr/share
         check_version "/usr/bin/$app"
         if [[ $arch == x86_64 ]]; then
             dnf -y install dbus-daemon mesa-vulkan-drivers xorg-x11-server-Xvfb xorg-x11-xauth
@@ -92,6 +105,7 @@ case "${1:-}" in
         make_deb_and_tar
         apt-get install -y --no-install-recommends "$deb"
         cmp "$stage/usr/bin/$app" "/usr/bin/$app"
+        check_icon /usr/share
         check_version qemu-loongarch64 "/usr/bin/$app"
         check_version qemu-loongarch64 "tar-files/usr/bin/$app"
         ;;
@@ -100,6 +114,7 @@ case "${1:-}" in
         pacman --noconfirm -Syu --needed xorg-server-xvfb xorg-xauth ttf-dejavu vulkan-swrast
         pacman --noconfirm -U "$out/$app-$version-1-x86_64.pkg.tar.zst"
         cmp "$stage/usr/bin/$app" "/usr/bin/$app"
+        check_icon /usr/share
         sh "$source_dir/verify-startup.sh" "/usr/bin/$app"
         ;;
     flatpak)

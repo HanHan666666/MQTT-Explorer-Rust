@@ -68,6 +68,17 @@ plutil -lint "$plist"
 [[ $(plutil -extract CFBundleIdentifier raw -o - "$plist") == io.github.hanhan666666.MQTTExplorerRust ]] || fail 'Unexpected app bundle identifier.'
 [[ $(plutil -extract CFBundleExecutable raw -o - "$plist") == mqtt-explorer-rust ]] || fail 'Unexpected app bundle executable name.'
 [[ $(plutil -extract CFBundlePackageType raw -o - "$plist") == APPL ]] || fail 'The bundle type is not APPL.'
+[[ $(plutil -extract CFBundleIconFile raw -o - "$plist") == AppIcon.icns ]] || fail 'The app bundle does not register AppIcon.icns.'
+bash "$workspace/packaging/macos/icon.sh" > "$work/expected.icns"
+for icon in "$resources/AppIcon.icns" "$mountpoint/.VolumeIcon.icns"; do
+    [[ -f $icon && ! -L $icon ]] && cmp -s "$work/expected.icns" "$icon" || fail "Missing or different application icon: $icon"
+done
+[[ $(xcrun GetFileInfo -ac "$mountpoint") == 1 ]] || fail 'The disk image does not register its custom volume icon.'
+dimensions=$(sips -g pixelWidth -g pixelHeight "$resources/AppIcon.icns")
+grep -Eq '^[[:space:]]*pixelWidth: 256$' <<< "$dimensions" &&
+    grep -Eq '^[[:space:]]*pixelHeight: 256$' <<< "$dimensions" || fail 'macOS did not read a 256 x 256 application icon.'
+cmp -s "$workspace/apps/desktop/resources/ICON-NOTICE.txt" "$resources/ICON-NOTICE.txt" || fail 'Missing or different application icon attribution.'
+printf '%s\n' 'Verified the original application and volume icons in the mounted disk image.'
 [[ $(lipo -archs "$executable") == "$(uname -m)" ]] || fail 'Run the smoke test on a host matching the app architecture.'
 codesign --verify --strict "$app"
 "$executable" --smoke-test --data-dir "$data_dir"

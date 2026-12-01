@@ -19,6 +19,7 @@ name=mqtt-explorer-rust
 command -v makepkg >/dev/null || die 'makepkg is required (use archlinux:base-devel)'
 
 recipe_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+sh "$recipe_dir/../verify-icon.sh" "$stage/usr/share"
 archive="$name-$version-1-x86_64.pkg.tar.zst"
 destination="$output/$archive"
 mkdir -p -- "$output"
