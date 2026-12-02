@@ -1,38 +1,33 @@
 use super::*;
 use crate::time_ui::{TIME_FORMATS, format_name};
-use gpui_kit::component::{
-    button::{ButtonVariant, ButtonVariants as _},
-    menu::{DropdownMenu as _, PopupMenuItem},
-    switch::Switch,
-};
+use app_core::config::{AppSettings, ThemeMode, TopicOrder};
+use gpui_kit::component::{Icon, button::ButtonVariant, switch::Switch};
+
+const AUTO_EXPAND: [(&str, u32); 6] = [
+    ("First level only", 0),
+    ("≤ 2 topics", 2),
+    ("≤ 5 topics", 5),
+    ("≤ 15 topics", 15),
+    ("≤ 30 topics", 30),
+    ("All", 1_000_000),
+];
+const TOPIC_ORDER: [(&str, TopicOrder); 4] = [
+    ("Default", TopicOrder::Default),
+    ("Alphabetical", TopicOrder::Alphabetical),
+    ("Most messages", TopicOrder::Messages),
+    ("Most subtopics", TopicOrder::Topics),
+];
 
 impl Explorer {
     pub(super) fn settings_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
-        use app_core::config::{ThemeMode, TopicOrder};
-
-        let settings = self.settings.clone().unwrap_or_default();
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let background = cx.theme().background;
-        let foreground = cx.theme().foreground;
-        let auto_expand = match settings.auto_expand_limit {
-            0 => "First level only".to_string(),
-            1_000_000 => "All".to_string(),
-            n => format!("≤ {n} topics"),
+        let defaults;
+        let settings = match &self.settings {
+            Some(settings) => settings,
+            None => {
+                defaults = AppSettings::default();
+                &defaults
+            }
         };
-        let topic_order = match settings.topic_order {
-            TopicOrder::Default => "default",
-            TopicOrder::Alphabetical => "a-z",
-            TopicOrder::Messages => "messages",
-            TopicOrder::Topics => "topics",
-        };
-        let time_format = format_name(settings.time_format);
-        let auto_view = cx.weak_entity();
-        let order_view = cx.weak_entity();
-        let time_view = cx.weak_entity();
-        let selected_auto = settings.auto_expand_limit;
-        let selected_order = settings.topic_order;
-        let selected_time = settings.time_format;
 
         div()
             .id("settings-region")
@@ -40,306 +35,316 @@ impl Explorer {
             .aria_label("Settings")
             .w(ui_px(300., cx))
             .h_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(background)
-            .text_color(foreground)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .border_r_1()
-            .border_color(border)
+            .border_color(cx.theme().border)
             .child(
                 div()
                     .h(ui_px(64., cx))
+                    .px(ui_px(16., cx))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .border_b_1()
-                    .border_color(border)
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
                     .child(
                         Button::new("close-settings")
                             .track_focus(&self.settings_focus)
                             .ghost()
-                            .icon(IconName::ChevronRight)
+                            .icon(IconName::X)
                             .accessibility_label("Close settings")
+                            .tooltip("Close settings")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(window,cx);
+                                this.open_settings(window, cx);
                             })),
-                    )
-                    .child(div().text_xl().child("Settings")),
+                    ),
             )
             .child(
                 div()
-                    .id("settings-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
+                    .relative()
+                    .overflow_hidden()
                     .child(
                         div()
-                            .p_2()
+                            .id("settings-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings_scroll)
+                            .px(ui_px(14., cx))
+                            .py(ui_px(16., cx))
                             .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child("Auto Expand"),
-                            )
-                            .child(
-                                div().w(ui_px(150., cx)).border_b_1().border_color(muted).child(
-                                    Button::new("auto-expand")
-                                        .disabled(self.preferences_pending)
-                                        .ghost()
-                                        .w_full()
-                                        .child(div().w_full().flex().justify_between()
-                                            .child(auto_expand.clone())
-                                            .child("▾"))
-                                        .accessibility_label(format!("Auto Expand: {auto_expand}"))
-                                        .dropdown_menu(move |menu, _, cx| {
-                                            [("First level only", 0), ("≤ 2 topics", 2), ("≤ 5 topics", 5),
-                                             ("≤ 15 topics", 15), ("≤ 30 topics", 30), ("All", 1_000_000)]
-                                                .into_iter().fold(menu.min_w(ui_px(150., cx)), |menu, (label, value)| {
-                                                    let view = auto_view.clone();
-                                                    menu.item(PopupMenuItem::new(label).checked(selected_auto == value)
-                                                        .on_click(move |_, _, cx| {
-                                                            let _ = view.update(cx, |this, cx| {
-                                                                if let Some(settings) = &mut this.settings {
-                                                                    settings.auto_expand_limit = value;
-                                                                    this.persist_preferences(cx);
-                                                                }
-                                                            });
-                                                        }))
-                                                })
-                                        }),
-                                ),
-                            ),
+                            .flex_col()
+                            .gap(ui_px(18., cx))
+                            .child(self.topic_tree_settings(settings, cx))
+                            .child(self.display_settings(settings, cx))
+                            .child(self.storage_settings(settings, cx))
+                            .child(self.history_settings(cx)),
                     )
-                    .child(
-                        div()
-                            .p_2()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child("Topic Order"),
-                            )
-                            .child(
-                                div().w(ui_px(150., cx)).border_b_1().border_color(muted).child(
-                                    Button::new("topic-order")
-                                        .disabled(self.preferences_pending)
-                                        .ghost()
-                                        .w_full()
-                                        .child(div().w_full().flex().justify_between()
-                                            .child(topic_order)
-                                            .child("▾"))
-                                        .accessibility_label(format!("Topic Order: {topic_order}"))
-                                        .dropdown_menu(move |menu, _, cx| {
-                                            [("default", TopicOrder::Default), ("a-z", TopicOrder::Alphabetical),
-                                             ("messages", TopicOrder::Messages), ("topics", TopicOrder::Topics)]
-                                                .into_iter().fold(menu.min_w(ui_px(150., cx)), |menu, (label, value)| {
-                                                    let view = order_view.clone();
-                                                    menu.item(PopupMenuItem::new(label).checked(selected_order == value)
-                                                        .on_click(move |_, _, cx| {
-                                                            let _ = view.update(cx, |this, cx| {
-                                                                if let Some(settings) = &mut this.settings {
-                                                                    settings.topic_order = value;
-                                                                    this.persist_preferences(cx);
-                                                                }
-                                                            });
-                                                        }))
-                                                })
-                                        }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .p_2()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child("Time Locale"),
-                            )
-                            .child(
-                                div().w(ui_px(150., cx)).border_b_1().border_color(muted).child(
-                                    Button::new("time-locale")
-                                        .disabled(self.preferences_pending)
-                                        .ghost()
-                                        .w_full()
-                                        .child(div().w_full().flex().justify_between()
-                                            .child(time_format)
-                                            .child("▾"))
-                                        .accessibility_label(format!("Time Locale: {time_format}"))
-                                        .dropdown_menu(move |menu, _, cx| {
-                                            // Use the same instant in every example so the formats are easy to compare.
-                                            let now = std::time::SystemTime::now();
-                                            TIME_FORMATS.into_iter().fold(
-                                                menu.min_w(ui_px(150., cx)).scrollable(true),
-                                                |menu, (value, label)| {
-                                                    let view = time_view.clone();
-                                                    let label = format!("{label}  ·  {}", display_time(now, value));
-                                                    menu.item(PopupMenuItem::new(label).checked(selected_time == value)
-                                                        .on_click(move |_, _, cx| {
-                                                            let _ = view.update(cx, |this, cx| {
-                                                                if let Some(settings) = &mut this.settings {
-                                                                    settings.time_format = value;
-                                                                    this.persist_preferences(cx);
-                                                                }
-                                                            });
-                                                        }))
-                                                })
-                                        }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_3()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_sm().text_color(muted).child("Show Activity"))
-                            .child(
-                                Switch::new("show-activity")
-                                    .disabled(self.preferences_pending)
-                                    .checked(settings.show_activity)
-                                    .color(rgb(0x335c67))
-                                    .accessibility_label("Show Activity")
-                                    .tooltip("Topics blink when a new message arrives")
-                                    .on_change(cx.listener(|this, value: &bool, _, cx| {
-                                        if let Some(settings) = &mut this.settings {
-                                            settings.show_activity = *value;
-                                            this.persist_preferences(cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_3()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_sm().text_color(muted).child("Quick Preview"))
-                            .child(
-                                Switch::new("quick-preview")
-                                    .disabled(self.preferences_pending)
-                                    .checked(settings.quick_preview)
-                                    .color(rgb(0x335c67))
-                                    .accessibility_label("Quick Preview")
-                                    .tooltip("Select topics on mouse over")
-                                    .on_change(cx.listener(|this, value: &bool, _, cx| {
-                                        if let Some(settings) = &mut this.settings {
-                                            settings.quick_preview = *value;
-                                            this.persist_preferences(cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_3()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_sm().text_color(muted).child("Dark Mode"))
-                            .child(
-                                Switch::new("dark-mode")
-                                    .disabled(self.preferences_pending)
-                                    .checked(settings.theme == ThemeMode::Dark)
-                                    .color(rgb(0x335c67))
-                                    .accessibility_label("Dark Mode")
-                                    .tooltip("Enable dark theme")
-                                    .on_change(cx.listener(|this, value: &bool, _, cx| {
-                                        if let Some(settings) = &mut this.settings {
-                                            settings.theme = if *value {
-                                                ThemeMode::Dark
-                                            } else {
-                                                ThemeMode::Light
-                                            };
-                                            this.persist_preferences(cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div().border_t_1().border_color(border).p_2().flex().flex_col().gap_1()
-                            .child(Button::new("reset-pane-sizes").ghost().label("Reset pane sizes").on_click(cx.listener(|this,_,_,cx|{this.split_fraction=0.6;this.chart_fraction=0.42;cx.notify();})))
-                            .child(Button::new("settings-charts-toggle").ghost().label(self.charts_toggle_label()).on_click(cx.listener(|this, _, _, cx| this.toggle_charts(cx))))
-                            .child(Button::new("clear-local-history").ghost().label("Clear connection history").disabled(self.selected_connection.is_none()).on_click(cx.listener(|this,_,window,cx|this.confirm_clear(false,window,cx))))
-                            .child(
-                                Button::new("clear-all-history")
-                                    .ghost()
-                                    .icon(IconName::Trash)
-                                    .label(if self.clearing_all_history {
-                                        "Clearing local history…"
-                                    } else {
-                                        "Clear all history"
-                                    })
-                                    .disabled(self.core.is_none() || self.clearing_all_history)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_clear_all_history(window, cx);
-                                    })),
-                            )
-                    )
-                    .child(
-                        div().border_t_1().border_color(border).px_2().pt_2().child(
-                            Button::new("storage-settings")
-                                .ghost()
-                                .label(if self.storage_settings_open {
-                                    "▾  Storage"
-                                } else {
-                                    "▸  Storage"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.storage_settings_open = !this.storage_settings_open;
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .when(self.storage_settings_open, |d| {
-                        d.child(
-                            div()
-                                .p_2()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .when(self.snapshot.as_ref().is_some_and(|s| s.memory_profile == app_core::MemoryProfile::Compact), |d| {
-                                    let bytes = app_core::MemoryProfile::Compact.hot_bytes(&settings);
-                                    let limit = if bytes.is_multiple_of(1024 * 1024) {
-                                        format!("{} MiB", bytes / (1024 * 1024))
-                                    } else {
-                                        format!("{bytes} bytes")
-                                    };
-                                    d.child(div().text_sm().text_color(muted).child(format!("Compact mode · Hot cache limit {limit}")))
-                                })
-                                .child(div().text_sm().child("Hot payload budget (bytes)"))
-                                .child(
-                                    text_menu::input(&self.fields.hot_limit, |input| input.aria_label("Hot budget bytes")),
-                                )
-                                .child(
-                                    Button::new("save-storage-settings")
-                                        .disabled(self.preferences_pending)
-                                        .label("Save hot payload budget")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.save_settings(cx)),
-                                        ),
-                                ),
-                        )
-                    }),
+                    .child(Scrollbar::vertical(&self.settings_scroll).mode(ScrollbarMode::Hover)),
             )
             .into_any_element()
+    }
+
+    fn topic_tree_settings(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Stateful<Div> {
+        let auto_expand = settings.auto_expand_limit;
+        let expand_label = choice_label(&AUTO_EXPAND, auto_expand)
+            .map(SharedString::from)
+            .unwrap_or_else(|| format!("≤ {auto_expand} topics").into());
+        let order = settings.topic_order;
+        let order_label = choice_label(&TOPIC_ORDER, order).unwrap_or("Default");
+        settings_section("settings-tree", "Topic tree", cx).child(
+            settings_card(cx)
+                .child(settings_row(cx).child("Auto Expand").child(setting_choice(
+                    self.select_button("auto-expand", "Auto Expand", expand_label, cx),
+                    auto_expand,
+                    &AUTO_EXPAND,
+                    |settings, limit| settings.auto_expand_limit = limit,
+                    cx,
+                )))
+                .child(settings_row(cx).child("Topic Order").child(setting_choice(
+                    self.select_button("topic-order", "Topic Order", order_label, cx),
+                    order,
+                    &TOPIC_ORDER,
+                    |settings, order| settings.topic_order = order,
+                    cx,
+                )))
+                .child(
+                    settings_row(cx).child("Show Activity").child(
+                        self.setting_switch(
+                            "show-activity",
+                            "Show Activity",
+                            settings.show_activity,
+                        )
+                        .tooltip("Highlight topics when a new message arrives")
+                        .on_change(cx.listener(
+                            |this, value: &bool, _, cx| {
+                                if let Some(settings) = &mut this.settings {
+                                    settings.show_activity = *value;
+                                    this.persist_preferences(cx);
+                                }
+                            },
+                        )),
+                    ),
+                )
+                .child(
+                    settings_row(cx).child("Quick Preview").child(
+                        self.setting_switch(
+                            "quick-preview",
+                            "Quick Preview",
+                            settings.quick_preview,
+                        )
+                        .tooltip("Select topics when the pointer moves over them")
+                        .on_change(cx.listener(
+                            |this, value: &bool, _, cx| {
+                                if let Some(settings) = &mut this.settings {
+                                    settings.quick_preview = *value;
+                                    this.persist_preferences(cx);
+                                }
+                            },
+                        )),
+                    ),
+                ),
+        )
+    }
+
+    fn display_settings(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Stateful<Div> {
+        let view = cx.weak_entity();
+        let time = settings.time_format;
+        settings_section("settings-display", "Display & layout", cx).child(
+            settings_card(cx)
+                .child(
+                    settings_row(cx).child("Time Locale").child(
+                        self.select_button("time-locale", "Time Locale", format_name(time), cx)
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                let now = SystemTime::now();
+                                TIME_FORMATS.into_iter().fold(
+                                    menu.scrollable(true),
+                                    |menu, (value, label)| {
+                                        let view = view.clone();
+                                        let label =
+                                            format!("{label}  ·  {}", display_time(now, value));
+                                        menu.item(
+                                            PopupMenuItem::new(label)
+                                                .checked(time == value)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        if let Some(settings) = &mut this.settings {
+                                                            settings.time_format = value;
+                                                            this.persist_preferences(cx);
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                    },
+                                )
+                            }),
+                    ),
+                )
+                .child(
+                    settings_row(cx).child("Dark Mode").child(
+                        self.setting_switch(
+                            "dark-mode",
+                            "Dark Mode",
+                            settings.theme == ThemeMode::Dark,
+                        )
+                        .tooltip("Enable dark theme")
+                        .on_change(cx.listener(
+                            |this, value: &bool, _, cx| {
+                                if let Some(settings) = &mut this.settings {
+                                    settings.theme = if *value {
+                                        ThemeMode::Dark
+                                    } else {
+                                        ThemeMode::Light
+                                    };
+                                    this.persist_preferences(cx);
+                                }
+                            },
+                        )),
+                    ),
+                )
+                .child(settings_separator(cx))
+                .child(
+                    action_row(
+                        "settings-charts-toggle",
+                        self.charts_toggle_label(),
+                        IconName::ChartNoAxesColumn,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_charts(cx))),
+                )
+                .child(
+                    action_row(
+                        "reset-pane-sizes",
+                        "Reset pane sizes",
+                        IconName::RefreshCw,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.split_fraction = 0.6;
+                        this.chart_fraction = 0.42;
+                        cx.notify();
+                    })),
+                ),
+        )
+    }
+
+    fn storage_settings(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Stateful<Div> {
+        let open = self.storage_settings_open;
+        settings_section("settings-storage", "Storage", cx).child(
+            settings_card(cx)
+                .child(
+                    div()
+                        .id("storage-settings")
+                        .focusable()
+                        .tab_stop(true)
+                        .role(Role::Button)
+                        .aria_label("Payload cache")
+                        .aria_expanded(open)
+                        .cursor_pointer()
+                        .rounded_md()
+                        .hover(|row| row.bg(cx.theme().accent))
+                        .focus(|row| row.bg(cx.theme().accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.storage_settings_open = !this.storage_settings_open;
+                            cx.notify();
+                        }))
+                        .child(settings_row(cx).child("Payload cache").child(
+                            Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                                .size(ui_px(14., cx))
+                                .text_color(cx.theme().muted_foreground),
+                        )),
+                )
+                .when(open, |card| {
+                    card.child(
+                        div()
+                            .px(ui_px(8., cx))
+                            .py(ui_px(6., cx))
+                            .flex()
+                            .flex_col()
+                            .gap(ui_px(7., cx))
+                            .text_sm()
+                            .child("Hot payload budget (bytes)")
+                            .child(settings_hint("Limits the in-memory payload cache, not disk history. Saving disconnects active sessions.", cx))
+                            .when(self.snapshot.as_ref().is_some_and(|snapshot| snapshot.memory_profile == app_core::MemoryProfile::Compact), |body| {
+                                let bytes = app_core::MemoryProfile::Compact.hot_bytes(settings);
+                                let limit = if bytes.is_multiple_of(1024 * 1024) {
+                                    format!("{} MiB", bytes / (1024 * 1024))
+                                } else {
+                                    format!("{bytes} bytes")
+                                };
+                                body.child(settings_hint(format!("Compact mode · Hot cache limit {limit}"), cx))
+                            })
+                            .child(text_menu::input(&self.fields.hot_limit, |input| input.aria_label("Hot payload budget in bytes")))
+                            .child(
+                                Button::new("save-storage-settings")
+                                    .label("Save hot payload budget")
+                                    .disabled(self.preferences_pending)
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                            ),
+                    )
+                }),
+        )
+    }
+
+    fn history_settings(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let clearing = self.clearing_all_history;
+        settings_section("settings-history", "Local history", cx).child(
+            settings_card(cx)
+                .child(div().px(ui_px(8., cx)).py(ui_px(4., cx)).child(settings_hint(
+                    "Clears messages on this device only. Broker data and connection settings are kept.", cx,
+                )))
+                .child(action_row("clear-local-history", "Clear connection history", IconName::Trash, cx)
+                    .disabled(self.selected_connection.is_none() || clearing)
+                    .on_click(cx.listener(|this, _, window, cx| this.confirm_clear(false, window, cx))))
+                .child(action_row(
+                    "clear-all-history",
+                    if clearing { "Clearing local history…" } else { "Clear all history" },
+                    IconName::Trash,
+                    cx,
+                )
+                    .danger()
+                    .outline()
+                    .disabled(self.core.is_none() || clearing)
+                    .on_click(cx.listener(|this, _, window, cx| this.confirm_clear_all_history(window, cx)))),
+        )
+    }
+
+    fn select_button(
+        &self,
+        id: &'static str,
+        label: &str,
+        value: impl Into<SharedString>,
+        cx: &App,
+    ) -> Button {
+        let value = value.into();
+        Button::new(id)
+            .h(ui_px(30., cx))
+            .w(ui_px(128., cx))
+            .px(ui_px(8., cx))
+            .disabled(self.preferences_pending)
+            .accessibility_label(format!("{label}: {value}"))
+            .child(div().min_w_0().flex_1().truncate().child(value))
+            .dropdown_caret(true)
+    }
+
+    fn setting_switch(&self, id: &'static str, label: &'static str, checked: bool) -> Switch {
+        Switch::new(id)
+            .disabled(self.preferences_pending)
+            .checked(checked)
+            .color(rgb(button_ui::TEAL))
+            .accessibility_label(label)
     }
 
     fn confirm_clear_all_history(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -391,4 +396,113 @@ impl Explorer {
                 })
         });
     }
+}
+
+fn choice_label<T: Copy + Eq>(options: &[(&'static str, T)], selected: T) -> Option<&'static str> {
+    options
+        .iter()
+        .find_map(|&(label, value)| (selected == value).then_some(label))
+}
+
+fn setting_choice<T: Copy + Eq + 'static>(
+    trigger: Button,
+    selected: T,
+    options: &'static [(&'static str, T)],
+    apply: fn(&mut AppSettings, T),
+    cx: &Context<Explorer>,
+) -> impl IntoElement + use<T> {
+    let view = cx.weak_entity();
+    trigger.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+        options
+            .iter()
+            .fold(menu.min_w(ui_px(148., cx)), |menu, &(label, value)| {
+                let view = view.clone();
+                menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(selected == value)
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                if let Some(settings) = &mut this.settings {
+                                    apply(settings, value);
+                                    this.persist_preferences(cx);
+                                }
+                            });
+                        }),
+                )
+            })
+    })
+}
+
+fn settings_section(id: &'static str, label: &'static str, cx: &App) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Group)
+        .aria_label(label)
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(ui_px(6., cx))
+        .child(
+            div()
+                .px(ui_px(3., cx))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label),
+        )
+}
+
+fn settings_card(cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(ui_px(2., cx))
+        .p(ui_px(4., cx))
+        .rounded(ui_px(8., cx))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx
+            .theme()
+            .background
+            .blend(cx.theme().foreground.opacity(0.035)))
+}
+
+fn settings_row(cx: &App) -> Div {
+    div()
+        .min_h(ui_px(34., cx))
+        .px(ui_px(8., cx))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(ui_px(6., cx))
+        .text_sm()
+}
+
+fn settings_separator(cx: &App) -> Div {
+    div().mx(ui_px(8., cx)).h(px(1.)).bg(cx.theme().border)
+}
+
+fn settings_hint(message: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(message.into())
+}
+
+fn action_row(id: &'static str, label: &'static str, icon: IconName, cx: &App) -> Button {
+    Button::new(id)
+        .ghost()
+        .h(ui_px(32., cx))
+        .px(ui_px(8., cx))
+        .w_full()
+        .accessibility_label(label)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(ui_px(8., cx))
+                .child(Icon::new(icon).size(ui_px(14., cx)).flex_shrink_0())
+                .child(div().min_w_0().truncate().child(label)),
+        )
 }
