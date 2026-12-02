@@ -316,18 +316,30 @@ impl Explorer {
                         },
                     )))
                     .child(
-                        self.select_button(
-                            "hot-budget-unit",
-                            "Hot payload budget unit",
-                            unit.label(),
-                            cx,
-                        )
-                        .w(ui_px(64., cx))
-                        .h(height)
-                        .disabled(disabled)
-                        .dropdown_menu_with_anchor(
-                            Anchor::TopRight,
-                            move |menu, _, _| {
+                        Button::new("hot-budget-unit")
+                            .w(ui_px(76., cx))
+                            .h(height)
+                            .px(ui_px(10., cx))
+                            .disabled(disabled)
+                            .accessibility_label(format!(
+                                "Hot payload budget unit: {}",
+                                unit.label()
+                            ))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(ui_px(6., cx))
+                                    .child(div().flex_shrink_0().child(unit.label()))
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(ui_px(14., cx))
+                                            .flex_shrink_0(),
+                                    ),
+                            )
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                                 BudgetUnit::ALL.into_iter().fold(menu, |menu, choice| {
                                     let view = view.clone();
                                     menu.item(
@@ -340,8 +352,7 @@ impl Explorer {
                                             }),
                                     )
                                 })
-                            },
-                        ),
+                            }),
                     ),
             )
             .when_some(self.hot_budget_error.clone(), |editor, error| {
