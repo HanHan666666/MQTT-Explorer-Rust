@@ -17,6 +17,7 @@ Beyond reproducing the classic feature set, this implementation also introduces 
 - **Compressed Payload Decompression (`LZ4`, `Gzip`, `Zstd`):** Automatically detects or lets you manually select **LZ4** (Frame & Block), **Gzip**, and **Zstandard (`zstd`)** decompression via `Value → … → Decode as…`, integrated across Value previews and diffs, Topic Tree and History summaries, live charts, and CSV / JSONL exports while keeping original wire bytes intact on disk.
 - **Open and Compare Payloads Externally:** Use `↗` in the Value panel to inspect a full payload in your default app or compare two messages in a tool such as VS Code, IntelliJ IDEA, Zed, WinMerge, or Beyond Compare.
 - **Message History Export (`CSV` & `JSONL`):** Export topic message history to **CSV** or **JSONL** with one click, automatically applying your active decompression mode (`LZ4`, `Gzip`, `Zstd`).
+- **Low-Memory Compact Mode for Embedded Linux:** Automatically engages on `<= 2 GiB` Linux systems (such as Raspberry Pi), scaling the hot payload cache down to 16 MiB so the client stays responsive on resource-constrained devices.
 
 > [!NOTE]
 > **Development status: functional alpha.** Core broker connections, topic browsing, payload inspection/decompression, live charting, publishing, and history export are implemented and exercised on Windows and headless Linux, while full cross-platform v1 acceptance gates remain open. See [validation status](docs/VALIDATION.md) and [reference layout differences](docs/design/reference-layout.md) for verified behavior and known limits.

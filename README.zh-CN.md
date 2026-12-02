@@ -17,6 +17,7 @@
 - **压缩消息解压（支持 `LZ4`、`Gzip`、`Zstd`）：** 支持自动识别或通过 `Value → … → Decode as…` 手动选择 **LZ4**（Frame / Block）、**Gzip** 与 **Zstandard (`zstd`)** 解压，全面打通 Value 预览与差异对比、主题树与历史行摘要、实时图表采样以及 CSV / JSONL 导出（本地存储仍保留原始字节）。
 - **调用外部工具打开与对比 Payload：** 点击 Value 面板中的 `↗`，即可用系统默认应用查看完整消息内容，或直接调用 VS Code、IntelliJ IDEA、Zed、WinMerge、Beyond Compare 等外部工具进行消息差异对比。
 - **历史消息导出（支持 `CSV` 与 `JSONL`）：** 支持将主题历史消息一键导出为 **CSV** 或 **JSONL** 格式，并自动沿用当前的解压模式（`LZ4`、`Gzip`、`Zstd`）。
+- **面向低内存嵌入式设备的 Compact 模式：** 专为树莓派（Raspberry Pi）等资源受限的 Linux 设备适配优化，在 `<= 2 GiB` 内存环境下自动将热缓存上限收敛至 16 MiB，确保小内存设备也能稳定流畅运行。
 
 > [!NOTE]
 > **当前状态：可用 Alpha 版本（Functional Alpha）。** 核心 Broker 连接、主题树浏览、Payload 解析与解压、实时折线图、消息发布与历史导出等功能均已实现并在 Windows 与无头 Linux（Xvfb）环境完成多轮验证；完整的三平台 v1 验收门禁仍在推进中。详见 [验证状态（英文）](docs/VALIDATION.md) 与 [参考布局对比（英文）](docs/design/reference-layout.md)。
