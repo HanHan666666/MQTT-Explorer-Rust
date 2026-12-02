@@ -2,11 +2,15 @@
 
 English | [简体中文](README.zh-CN.md)
 
+[![Latest Release](https://img.shields.io/github/v/release/HanHan666666/MQTT-Explorer-Rust?include_prereleases&label=release)](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest)
+[![License: CC BY-ND 4.0](https://img.shields.io/badge/License-CC%20BY--ND%204.0-lightgrey.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest)
+
 [Download for Windows, macOS, or Linux](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest) · [Packaging and Linux compatibility](packaging/README.md)
 
-A native desktop MQTT client for Windows, macOS, and Linux, built in Rust with [GPUI](https://gpui-kit.com/) to recreate the classic Electron-based [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) workflow without Electron or Chromium overhead.
+**A 1:1 native Rust remake of the original Electron [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer), striving to faithfully restore a 1:1 user experience—without Electron or Chromium overhead.**
 
-This repository is an **independent Rust implementation** written from scratch: I have done my best to faithfully reproduce MQTT Explorer's features, compact two-pane layout, stacked sidebar panels, connection modal, charting, diff view, and overall user experience as close to 1:1 as possible, while also making targeted optimizations under the hood—including an async Rust core, bounded memory caches, and SQLite WAL persistence. The unchanged classic application icon is [attributed separately](apps/desktop/resources/ICON-NOTICE.txt); no upstream application code is included.
+Built from scratch in Rust with [GPUI](https://gpui-kit.com/), this independent cross-platform desktop **MQTT 3.1.1 & 5.0 client** (and lightweight Electron alternative) for Windows, macOS, and Linux recreates MQTT Explorer's classic two-pane layout, stacked sidebar panels, connection manager, live charting, and diff view, while adding under-the-hood improvements such as an async Rust core, bounded memory caches, and SQLite WAL persistence. The unchanged classic application icon is [attributed separately](apps/desktop/resources/ICON-NOTICE.txt); no upstream application code is included.
 
 Beyond reproducing the classic feature set, this implementation also introduces new capabilities:
 - **Persistent Message History & Workspace State:** Archives message history in a local SQLite WAL database so you can reopen and browse offline history across restarts, while persisting connection profiles, subscription filters, pinned chart definitions/settings, and UI preferences.

@@ -2,15 +2,20 @@
 
 [English](README.md) | 简体中文
 
+[![Latest Release](https://img.shields.io/github/v/release/HanHan666666/MQTT-Explorer-Rust?include_prereleases&label=release)](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest)
+[![License: CC BY-ND 4.0](https://img.shields.io/badge/License-CC%20BY--ND%204.0-lightgrey.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest)
+
 [下载 Windows、macOS 或 Linux 版本](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest) · [打包与 Linux 兼容性（英文）](packaging/README.md)
 
-一个面向 Windows、macOS 和 Linux 的原生桌面 MQTT 客户端，使用 **Rust** 与 [GPUI](https://gpui-kit.com/) 构建，旨在完整复刻经典 Electron 版 [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) 的界面布局、核心交互与工作流，同时摆脱 Electron / Chromium 的运行开销。
+**本项目使用 Rust 1:1 复刻原版 Electron [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) 应用，致力于在摆脱 Electron / Chromium 运行开销的同时，努力还原 1:1 的经典用户体验。**
 
-本项目是一个**从零独立编写的 Rust 原生实现**：作者尽可能地 1:1 还原原版 MQTT Explorer 的所有功能、经典的紧凑双栏结构、右侧堆叠面板、连接管理弹窗、实时图表、消息 Diff 对比以及整体使用体验，并在此基础上结合异步 Rust 核心、有界内存缓存与 SQLite WAL 本地持久化进行了多项优化。
+作为一个**从零独立编写的原生桌面 MQTT 客户端**（支持 Windows、macOS 与 Linux，兼容 MQTT 3.1.1 / 5.0），项目基于 Rust 与 [GPUI](https://gpui-kit.com/) 构建，完整还原了原版经典的紧凑双栏布局、右侧堆叠面板、连接管理弹窗、实时折线图与消息 Diff 对比，并结合异步 Rust 核心、有界内存缓存与 SQLite WAL 本地持久化进行了底层性能优化。
 
-在复刻原版核心能力的基础上，还额外新增了以下特性：
+在 1:1 复刻原版核心能力的基础上，还额外新增了以下特性：
 - **保持消息历史与工作区状态：** 基于本地 SQLite WAL 持久化归档消息历史，重启或断开连接后仍可离线浏览与检索历史记录；同时持久保存连接配置、订阅过滤器、已固定的图表配置/样式以及界面偏好设置。
 - **压缩消息解压（支持 `LZ4`、`Gzip`、`Zstd`）：** 支持自动识别或通过 `Value → … → Decode as…` 手动选择 **LZ4**（Frame / Block）、**Gzip** 与 **Zstandard (`zstd`)** 解压，全面打通 Value 预览与差异对比、主题树与历史行摘要、实时图表采样以及 CSV / JSONL 导出（本地存储仍保留原始字节）。
+- **调用外部工具打开与对比 Payload：** 点击 Value 面板中的 `↗`，即可用系统默认应用查看完整消息内容，或直接调用 VS Code、IntelliJ IDEA、Zed、WinMerge、Beyond Compare 等外部工具进行消息差异对比。
 
 > [!NOTE]
 > **当前状态：可用 Alpha 版本（Functional Alpha）。** 核心 Broker 连接、主题树浏览、Payload 解析与解压、实时折线图、消息发布与历史导出等功能均已实现并在 Windows 与无头 Linux（Xvfb）环境完成多轮验证；完整的三平台 v1 验收门禁仍在推进中。详见 [验证状态（英文）](docs/VALIDATION.md) 与 [参考布局对比（英文）](docs/design/reference-layout.md)。
