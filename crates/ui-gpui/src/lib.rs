@@ -1,5 +1,6 @@
 //! Native GPUI presentation over the application facade.
 mod accessibility_ui;
+mod budget_unit;
 mod button_ui;
 mod chart_data;
 mod chart_fields;
@@ -32,6 +33,7 @@ mod value_open;
 pub use value_open::{ExternalDiff, ExternalDiffAction, ExternalDiffTool, ExternalValueOpener};
 
 use app_core::{CoreHandle, Format, Snapshot};
+use budget_unit::BudgetUnit;
 use connection_ui::TransportChoice;
 use domain::{
     ConnectionId, ConnectionProfile, MessageId, MessageMeta, ProtocolVersion, ProxyKind,
@@ -340,6 +342,8 @@ pub struct Explorer {
     settings_open: bool,
     drawer_open: bool,
     storage_settings_open: bool,
+    hot_budget_unit: BudgetUnit,
+    hot_budget_error: Option<String>,
     preferences_revision: u64,
     preferences_pending: bool,
     persisted_settings: Option<app_core::config::AppSettings>,
@@ -485,6 +489,11 @@ impl Explorer {
                 }
             }));
         }
+        subscriptions.push(cx.subscribe(&fields.hot_limit, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) && this.hot_budget_error.take().is_some() {
+                cx.notify();
+            }
+        }));
         for state in [
             &fields.name,
             &fields.host,
@@ -675,6 +684,8 @@ impl Explorer {
             settings_open: false,
             drawer_open: false,
             storage_settings_open: false,
+            hot_budget_unit: BudgetUnit::default(),
+            hot_budget_error: None,
             preferences_revision: 0,
             preferences_pending: false,
             persisted_settings: None,
@@ -740,13 +751,13 @@ impl Explorer {
         {
             let first = self.settings.is_none();
             if self.settings_open
-                && let Some(old) = &self.settings
-                && old.hot_bytes != snapshot.preferences.hot_bytes
+                && self.settings.as_ref().map(|old| old.hot_bytes)
+                    != Some(snapshot.preferences.hot_bytes)
             {
-                self.fields.hot_limit.update(cx, |s, cx| {
-                    s.set_value(snapshot.preferences.hot_bytes.to_string(), window, cx)
-                });
-                self.notice = "The hot payload budget was updated in another window".into();
+                self.sync_hot_budget_field(snapshot.preferences.hot_bytes, window, cx);
+                if !first {
+                    self.notice = "The hot payload budget was updated in another window".into();
+                }
             }
             self.accept_preferences((*snapshot.preferences).clone(), cx);
             if first {
@@ -1637,9 +1648,7 @@ impl Explorer {
         if self.settings_open
             && let Some(settings) = &self.settings
         {
-            self.fields.hot_limit.update(cx, |s, cx| {
-                s.set_value(settings.hot_bytes.to_string(), window, cx)
-            });
+            self.sync_hot_budget_field(settings.hot_bytes, window, cx);
         }
         cx.notify();
     }
@@ -1761,28 +1770,6 @@ impl Explorer {
             });
         })
         .detach();
-    }
-    fn save_settings(&mut self, cx: &mut Context<Self>) {
-        if self.preferences_pending {
-            return;
-        }
-        let Some(mut settings) = self.settings.clone() else {
-            return;
-        };
-        let Ok(hot) = self.fields.hot_limit.read(cx).value().parse::<u64>() else {
-            self.error = Some("Enter the hot payload budget as a whole number of bytes".into());
-            cx.notify();
-            return;
-        };
-        settings.hot_bytes = hot;
-        if let Err(error) = settings.validate() {
-            self.error = Some(error.to_string());
-            cx.notify();
-            return;
-        }
-        self.settings = Some(settings);
-        self.persist_preferences(cx);
-        cx.notify();
     }
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor_saving || self.connecting_profile.is_some() {

@@ -90,7 +90,7 @@ The toolbar menu opens a persistent 300-pixel Settings drawer that shifts the wo
 
 Like the Electron version, localized times use the computer's clock and the Time Locale menu previews the formatting. The native menu offers a subset of its explicit locale choices. `sys-locale` supplies the OS locale; Chrono provides the local time zone conversion and locale data for formatting.
 
-Under **Storage → Payload cache**, enter the hot payload budget in bytes. Changing it stops active sessions; reconnect them afterward. The hot budget is not a total process-memory bound and does not limit the on-disk archive.
+Under **Storage → Payload cache**, enter a number and choose **MB**, **GB**, **MiB**, **GiB**, or **B**. The default 256 MiB is unchanged. MB and GB use powers of 1,000; MiB and GiB use powers of 1,024. Changing the unit converts the current entry without saving or changing its capacity in bytes. Fractional amounts, such as `0.5 GiB`, are accepted and rounded to the nearest byte. Saving a different budget stops active sessions; reconnect them afterward. The hot budget is not a total process-memory bound and does not limit the on-disk archive.
 
 On small Linux systems, **Settings → Storage** also shows the effective hot cache limit in **Compact mode**. The editable field is your saved budget. The smaller machine-specific limit applies while Compact is active. See [configuration](core/config.md) to select a profile manually.
 

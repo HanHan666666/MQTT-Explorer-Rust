@@ -275,8 +275,8 @@ impl Explorer {
                             .flex_col()
                             .gap(ui_px(7., cx))
                             .text_sm()
-                            .child("Hot payload budget (bytes)")
-                            .child(settings_hint("Limits the in-memory payload cache, not disk history. Saving disconnects active sessions.", cx))
+                            .child("Hot payload budget")
+                            .child(settings_hint("Limits the in-memory payload cache, not disk history. Changing the budget disconnects active sessions.", cx))
                             .when(self.snapshot.as_ref().is_some_and(|snapshot| snapshot.memory_profile == app_core::MemoryProfile::Compact), |body| {
                                 let bytes = app_core::MemoryProfile::Compact.hot_bytes(settings);
                                 let limit = if bytes.is_multiple_of(1024 * 1024) {
@@ -286,16 +286,153 @@ impl Explorer {
                                 };
                                 body.child(settings_hint(format!("Compact mode · Hot cache limit {limit}"), cx))
                             })
-                            .child(text_menu::input(&self.fields.hot_limit, |input| input.aria_label("Hot payload budget in bytes")))
-                            .child(
-                                Button::new("save-storage-settings")
-                                    .label("Save hot payload budget")
-                                    .disabled(self.preferences_pending)
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
-                            ),
+                            .child(self.hot_budget_editor(cx)),
                     )
                 }),
         )
+    }
+
+    fn hot_budget_editor(&self, cx: &mut Context<Self>) -> Div {
+        let unit = self.hot_budget_unit;
+        let disabled = self.preferences_pending || self.settings.is_none();
+        let view = cx.weak_entity();
+        let height = ui_px(32., cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui_px(8., cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(ui_px(6., cx))
+                    .child(div().flex_1().min_w_0().child(text_menu::input(
+                        &self.fields.hot_limit,
+                        |input| {
+                            input
+                                .h(height)
+                                .disabled(disabled)
+                                .aria_label(format!("Hot payload budget in {}", unit.label()))
+                        },
+                    )))
+                    .child(
+                        self.select_button(
+                            "hot-budget-unit",
+                            "Hot payload budget unit",
+                            unit.label(),
+                            cx,
+                        )
+                        .w(ui_px(64., cx))
+                        .h(height)
+                        .disabled(disabled)
+                        .dropdown_menu_with_anchor(
+                            Anchor::TopRight,
+                            move |menu, _, _| {
+                                BudgetUnit::ALL.into_iter().fold(menu, |menu, choice| {
+                                    let view = view.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(choice.label())
+                                            .checked(unit == choice)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.change_hot_budget_unit(choice, window, cx);
+                                                });
+                                            }),
+                                    )
+                                })
+                            },
+                        ),
+                    ),
+            )
+            .when_some(self.hot_budget_error.clone(), |editor, error| {
+                editor.child(
+                    div()
+                        .id("hot-budget-error")
+                        .role(Role::Alert)
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
+            })
+            .child(
+                Button::new("save-storage-settings")
+                    .label("Save hot payload budget")
+                    .disabled(disabled)
+                    .on_click(cx.listener(|this, _, _, cx| this.save_hot_budget(cx))),
+            )
+    }
+
+    pub(super) fn sync_hot_budget_field(
+        &mut self,
+        bytes: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let amount = self.hot_budget_unit.format(bytes);
+        self.hot_budget_error = None;
+        self.fields
+            .hot_limit
+            .update(cx, |state, cx| state.set_value(amount, window, cx));
+    }
+
+    fn change_hot_budget_unit(
+        &mut self,
+        unit: BudgetUnit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hot_budget_unit == unit || self.preferences_pending {
+            return;
+        }
+        let amount = self.fields.hot_limit.read(cx).value();
+        if amount.trim().is_empty() {
+            self.hot_budget_unit = unit;
+            self.hot_budget_error = None;
+        } else {
+            match self.hot_budget_unit.parse(&amount) {
+                Ok(bytes) => {
+                    self.hot_budget_unit = unit;
+                    self.sync_hot_budget_field(bytes, window, cx);
+                }
+                Err(error) => self.hot_budget_error = Some(error.into()),
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_hot_budget(&mut self, cx: &mut Context<Self>) {
+        if self.preferences_pending {
+            return;
+        }
+        let Some(mut settings) = self.settings.clone() else {
+            return;
+        };
+        let amount = self.fields.hot_limit.read(cx).value();
+        let result = self
+            .hot_budget_unit
+            .parse(&amount)
+            .map_err(str::to_owned)
+            .and_then(|bytes| {
+                if bytes < settings.max_payload_bytes {
+                    let min = BudgetUnit::Mebibytes;
+                    return Err(format!(
+                        "Enter at least {} {} to fit one maximum-size payload.",
+                        min.format(settings.max_payload_bytes),
+                        min.label()
+                    ));
+                }
+                settings.hot_bytes = bytes;
+                settings.validate().map_err(|error| error.to_string())
+            });
+        match result {
+            Ok(()) => {
+                self.hot_budget_error = None;
+                self.settings = Some(settings);
+                self.persist_preferences(cx);
+            }
+            Err(error) => self.hot_budget_error = Some(error),
+        }
+        cx.notify();
     }
 
     fn history_settings(&self, cx: &mut Context<Self>) -> Stateful<Div> {
