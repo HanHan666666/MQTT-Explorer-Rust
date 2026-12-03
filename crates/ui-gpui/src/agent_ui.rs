@@ -441,25 +441,12 @@ impl Explorer {
                 .compact()
                 .relative()
                 .flex_shrink_0()
-                .w(ui_px(60., cx))
-                .h(ui_px(32., cx))
+                .size(ui_px(36., cx))
                 .mr(ui_px(6., cx))
                 .rounded(ui_px(8., cx))
                 .accessibility_label(label)
                 .tooltip(tooltip)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(ui_px(5., cx))
-                        .child(Icon::new(IconName::Sparkles).size(ui_px(16., cx)))
-                        .child(
-                            div()
-                                .text_size(ui_px(13., cx))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("AI"),
-                        ),
-                )
+                .child(Icon::new(IconName::Sparkles).size(ui_px(18., cx)))
                 .when(running.is_some(), |button| {
                     button.child(
                         div()
