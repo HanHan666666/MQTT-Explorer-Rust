@@ -129,6 +129,7 @@ impl Explorer {
                     ),
             )
             .child(div().flex_1())
+            .children(self.agent_pill(cx))
             .when(show_charts, |bar| {
                 let label = self.charts_toggle_label();
                 bar.child(

@@ -1,4 +1,5 @@
 //! Bounded application facade; UI code holds no database or MQTT client.
+pub mod agent;
 pub mod config;
 mod memory;
 mod onboarding;

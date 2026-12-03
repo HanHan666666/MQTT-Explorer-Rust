@@ -1,0 +1,322 @@
+pub mod ipc;
+
+use domain::{ConnectionId, MessageId, TopicFilter, TopicName};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    fmt,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+pub const FRAME_LIMIT: usize = 512 * 1024;
+pub const MAX_ROWS: usize = 100;
+pub const MAX_INLINE_BYTES: usize = 4096;
+pub const MAX_WRITE_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    #[default]
+    ReadOnly,
+    Confirm,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decode {
+    #[default]
+    Auto,
+    Original,
+    Gzip,
+    Zstd,
+    Lz4,
+    Lz4Block,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    Jsonl,
+    Csv,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct UiFocusState {
+    pub window_id: Uuid,
+    pub last_focused_at_ns: Option<i64>,
+    pub connection_id: Option<ConnectionId>,
+    pub topic: Option<String>,
+    pub selected_message: Option<MessageId>,
+    pub diff: Option<[MessageId; 2]>,
+    pub search: String,
+    pub paused: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Request {
+    Context,
+    Connections,
+    Topics {
+        connection: ConnectionId,
+        prefix: Option<String>,
+        limit: usize,
+        after: Option<String>,
+    },
+    Search {
+        connection: ConnectionId,
+        query: String,
+        limit: usize,
+        after: Option<String>,
+    },
+    History {
+        connection: ConnectionId,
+        topic: TopicName,
+        limit: usize,
+        max_bytes: usize,
+        since_ns: Option<i64>,
+        until_ns: Option<i64>,
+        cursor: Option<String>,
+        decode: Decode,
+    },
+    Message {
+        message_id: MessageId,
+        decode: Decode,
+        save_to: Option<String>,
+    },
+    Export {
+        connection: ConnectionId,
+        topic: TopicName,
+        format: Format,
+        out: String,
+        decode: Decode,
+    },
+    Focus {
+        connection: ConnectionId,
+        topic: TopicName,
+        window: Option<Uuid>,
+    },
+    Watch {
+        connection: ConnectionId,
+        filter: TopicFilter,
+        count: usize,
+        timeout_ms: u64,
+    },
+    Publish {
+        connection: ConnectionId,
+        topic: TopicName,
+        payload: String,
+        qos: u8,
+        retain: bool,
+    },
+    ClearRetained {
+        connection: ConnectionId,
+        topic: TopicName,
+    },
+    Connect {
+        connection: ConnectionId,
+    },
+    Disconnect {
+        connection: ConnectionId,
+    },
+}
+
+impl Request {
+    pub fn command(&self) -> &'static str {
+        match self {
+            Self::Context => "context",
+            Self::Connections => "connections",
+            Self::Topics { .. } => "topics",
+            Self::Search { .. } => "search",
+            Self::History { .. } => "history",
+            Self::Message { .. } => "message",
+            Self::Export { .. } => "export",
+            Self::Focus { .. } => "focus",
+            Self::Watch { .. } => "watch",
+            Self::Publish { .. } => "publish",
+            Self::ClearRetained { .. } => "clear-retained",
+            Self::Connect { .. } => "connect",
+            Self::Disconnect { .. } => "disconnect",
+        }
+    }
+
+    pub fn target(&self) -> Option<(ConnectionId, Option<&str>)> {
+        match self {
+            Self::Topics {
+                connection, prefix, ..
+            } => Some((*connection, prefix.as_deref())),
+            Self::Search { connection, .. }
+            | Self::Connect { connection }
+            | Self::Disconnect { connection } => Some((*connection, None)),
+            Self::History {
+                connection, topic, ..
+            }
+            | Self::Export {
+                connection, topic, ..
+            }
+            | Self::Focus {
+                connection, topic, ..
+            }
+            | Self::Publish {
+                connection, topic, ..
+            }
+            | Self::ClearRetained { connection, topic } => {
+                Some((*connection, Some(topic.as_str())))
+            }
+            Self::Watch {
+                connection, filter, ..
+            } => Some((*connection, Some(filter.as_str()))),
+            _ => None,
+        }
+    }
+
+    pub fn online_only(&self) -> bool {
+        self.is_write() || matches!(self, Self::Focus { .. } | Self::Watch { .. })
+    }
+
+    pub fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Self::Publish { .. }
+                | Self::ClearRetained { .. }
+                | Self::Connect { .. }
+                | Self::Disconnect { .. }
+        )
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        let size =
+            |value: &Option<String>, max| value.as_ref().is_none_or(|text| text.len() <= max);
+        let valid = match self {
+            Self::Topics {
+                prefix,
+                limit,
+                after,
+                ..
+            } => (1..=MAX_ROWS).contains(limit) && size(prefix, 65535) && size(after, 65535),
+            Self::Search {
+                query,
+                limit,
+                after,
+                ..
+            } => {
+                !query.is_empty()
+                    && query.len() <= 1024
+                    && (1..=MAX_ROWS).contains(limit)
+                    && size(after, 65535)
+            }
+            Self::History {
+                limit,
+                max_bytes,
+                since_ns,
+                until_ns,
+                cursor,
+                ..
+            } => {
+                (1..=MAX_ROWS).contains(limit)
+                    && (1..=MAX_INLINE_BYTES).contains(max_bytes)
+                    && since_ns.is_none_or(|ns| ns >= 0)
+                    && until_ns.is_none_or(|ns| ns >= 0)
+                    && !since_ns
+                        .zip(*until_ns)
+                        .is_some_and(|(since, until)| since > until)
+                    && size(cursor, 512)
+            }
+            Self::Publish { payload, qos, .. } => *qos <= 2 && payload.len() <= MAX_WRITE_BYTES,
+            Self::Watch {
+                count, timeout_ms, ..
+            } => (1..=MAX_ROWS).contains(count) && (1..=30_000).contains(timeout_ms),
+            Self::Message { save_to, .. } => save_to
+                .as_ref()
+                .is_none_or(|path| !path.is_empty() && path.len() <= 4096),
+            Self::Export { out, .. } => !out.is_empty() && out.len() <= 4096,
+            _ => true,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                "Arguments exceed a limit or are inconsistent.",
+            ))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Code {
+    AgentDisabled,
+    AppNotRunning,
+    PermissionDenied,
+    Busy,
+    HistoryInvalidated,
+    InvalidArguments,
+    NotFound,
+    Io,
+    Decode,
+    Connection,
+    Internal,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Error {
+    pub code: Code,
+    pub message: String,
+}
+impl Error {
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(Code::InvalidArguments, message)
+    }
+}
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+impl std::error::Error for Error {}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Online,
+    Offline,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Response {
+    pub mode: Mode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+}
+impl Response {
+    pub fn new(mode: Mode, result: Result<Value, Error>) -> Self {
+        match result {
+            Ok(data) => Self {
+                mode,
+                data: Some(data),
+                error: None,
+            },
+            Err(error) => Self {
+                mode,
+                data: None,
+                error: Some(error),
+            },
+        }
+    }
+}
+
+pub fn timestamp(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
+        .unwrap_or(0)
+}

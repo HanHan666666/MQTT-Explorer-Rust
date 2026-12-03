@@ -5,6 +5,7 @@
     windows_subsystem = "windows"
 )]
 
+mod agent;
 mod external_values;
 mod instance;
 mod shutdown;
@@ -78,9 +79,10 @@ fn open_explorer(core: &CoreHandle, cx: &mut App) -> Result<(), Box<dyn std::err
         ..Default::default()
     };
     let handle = core.for_window();
-    let (window_handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
+    let (window_handle, explorer) = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| ui_gpui::Explorer::new(Ok(handle), window, cx))
     })?;
+    ui_gpui::AgentUi::register(window_handle, &explorer, cx);
     window_handle.update(cx, |_, window, cx| {
         window.set_window_title(APP_NAME);
         window.on_window_should_close(cx, |window, cx| {
@@ -114,11 +116,22 @@ fn run(
         return Ok(());
     };
     let controller = if initialize_profiles {
-        CoreHandle::open_desktop(dir)?
+        CoreHandle::open_desktop(dir.clone())?
     } else {
-        CoreHandle::open(dir)?
+        CoreHandle::open(dir.clone())?
     };
     let requests = primary.requests.clone();
+    let agent_service = if smoke_test {
+        None
+    } else {
+        match agent::Service::start(dir.clone(), controller.clone()) {
+            Ok(service) => Some(service),
+            Err(error) => {
+                tracing::warn!(%error, "Could not start Agent Integration");
+                None
+            }
+        }
+    };
 
     let application = gpui_kit::application()
         // The full catalog includes the workspace's pause, transport and action
@@ -137,6 +150,7 @@ fn run(
             }
         });
     }
+    let agent_ui = agent_service.as_ref().map(agent::Service::events);
     application.run(move |cx| {
         cx.set_app_identity(APP_ID, APP_NAME);
         gpui_kit::init(cx);
@@ -144,6 +158,9 @@ fn run(
         external_values::install(cx);
         shutdown::install(controller.clone(), cx);
         update::install(cx);
+        if let Some(events) = agent_ui {
+            agent::install(dir, events, cx);
+        }
         if let Err(error) = open_explorer(&controller, cx) {
             eprintln!("Unable to open the main window: {error}");
             cx.quit();
@@ -179,6 +196,9 @@ fn run(
             update::check_on_startup(cx);
         }
     });
+    if let Some(service) = agent_service {
+        service.stop();
+    }
     drop(primary);
     Ok(())
 }

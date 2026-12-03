@@ -160,6 +160,63 @@ fn parse_qos(value: i64) -> Result<QoS, Error> {
 }
 
 impl Repository {
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref().to_path_buf();
+        let connection =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.pragma_update(None, "query_only", true)?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != 2 {
+            return Err(Error::SchemaVersion(version));
+        }
+        Ok(Self { connection, path })
+    }
+
+    pub fn message_metadata(&self, id: MessageId) -> Result<Option<ArchivedMessage>, Error> {
+        self.connection.query_row(
+            "SELECT t.topic,m.profile_id,m.received_at_ns,m.qos,m.retain,m.dup,m.payload_len FROM archived_messages m JOIN topics t ON t.id=m.topic_id WHERE m.id=?1",
+            [id.0.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?, row.get(4)?, row.get(5)?, row.get::<_, i64>(6)?)),
+        ).optional()?.map(|(topic, profile, stamp, qos, retain, duplicate, len)| {
+            Ok(ArchivedMessage {
+                topic: TopicName::new(topic).map_err(|_| Error::InvalidData("topic"))?,
+                meta: MessageMeta { id, connection_id: ConnectionId(Uuid::parse_str(&profile)?), topic_id: TopicId(0), received_at: time(stamp)?, qos: parse_qos(qos)?, retain, duplicate, payload_len: u64::try_from(len).map_err(|_| Error::InvalidData("payload length"))?, properties: None, payload_state: PayloadState::Archived },
+            })
+        }).transpose()
+    }
+
+    pub fn agent_topic_page(
+        &self,
+        connection: ConnectionId,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, Option<MessageId>)>, Error> {
+        if !(1..=101).contains(&limit) {
+            return Err(Error::InvalidData("topic page size"));
+        }
+        let mut query = self.connection.prepare_cached("SELECT topic, latest_id FROM topics WHERE profile_id=?1 AND topic>?2 COLLATE BINARY AND topic>=?3 COLLATE BINARY ORDER BY topic COLLATE BINARY LIMIT ?4")?;
+        let mut rows = query.query(params![
+            connection.0.to_string(),
+            after,
+            prefix,
+            limit as i64
+        ])?;
+        let mut topics = Vec::new();
+        while let Some(row) = rows.next()? {
+            let topic: String = row.get(0)?;
+            if !topic.starts_with(prefix) {
+                break;
+            }
+            let id: Option<String> = row.get(1)?;
+            topics.push((
+                topic,
+                id.map(|id| Uuid::parse_str(&id).map(MessageId))
+                    .transpose()?,
+            ));
+        }
+        Ok(topics)
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with_cache_mib(
             path,
@@ -328,29 +385,37 @@ impl Repository {
         cursor: Option<&Cursor>,
         limit: usize,
     ) -> Result<Page, Error> {
+        self.query_page_in_range(connection, topic, runtime_topic_id, cursor, limit, None)
+    }
+
+    pub fn query_page_in_range(
+        &self,
+        connection: ConnectionId,
+        topic: &TopicName,
+        runtime_topic_id: TopicId,
+        cursor: Option<&Cursor>,
+        limit: usize,
+        since_ns: Option<i64>,
+    ) -> Result<Page, Error> {
         if limit == 0 || limit > 1000 {
             return Err(Error::InvalidData("page size must be 1..=1000"));
         }
         let mut statement = self.connection.prepare_cached(&format!(
-            "{TOPIC_PAGE_SQL}{}{TOPIC_PAGE_ORDER}",
-            if cursor.is_some() {
-                TOPIC_PAGE_CURSOR
-            } else {
-                ""
-            },
+            "{TOPIC_PAGE_SQL}{TOPIC_PAGE_CURSOR} AND m.received_at_ns>=?6{TOPIC_PAGE_ORDER}",
         ))?;
         let profile = connection.0.to_string();
         let count = (limit + 1) as i64;
-        let mut rows = match cursor {
-            Some(c) => statement.query(params![
-                profile,
-                topic.as_str(),
-                count,
-                c.received_at_ns,
-                c.id.0.to_string()
-            ])?,
-            None => statement.query(params![profile, topic.as_str(), count])?,
-        };
+        let mut rows = statement.query(params![
+            profile,
+            topic.as_str(),
+            count,
+            cursor.map_or(i64::MAX, |c| c.received_at_ns),
+            cursor.map_or_else(
+                || Uuid::from_u128(u128::MAX).to_string(),
+                |c| c.id.0.to_string()
+            ),
+            since_ns.unwrap_or(0)
+        ])?;
         let mut messages = Vec::new();
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;

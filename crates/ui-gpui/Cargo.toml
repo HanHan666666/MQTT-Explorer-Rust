@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+agent-api = { path = "../agent-api" }
 gpui-kit.workspace = true
 app-core = { path = "../app-core" }
 domain = { path = "../domain" }
@@ -17,6 +18,8 @@ base64 = "0.22"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "unstable-locales"] }
 sys-locale = "=0.3.2"
 url = "2"
+uuid.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 archive-sqlite = { path = "../archive-sqlite" }

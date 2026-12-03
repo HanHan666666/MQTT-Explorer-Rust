@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+agent-api = { path = "../agent-api" }
+sha2 = "=0.10.9"
 domain = { path = "../domain" }
 topic-engine = { path = "../topic-engine" }
 message-store = { path = "../message-store" }

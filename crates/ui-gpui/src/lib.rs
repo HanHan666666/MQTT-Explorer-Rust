@@ -1,5 +1,7 @@
 //! Native GPUI presentation over the application facade.
 mod accessibility_ui;
+mod agent_ui;
+pub use agent_ui::{AgentEvent, AgentUi};
 mod budget_unit;
 mod button_ui;
 mod chart_data;
@@ -48,7 +50,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{EditorState, InputEvent, InputState, TextareaState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
     *,
@@ -267,6 +269,7 @@ impl Fields {
 }
 
 pub struct Explorer {
+    agent: agent_ui::WindowState,
     core: Option<CoreHandle>,
     error: Option<String>,
     notice: String,
@@ -449,7 +452,9 @@ impl Explorer {
             search_subscription,
             topic_search_subscription,
             workspace_subscription,
-            cx.observe_window_activation(window, |this, window, _| {
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.agent.observe_activation(window.is_window_active());
+                cx.notify();
                 if !window.is_window_active() {
                     this.topic_press = None;
                 }
@@ -622,6 +627,7 @@ impl Explorer {
             notice: String::new(),
             snapshot: None,
             history_generation: 0,
+            agent: Default::default(),
             clearing_all_history: false,
             retained_clear: None,
             selected_connection: None,
@@ -2222,6 +2228,7 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.agent.observe_activation(window.is_window_active());
         let expansion_timing = self
             .expansion_timing
             .take()
@@ -2405,6 +2412,7 @@ impl Render for Explorer {
                                         .flex()
                                         .items_center()
                                         .when(active, |d| d.bg(accent))
+                                        .when(this.agent.highlighted(id), |d| d.bg(rgb(0x594089)).text_color(rgb(0xffffff)))
                                         .cursor_default()
                                         .when(!active,|d|d.hover(|style|style.bg(surface)))
                                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -2473,6 +2481,17 @@ impl Render for Explorer {
                                         .child(topic_viewport::topic_row_metadata(
                                             topic, preview, muted, activity, cx,
                                         ))
+                                        .context_menu({
+                                            let view = cx.weak_entity();
+                                            let path = topic.name.clone();
+                                            move |menu, _, _| {
+                                                let view = view.clone();
+                                                let path = path.clone();
+                                                menu.item(PopupMenuItem::new("Copy for AI").on_click(move |_, _, cx| {
+                                                    let _ = view.update(cx, |view, cx| view.copy_for_ai(Some(&path), cx));
+                                                }))
+                                            }
+                                        })
                                         .into_any_element()
                                 })
                                 .collect()

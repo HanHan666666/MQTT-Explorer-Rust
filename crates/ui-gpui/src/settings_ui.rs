@@ -90,11 +90,98 @@ impl Explorer {
                             .child(self.topic_tree_settings(settings, cx))
                             .child(self.display_settings(settings, cx))
                             .child(self.storage_settings(settings, cx))
+                            .child(self.agent_settings(settings, cx))
                             .child(self.history_settings(cx)),
                     )
                     .child(Scrollbar::vertical(&self.settings_scroll).mode(ScrollbarMode::Hover)),
             )
             .into_any_element()
+    }
+
+    fn agent_settings(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Stateful<Div> {
+        settings_section("agent-settings", "AI / Agent Integration", cx).child(
+            settings_card(cx)
+                .child(
+                    settings_row(cx).child("Local agent interface").child(
+                        self.setting_switch(
+                            "enable-agent",
+                            "Local agent interface",
+                            settings.agent_enabled,
+                        )
+                        .on_click(cx.listener(
+                            |this, checked: &bool, _, cx| {
+                                if !*checked {
+                                    AgentUi::revoke(cx);
+                                }
+                                if let Some(settings) = &mut this.settings {
+                                    settings.agent_enabled = *checked;
+                                    this.persist_preferences(cx);
+                                }
+                            },
+                        )),
+                    ),
+                )
+                .child(settings_hint(
+                    "Off by default. When enabled, local tools can read message history.",
+                    cx,
+                ))
+                .child(
+                    settings_row(cx).child("Confirm broker control").child(
+                        self.setting_switch(
+                            "agent-confirm",
+                            "Confirm broker control",
+                            settings.agent_permission == agent_api::Permission::Confirm,
+                        )
+                        .disabled(!settings.agent_enabled || self.preferences_pending)
+                        .on_click(cx.listener(
+                            |this, checked: &bool, _, cx| {
+                                if !*checked {
+                                    AgentUi::revoke(cx);
+                                }
+                                if let Some(settings) = &mut this.settings {
+                                    settings.agent_permission = if *checked {
+                                        agent_api::Permission::Confirm
+                                    } else {
+                                        agent_api::Permission::ReadOnly
+                                    };
+                                    this.persist_preferences(cx);
+                                }
+                            },
+                        )),
+                    ),
+                )
+                .child(
+                    settings_row(cx).child("Follow AI").child(
+                        self.setting_switch("follow-agent", "Follow AI", self.agent.follow)
+                            .disabled(!settings.agent_enabled)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.agent.follow = *checked;
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .child(self.agent_test_profile_row(settings, cx))
+                .child(
+                    Button::new("agent-revoke")
+                        .label("Revoke session permissions")
+                        .ghost()
+                        .on_click(cx.listener(|_, _, _, cx| AgentUi::revoke(cx))),
+                )
+                .child(
+                    Button::new("copy-agent-skill")
+                        .label("Copy Skill")
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_agent_skill(cx))),
+                )
+                .child(
+                    Button::new("export-agent-skill")
+                        .label("Export SKILL.md")
+                        .ghost()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.export_agent_skill(window, cx)),
+                        ),
+                ),
+        )
     }
 
     fn topic_tree_settings(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Stateful<Div> {

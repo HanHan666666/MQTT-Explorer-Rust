@@ -176,6 +176,10 @@ pub struct AppSettings {
     pub saved_charts: Vec<SavedChart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_diff: Option<ExternalDiffPreference>,
+    #[serde(default)]
+    pub agent_enabled: bool,
+    #[serde(default)]
+    pub agent_permission: agent_api::Permission,
 }
 impl Default for AppSettings {
     fn default() -> Self {
@@ -193,6 +197,8 @@ impl Default for AppSettings {
             time_format: TimeFormat::default(),
             saved_charts: Vec::new(),
             external_diff: None,
+            agent_enabled: false,
+            agent_permission: agent_api::Permission::default(),
         }
     }
 }
@@ -222,7 +228,9 @@ impl AppSettings {
             quick_preview,
             time_format,
             saved_charts,
-            external_diff
+            external_diff,
+            agent_enabled,
+            agent_permission
         );
         Some(merged)
     }
@@ -433,6 +441,17 @@ pub struct ConfigStore {
     path: PathBuf,
 }
 impl ConfigStore {
+    pub(crate) fn open_read_only(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref().to_path_buf();
+        let connection =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.pragma_update(None, "query_only", true)?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != 1 {
+            return Err(ConfigError::SchemaVersion(version));
+        }
+        Ok(Self { connection, path })
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref().to_path_buf();
         let mut connection = Connection::open(&path)?;

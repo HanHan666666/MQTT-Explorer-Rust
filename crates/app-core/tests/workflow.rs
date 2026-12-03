@@ -54,6 +54,172 @@ fn temp_path() -> PathBuf {
 }
 
 #[tokio::test]
+async fn agent_pages_survive_archiving_and_reopen_without_replaying_rows() {
+    use agent_api::{Code, Decode, Request};
+    let result = timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = profile(listener.local_addr().unwrap().port());
+        let connection = profile.id;
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        core.upsert_profile_with_password(profile, None)
+            .await
+            .unwrap();
+        let mut settings = core.settings().await.unwrap();
+        settings.agent_enabled = true;
+        core.set_settings(settings).await.unwrap();
+        let topic = TopicName::new("agent/demo").unwrap();
+        let history = |cursor| Request::History {
+            connection,
+            topic: topic.clone(),
+            limit: 1,
+            max_bytes: 4096,
+            since_ns: None,
+            until_ns: None,
+            cursor,
+            decode: Decode::Auto,
+        };
+        core.connect(connection).await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(packet(&mut stream).await.0, 0x10);
+        stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+
+        async fn send(stream: &mut TcpStream, bytes: &[u8]) {
+            let mut data = vec![
+                0x30,
+                (2 + b"agent/demo".len() + bytes.len()) as u8,
+                0,
+                b"agent/demo".len() as u8,
+            ];
+            data.extend(b"agent/demo");
+            data.extend(bytes);
+            stream.write_all(&data).await.unwrap();
+        }
+        let filter = TopicFilter::new("agent/+").unwrap();
+        while !app_core::agent::connections(&core)
+            .await
+            .unwrap()
+            .iter()
+            .any(|profile| profile.state == "connected")
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let watch = app_core::agent::watch(&core, connection, filter, 1, 2000);
+        let (watched, ()) = tokio::join!(watch, async {
+            sleep(Duration::from_millis(50)).await;
+            send(&mut stream, b"cold").await;
+        });
+        assert_eq!(watched.unwrap()["messages"][0]["payload"], "cold");
+        core.flush().await.unwrap();
+
+        let gzip = [
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 203, 200, 47, 1, 0, 199, 129, 136, 12, 3, 0, 0, 0,
+        ];
+        send(&mut stream, &gzip).await;
+        let first = loop {
+            let page = app_core::agent::online_read(&core, history(None))
+                .await
+                .unwrap();
+            if page["next_cursor"].is_string() {
+                break page;
+            }
+            sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(first["messages"][0]["payload"], "hot");
+        assert_eq!(first["messages"][0]["decoded_from"], "Gzip");
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+        core.flush().await.unwrap();
+        let next = app_core::agent::online_read(&core, history(Some(cursor.clone())))
+            .await
+            .unwrap();
+        assert_eq!(next["messages"][0]["payload"], "cold");
+        assert!(next["next_cursor"].is_null());
+
+        core.disconnect(connection).await.unwrap();
+        core.shutdown().await.unwrap();
+        let saved = path.join("wire.bin");
+        let message_id =
+            serde_json::from_value(first["messages"][0]["message_id"].clone()).unwrap();
+        app_core::agent::offline_read(
+            &path,
+            Request::Message {
+                message_id,
+                decode: Decode::Original,
+                save_to: Some(saved.to_str().unwrap().into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(saved).unwrap(), gzip);
+        assert_eq!(
+            app_core::agent::offline_read(&path, history(Some(cursor)))
+                .unwrap_err()
+                .code,
+            Code::HistoryInvalidated
+        );
+        assert_eq!(
+            app_core::agent::offline_read(&path, Request::Connect { connection })
+                .unwrap_err()
+                .code,
+            Code::AppNotRunning
+        );
+        path
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_dir_all(result);
+}
+
+#[tokio::test]
+async fn agent_control_rechecks_permission_and_saved_target_before_connecting() {
+    use agent_api::{Code, Permission, Request};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut profile = profile(listener.local_addr().unwrap().port());
+    let connection = profile.id;
+    let path = temp_path();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    core.upsert_profile_with_password(profile.clone(), None)
+        .await
+        .unwrap();
+    let mut settings = core.settings().await.unwrap();
+    settings.agent_enabled = true;
+    core.set_settings(settings.clone()).await.unwrap();
+    assert!(
+        matches!(app_core::agent::target(&core, connection).await, Err(err) if err.code == Code::PermissionDenied)
+    );
+    settings.agent_permission = Permission::Confirm;
+    core.set_settings(settings.clone()).await.unwrap();
+    let previous = app_core::agent::target(&core, connection).await.unwrap();
+    profile.name = "edited after confirmation".into();
+    core.upsert_profile_with_password(profile, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        app_core::agent::execute_control(&core, previous, Request::Connect { connection })
+            .await
+            .unwrap_err()
+            .code,
+        Code::PermissionDenied
+    );
+    let previous = app_core::agent::target(&core, connection).await.unwrap();
+    settings.agent_permission = Permission::ReadOnly;
+    core.set_settings(settings).await.unwrap();
+    assert_eq!(
+        app_core::agent::execute_control(&core, previous, Request::Connect { connection })
+            .await
+            .unwrap_err()
+            .code,
+        Code::PermissionDenied
+    );
+    assert!(
+        timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err()
+    );
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn interactive_first_failure_stops_but_established_sessions_reconnect() {
     timeout(Duration::from_secs(15), async {
         for (protocol, refused, success) in [

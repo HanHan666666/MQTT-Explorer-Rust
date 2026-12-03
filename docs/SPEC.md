@@ -87,6 +87,8 @@ Keep profile metadata, non-secret connection options, subscriptions, layout/them
 
 The desktop checks the project's public GitHub Releases on launch, off the UI thread, without sharing MQTT settings, credentials or history. Only a newer stable release prompts. On Windows and macOS, require separate user actions to download and install; verify the exact platform package against that release's SHA-256 manifest. Wait for successful normal shutdown before the installer takes over. On Linux, open the release page without replacing files. Keep update networking and process handoff in the desktop and display state and actions in the UI crate.
 
+The optional [local agent interface](agent-integration.md) is off by default. It exposes a bounded, redacted query surface over authenticated loopback IPC, uses read-only archive access while the desktop is closed, and never changes the view for a query. Desktop approval gates Broker control. The standalone CLI and stdio MCP server share the same command contract. The desktop owns the service lifecycle; app-core owns queries and revalidates an approved profile and session before broker control.
+
 ## Validation and benchmarks
 
 Phase 0 must validate GPUI Kit build/window/input method/clipboard/file picker/accessibility on all three platforms; virtual list and data table; both MQTT clients in one workspace, protocol APIs, QoS/manual ACK, event-loop backpressure, TLS, WebSocket and proxy; SQLite WAL+BLOB batch throughput/write amplification/disk usage; and the original project's license conflict. Record versions, results and risks in ADRs. Adjust choices if the gate fails; do not proceed to large-scale development on assumptions. Establish an original-client baseline before comparison.

@@ -311,6 +311,8 @@ impl Explorer {
     fn topic_details(&self, connected: bool, cx: &mut Context<Self>) -> AnyElement {
         let path = self.selection.topic_path();
         let tools = [
+            self.copy_for_ai_button("copy-ai-topic", cx)
+                .into_any_element(),
             icon_button("copy-topic", IconName::Copy, "Copy topic", cx)
                 .disabled(path.is_empty())
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -847,6 +849,7 @@ impl Explorer {
                         .flex_wrap()
                         .items_center()
                         .gap(ui_px(4., cx))
+                        .child(self.copy_for_ai_button("copy-ai-history", cx))
                         .child(
                             Button::new("older")
                                 .ghost()

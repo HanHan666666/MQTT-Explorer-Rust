@@ -18,6 +18,7 @@ use std::{
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use topic_engine::{Limits as TopicLimits, RowOrder, TopicTrie};
+mod agent_queries;
 
 pub const MAX_CHART_SAMPLE_BYTES: usize = 4 * 1024;
 pub const LIST_PREVIEW_BATCH: usize = 32;
@@ -49,6 +50,8 @@ pub enum CoreError {
     Busy,
     #[error("application worker stopped")]
     Stopped,
+    #[error("Agent control is disabled, or the approved profile or session changed.")]
+    AgentDenied,
     #[error("configuration operation failed")]
     Configuration,
     #[error("storage operation failed or capacity exhausted")]
@@ -318,7 +321,7 @@ pub struct ShutdownProgress {
 }
 
 type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
-struct ProfileEdit {
+pub(crate) struct ProfileEdit {
     original: Option<ConnectionProfile>,
     original_filters: Vec<Subscription>,
     filters: Vec<Subscription>,
@@ -376,7 +379,7 @@ fn save_profile(
     Ok(profile)
 }
 
-enum Request {
+pub(crate) enum Request {
     Profiles(Reply<Vec<ConnectionProfile>>),
     Upsert(
         ConnectionProfile,
@@ -387,8 +390,8 @@ enum Request {
     Delete(ConnectionId, Reply<()>),
     Settings(Reply<AppSettings>),
     SetSettings(Option<AppSettings>, AppSettings, Reply<AppSettings>),
-    Connect(ConnectionId, bool, Reply<()>),
-    Disconnect(ConnectionId, Reply<()>),
+    Connect(ConnectionId, bool, Option<crate::agent::Target>, Reply<()>),
+    Disconnect(ConnectionId, Option<crate::agent::Target>, Reply<()>),
     Subscriptions(ConnectionId, Reply<Vec<Subscription>>),
     ReplaceSubscriptions(ConnectionId, Vec<Subscription>, Reply<()>),
     Subscribe(ConnectionId, Subscription, OwnedSemaphorePermit, Reply<()>),
@@ -402,6 +405,7 @@ enum Request {
         Option<domain::PublishProperties>,
         OwnedSemaphorePermit,
         OwnedSemaphorePermit,
+        Option<crate::agent::Target>,
         Reply<session_manager::PublishReceipt>,
     ),
     Snapshot(
@@ -448,6 +452,22 @@ enum Request {
     ),
     TopicHead(ConnectionId, TopicId, u64, Reply<HistoryPage>),
     Payload(MessageId, Reply<PayloadLookup>),
+    AgentCatalog(Reply<Vec<crate::agent::Connection>>),
+    AgentTarget(ConnectionId, Reply<crate::agent::Target>),
+    AgentHistory(
+        ConnectionId,
+        TopicName,
+        crate::agent::HistoryBounds,
+        Reply<crate::agent::HistoryBatch>,
+    ),
+    AgentTopics(
+        ConnectionId,
+        String,
+        String,
+        usize,
+        Reply<crate::agent::TopicBatch>,
+    ),
+    AgentMessage(MessageId, Reply<crate::agent::Record>),
     MessagePreviews(Vec<MessageId>, Reply<Vec<Option<String>>>),
     ListPreviewInputs(Vec<ListPreviewKey>, Reply<Vec<ListPreviewInput>>),
     ExportPage(
@@ -488,7 +508,8 @@ impl Drop for Owner {
 pub struct CoreHandle {
     view: Arc<uuid::Uuid>,
     tx: mpsc::Sender<Request>,
-    decoder: decoder::DecoderPool,
+    pub(crate) decoder: decoder::DecoderPool,
+    pub(crate) agent_events: tokio::sync::broadcast::Sender<crate::agent::Record>,
     publish_budget: Arc<Semaphore>,
     runtime: tokio::runtime::Handle,
     _owner: Arc<Owner>,
@@ -537,6 +558,8 @@ impl CoreHandle {
         let export_slot = Arc::new(Semaphore::new(1));
         let worker_export_slot = export_slot.clone();
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let (agent_events, _) = tokio::sync::broadcast::channel(128);
+        let worker_events = agent_events.clone();
         let (tx, rx) = mpsc::channel(128);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let sender = tx.downgrade();
@@ -549,6 +572,7 @@ impl CoreHandle {
                     runtime,
                     worker_export_slot,
                     initialize_profiles,
+                    worker_events,
                 );
                 match result {
                     Ok(mut worker) => {
@@ -572,6 +596,7 @@ impl CoreHandle {
             view: Arc::new(uuid::Uuid::new_v4()),
             tx,
             decoder,
+            agent_events,
             publish_budget: Arc::new(Semaphore::new(32 * 1024 * 1024)),
             runtime: runtime_handle,
             _owner: Arc::new(Owner { stop }),
@@ -594,6 +619,15 @@ impl CoreHandle {
             mpsc::error::TrySendError::Full(_) => CoreError::Busy,
             mpsc::error::TrySendError::Closed(_) => CoreError::Stopped,
         })
+    }
+    pub(crate) async fn agent_call<T>(
+        &self,
+        request: impl FnOnce(Reply<T>) -> Request,
+    ) -> Result<T, CoreError> {
+        let _admission = self.admission()?;
+        let (send, receive) = oneshot::channel();
+        self.send(request(send))?;
+        receive.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn profiles(&self) -> Result<Vec<ConnectionProfile>, CoreError> {
         let _admission = self.admission()?;
@@ -706,15 +740,30 @@ impl CoreHandle {
         self.request_connect(id, true).await
     }
     async fn request_connect(&self, id: ConnectionId, interactive: bool) -> Result<(), CoreError> {
+        self.connect_guarded(id, interactive, None).await
+    }
+    pub(crate) async fn connect_guarded(
+        &self,
+        id: ConnectionId,
+        interactive: bool,
+        target: Option<crate::agent::Target>,
+    ) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
-        self.send(Request::Connect(id, interactive, tx))?;
+        self.send(Request::Connect(id, interactive, target, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     pub async fn disconnect(&self, id: ConnectionId) -> Result<(), CoreError> {
+        self.disconnect_guarded(id, None).await
+    }
+    pub(crate) async fn disconnect_guarded(
+        &self,
+        id: ConnectionId,
+        target: Option<crate::agent::Target>,
+    ) -> Result<(), CoreError> {
         let _admission = self.admission()?;
         let (tx, rx) = oneshot::channel();
-        self.send(Request::Disconnect(id, tx))?;
+        self.send(Request::Disconnect(id, target, tx))?;
         rx.await.map_err(|_| CoreError::Stopped)?
     }
     /// List the saved desired subscriptions, including when the profile is disconnected.
@@ -835,6 +884,33 @@ impl CoreHandle {
         retain: bool,
         properties: Option<domain::PublishProperties>,
     ) -> Result<PublishReceipt, CoreError> {
+        self.publish_guarded(
+            id,
+            crate::agent::PublishOptions {
+                topic,
+                payload,
+                qos,
+                retain,
+                properties,
+            },
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn publish_guarded(
+        &self,
+        id: ConnectionId,
+        options: crate::agent::PublishOptions,
+        target: Option<crate::agent::Target>,
+    ) -> Result<PublishReceipt, CoreError> {
+        let crate::agent::PublishOptions {
+            topic,
+            payload,
+            qos,
+            retain,
+            properties,
+        } = options;
         let _admission = self.admission()?;
         if payload.len() > 16 * 1024 * 1024 {
             return Err(CoreError::Storage);
@@ -857,6 +933,7 @@ impl CoreHandle {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| CoreError::Busy)?,
+            target,
             tx,
         ))?;
         Ok(PublishReceipt {
@@ -1451,6 +1528,8 @@ struct Worker {
     preferences: Arc<AppSettings>,
     sessions: SessionManager,
     handles: HashMap<ConnectionId, SessionHandle>,
+    connected_profiles: HashMap<ConnectionId, ConnectionProfile>,
+    profile_revisions: HashMap<ConnectionId, uuid::Uuid>,
     generations: HashMap<ConnectionId, u64>,
     next_generation: u64,
     sender: mpsc::WeakSender<Request>,
@@ -1461,6 +1540,8 @@ struct Worker {
     received: HashMap<ConnectionId, (u64, u64)>,
     tree_revisions: HashMap<ConnectionId, u64>,
     pending_hydration: std::collections::HashSet<ConnectionId>,
+    agent_events: tokio::sync::broadcast::Sender<crate::agent::Record>,
+    agent_generation: uuid::Uuid,
     // Drop last, after SQLite connections close. The OS also releases it on crash.
     _directory_lock: std::fs::File,
 }
@@ -1573,6 +1654,7 @@ impl Worker {
         runtime: tokio::runtime::Runtime,
         export_slot: Arc<Semaphore>,
         initialize_profiles: bool,
+        agent_events: tokio::sync::broadcast::Sender<crate::agent::Record>,
     ) -> Result<Self, CoreError> {
         let memory_profile = MemoryProfile::startup()?;
         std::fs::create_dir_all(&dir).map_err(|_| CoreError::Storage)?;
@@ -1623,6 +1705,8 @@ impl Worker {
             searches: HashMap::new(),
             sessions: SessionManager::new(NonZeroUsize::new(10).unwrap()),
             handles: HashMap::new(),
+            connected_profiles: HashMap::new(),
+            profile_revisions: HashMap::new(),
             generations: HashMap::new(),
             next_generation: 0,
             sender,
@@ -1633,6 +1717,8 @@ impl Worker {
             received: HashMap::new(),
             tree_revisions: HashMap::new(),
             pending_hydration: std::collections::HashSet::new(),
+            agent_events,
+            agent_generation: uuid::Uuid::new_v4(),
         })
     }
     fn hot_store(profile: MemoryProfile, settings: &AppSettings) -> Result<HotStore, CoreError> {
@@ -1857,6 +1943,8 @@ impl Worker {
             properties,
             payload_state: PayloadState::Hot,
         };
+        let agent_event = (self.settings.agent_enabled && self.agent_events.receiver_count() != 0)
+            .then(|| crate::agent::Record::new(topic.as_str(), &meta));
         if self.hot.insert(meta, payload).is_err() {
             self.degraded = true;
             return (false, envelope);
@@ -1885,6 +1973,9 @@ impl Worker {
         counters.1 = counters
             .1
             .saturating_add(envelope.message.payload.len() as u64);
+        if let Some(event) = agent_event {
+            let _ = self.agent_events.send(event);
+        }
         if (self.hot.hot_bytes() >= self.hot.policy().hot_bytes.saturating_mul(4) / 5
             || self
                 .memory_profile
@@ -2531,6 +2622,7 @@ impl Worker {
                 .subscription_journal(&profile)
                 .map_err(|_| CoreError::Configuration)?,
         );
+        let connected_profile = profile.clone();
         let (handle, mut incoming) = {
             let _guard = self.runtime.enter();
             if interactive {
@@ -2551,6 +2643,7 @@ impl Worker {
         let generation = self.next_generation;
         self.generations.insert(id, generation);
         self.handles.insert(id, handle);
+        self.connected_profiles.insert(id, connected_profile);
         let sender = self.sender.clone();
         self.runtime.spawn(async move {
             while let Some(envelope) = incoming.recv().await {
@@ -2597,6 +2690,43 @@ impl Worker {
                 Request::Profiles(tx) => {
                     let _ = tx.send(self.config.profiles().map_err(|_| CoreError::Configuration));
                 }
+                Request::AgentCatalog(tx) => {
+                    let result =
+                        self.config
+                            .profiles()
+                            .map_err(|_| CoreError::Storage)
+                            .map(|profiles| {
+                                profiles
+                                    .iter()
+                                    .map(|profile| {
+                                        let state = self
+                                            .handles
+                                            .get(&profile.id)
+                                            .map(|handle| handle.status.borrow().state);
+                                        crate::agent::Connection::new(profile, state)
+                                    })
+                                    .collect()
+                            });
+                    let _ = tx.send(result);
+                }
+                Request::AgentTarget(id, tx) => {
+                    let _ = tx.send(self.agent_target(id));
+                }
+                Request::AgentHistory(connection, topic, bounds, tx) => {
+                    if !tx.is_closed() {
+                        let _ = tx.send(self.agent_history(connection, &topic, bounds));
+                    }
+                }
+                Request::AgentTopics(connection, prefix, after, limit, tx) => {
+                    if !tx.is_closed() {
+                        let _ = tx.send(self.agent_topics(connection, &prefix, &after, limit));
+                    }
+                }
+                Request::AgentMessage(id, tx) => {
+                    if !tx.is_closed() {
+                        let _ = tx.send(self.agent_message(id));
+                    }
+                }
                 Request::Upsert(profile, password, edit, tx) => {
                     let result = save_profile(
                         &mut self.config,
@@ -2605,6 +2735,10 @@ impl Worker {
                         password.as_deref(),
                         edit.as_deref(),
                     );
+                    if let Ok(profile) = &result {
+                        self.profile_revisions
+                            .insert(profile.id, uuid::Uuid::new_v4());
+                    }
                     let _ = tx.send(result);
                 }
                 Request::Delete(id, tx) => {
@@ -2613,6 +2747,7 @@ impl Worker {
                         continue;
                     }
                     self.generations.remove(&id);
+                    self.connected_profiles.remove(&id);
                     if self.handles.remove(&id).is_some() {
                         let _ = self.runtime.block_on(self.sessions.stop(id));
                     }
@@ -2636,6 +2771,8 @@ impl Worker {
                         self.clear_tree_views(id);
                         self.pending_hydration.remove(&id);
                         self.received.remove(&id);
+                        self.profile_revisions.remove(&id);
+                        self.agent_generation = uuid::Uuid::new_v4();
                         Ok(())
                     })();
                     let _ = tx.send(result);
@@ -2680,6 +2817,7 @@ impl Worker {
                         // Signal all sessions before waiting for each one, and
                         // reject any relays queued by those generations.
                         self.generations.clear();
+                        self.connected_profiles.clear();
                         for handle in self.handles.values() {
                             handle.stop();
                         }
@@ -2701,12 +2839,25 @@ impl Worker {
                         self.settings.clone()
                     }));
                 }
-                Request::Connect(id, interactive, tx) => {
-                    let result = self.connect(id, interactive);
+                Request::Connect(id, interactive, target, tx) => {
+                    if tx.is_closed() && target.is_some() {
+                        continue;
+                    }
+                    let result = self
+                        .check_agent_target(id, target.as_ref())
+                        .and_then(|()| self.connect(id, interactive));
                     let _ = tx.send(result);
                 }
-                Request::Disconnect(id, tx) => {
+                Request::Disconnect(id, target, tx) => {
+                    if tx.is_closed() && target.is_some() {
+                        continue;
+                    }
+                    if let Err(error) = self.check_agent_target(id, target.as_ref()) {
+                        let _ = tx.send(Err(error));
+                        continue;
+                    }
                     self.generations.remove(&id);
+                    self.connected_profiles.remove(&id);
                     let result = if self.handles.remove(&id).is_some() {
                         // Preserve the actor's graceful-DISCONNECT result. A
                         // failed send can trigger the configured Last Will, so
@@ -2807,8 +2958,16 @@ impl Worker {
                     properties,
                     permit,
                     task_permit,
+                    target,
                     tx,
                 ) => {
+                    if tx.is_closed() && target.is_some() {
+                        continue;
+                    }
+                    if let Err(error) = self.check_agent_target(id, target.as_ref()) {
+                        let _ = tx.send(Err(error));
+                        continue;
+                    }
                     if let Some(h) = self.handles.get(&id).cloned() {
                         self.runtime.spawn(async move {
                             let _permit = permit;
@@ -2984,11 +3143,16 @@ impl Worker {
                         self.tries.remove(&id);
                         self.clear_tree_views(id);
                         self.pending_hydration.remove(&id);
+                        self.agent_generation = uuid::Uuid::new_v4();
                     }
                     let _ = tx.send(result);
                 }
                 Request::ClearAllHistory(tx) => {
-                    let _ = tx.send(self.clear_all_history());
+                    let result = self.clear_all_history();
+                    if result.is_ok() {
+                        self.agent_generation = uuid::Uuid::new_v4();
+                    }
+                    let _ = tx.send(result);
                 }
                 Request::Flush(tx) => {
                     let result = self.flush_all();

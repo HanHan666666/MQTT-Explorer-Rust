@@ -110,6 +110,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-api"
+version = "0.1.5"
+dependencies = [
+ "domain",
+ "hmac",
+ "keyring",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -191,6 +207,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "app-core"
 version = "0.1.5"
 dependencies = [
+ "agent-api",
  "archive-sqlite",
  "base64 0.22.1",
  "bytes",
@@ -205,6 +222,7 @@ dependencies = [
  "serde",
  "serde_json",
  "session-manager",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "topic-engine",
@@ -4058,9 +4076,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqtt-explorer-cli"
+version = "0.1.5"
+dependencies = [
+ "agent-api",
+ "app-core",
+ "chrono",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "mqtt-explorer-rust"
 version = "0.1.5"
 dependencies = [
+ "agent-api",
  "app-core",
  "async-channel",
  "async-process",
@@ -4072,6 +4102,7 @@ dependencies = [
  "roxmltree 0.21.2",
  "rustix",
  "semver",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
@@ -7331,6 +7362,7 @@ dependencies = [
 name = "ui-gpui"
 version = "0.1.5"
 dependencies = [
+ "agent-api",
  "app-core",
  "archive-sqlite",
  "base64 0.22.1",
