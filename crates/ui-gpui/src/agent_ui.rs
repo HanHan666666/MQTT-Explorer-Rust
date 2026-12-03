@@ -174,7 +174,16 @@ impl AgentUi {
                 windows.sort_unstable_by_key(|window| std::cmp::Reverse(window.last_focused_at_ns));
                 let active = Self::target_window(cx, None, true)
                     .and_then(|entry| entry.view.upgrade()?.read(cx).agent.id);
-                let result = json!({"active_window_id": active, "windows": windows});
+                let last_focused = windows
+                    .first()
+                    .filter(|window| window.last_focused_at_ns.is_some())
+                    .map(|window| window.window_id);
+                let sole_window = match windows.as_slice() {
+                    [window] => Some(window.window_id),
+                    _ => None,
+                };
+                let context = active.or(last_focused).or(sole_window);
+                let result = json!({"active_window_id": active, "last_focused_window_id": last_focused, "context_window_id": context, "windows": windows});
                 let _ = reply.send(Ok(result));
             }
             AgentEvent::Start { id, command, topic } => {
@@ -411,18 +420,38 @@ impl Explorer {
                         app_core::config::TimeFormat::System,
                     );
                     div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap_1()
                         .py_2()
                         .border_b_1()
                         .border_color(cx.theme().border)
-                        .child(format!("{at} · {} · {result}", entry.command))
-                        .child(div().text_xs().child(topic))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(entry.command))
+                                .child(div().text_xs().child(result)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(at),
+                        )
+                        .when(!topic.is_empty(), |row| {
+                            row.child(div().text_xs().child(topic))
+                        })
                 })
                 .collect::<Vec<_>>();
             sheet.title("AI operation audit").size(px(420.)).child(
                 div()
                     .id("agent-audit")
-                    .max_h(px(360.))
-                    .overflow_y_scroll()
+                    .flex_shrink_0()
+                    .w_full()
+                    .pb_2()
                     .children(list)
                     .when(cx.global::<AgentUi>().log.is_empty(), |list| {
                         list.child("No agent activity yet.")
