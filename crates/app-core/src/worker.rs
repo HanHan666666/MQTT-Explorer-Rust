@@ -19,6 +19,7 @@ use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use topic_engine::{Limits as TopicLimits, RowOrder, TopicTrie};
 mod agent_queries;
+pub(crate) mod history_export;
 
 pub const MAX_CHART_SAMPLE_BYTES: usize = 4 * 1024;
 pub const LIST_PREVIEW_BATCH: usize = 32;
@@ -3229,33 +3230,7 @@ fn export_file(
     compression: decoder::Compression,
     result: &Reply<HistoryExportStats>,
 ) -> Result<HistoryExportStats, CoreError> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use std::io::{BufWriter, Write};
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .map_err(|_| CoreError::Export)?;
-    let mut writer = BufWriter::new(file);
-    let mut stats = ExportStats {
-        messages: 0,
-        bytes: 0,
-    };
-    let mut decode_fallbacks = 0;
-    let include_codec = compression != decoder::Compression::Original;
-    if matches!(format, ExportFormat::Csv) {
-        let header = "id,topic,received_at_ns,qos,retain,dup,payload_len,payload_base64";
-        let suffix = if include_codec {
-            ",decoded_from\n"
-        } else {
-            "\n"
-        };
-        writer
-            .write_all(header.as_bytes())
-            .and_then(|()| writer.write_all(suffix.as_bytes()))
-            .map_err(|_| CoreError::Export)?;
-        stats.bytes = (header.len() + suffix.len()) as u64;
-    }
+    let mut writer = history_export::ExportWriter::open(&destination, format, compression)?;
     let mut cursor: Option<HistoryCursor> = None;
     // A maximum cursor excludes messages recorded after the export starts.
     let cutoff = HistoryCursor {
@@ -3285,129 +3260,14 @@ fn export_file(
                 PayloadLookup::Present(bytes) => bytes,
                 _ => return Err(CoreError::Export),
             };
-            // The export worker processes one message at a time. Use the full
-            // decoded payload here rather than either UI preview's truncated text.
-            let expanded = match decoder::expand_for_export(&payload, compression) {
-                Ok(expanded) => expanded,
-                Err(_) => {
-                    decode_fallbacks += 1;
-                    None
-                }
-            };
-            let (decoded_from, output) = match &expanded {
-                Some((codec, bytes)) => (Some(codec.label()), bytes.as_slice()),
-                None => (None, payload.as_ref()),
-            };
-            let timestamp = meta
-                .received_at
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_err(|_| CoreError::Export)?
-                .as_nanos();
-            let qos = match meta.qos {
-                QoS::AtMostOnce => 0,
-                QoS::AtLeastOnce => 1,
-                QoS::ExactlyOnce => 2,
-            };
-            let line = match format {
-                ExportFormat::Jsonl => {
-                    let record = JsonlRecord {
-                        id: meta.id.0,
-                        topic: &name,
-                        received_at_ns: timestamp.to_string(),
-                        qos,
-                        retain: meta.retain,
-                        dup: meta.duplicate,
-                        payload_len: meta.payload_len,
-                        properties: &meta.properties,
-                        payload: JsonlPayload::from_bytes(output),
-                        decoded_from,
-                    };
-                    serde_json::to_string(&record).map_err(|_| CoreError::Export)?
-                }
-                ExportFormat::Csv => {
-                    let encoded = STANDARD.encode(output);
-                    let field = |v: &str| format!("\"{}\"", v.replace('\"', "\"\""));
-                    let mut line = format!(
-                        "{},{},{},{},{},{},{},{}",
-                        field(&meta.id.0.to_string()),
-                        field(&name),
-                        timestamp,
-                        qos,
-                        meta.retain,
-                        meta.duplicate,
-                        meta.payload_len,
-                        field(&encoded)
-                    );
-                    if include_codec {
-                        line.push(',');
-                        line.push_str(&field(decoded_from.unwrap_or_default()));
-                    }
-                    line
-                }
-            };
-            writer
-                .write_all(line.as_bytes())
-                .and_then(|()| writer.write_all(b"\n"))
-                .map_err(|_| CoreError::Export)?;
-            stats.bytes = stats
-                .bytes
-                .checked_add(line.len() as u64 + 1)
-                .ok_or(CoreError::Export)?;
-            stats.messages = stats.messages.checked_add(1).ok_or(CoreError::Export)?;
+            writer.append(&name, &meta, &payload)?;
             cursor = Some(HistoryCursor {
                 received_at: meta.received_at,
                 id: meta.id,
             });
         }
     }
-    writer.flush().map_err(|_| CoreError::Export)?;
-    Ok(HistoryExportStats {
-        export: stats,
-        decode_fallbacks,
-    })
-}
-
-#[derive(serde::Serialize)]
-struct JsonlRecord<'a> {
-    id: uuid::Uuid,
-    topic: &'a str,
-    received_at_ns: String,
-    qos: u8,
-    retain: bool,
-    dup: bool,
-    payload_len: u64,
-    #[serde(flatten)]
-    payload: JsonlPayload<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    decoded_from: Option<&'static str>,
-    properties: &'a Option<domain::PublishProperties>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(tag = "payload_encoding", rename_all = "lowercase")]
-enum JsonlPayload<'a> {
-    Utf8 { payload: &'a str },
-    Base64 { payload_base64: String },
-}
-
-impl<'a> JsonlPayload<'a> {
-    fn from_bytes(bytes: &'a [u8]) -> Self {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        // Preserve the original text, including JSON formatting. Binary bytes
-        // such as NUL can be valid UTF-8, so allow only normal text whitespace.
-        match std::str::from_utf8(bytes) {
-            Ok(payload)
-                if !payload
-                    .chars()
-                    .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n')) =>
-            {
-                Self::Utf8 { payload }
-            }
-            _ => Self::Base64 {
-                payload_base64: STANDARD.encode(bytes),
-            },
-        }
-    }
+    writer.finish()
 }
 
 #[cfg(test)]

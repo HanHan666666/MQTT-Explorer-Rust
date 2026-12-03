@@ -55,7 +55,7 @@ fn temp_path() -> PathBuf {
 
 #[tokio::test]
 async fn agent_pages_survive_archiving_and_reopen_without_replaying_rows() {
-    use agent_api::{Code, Decode, Request};
+    use agent_api::{Code, Decode, Format, Request};
     let result = timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let profile = profile(listener.local_addr().unwrap().port());
@@ -135,8 +135,40 @@ async fn agent_pages_survive_archiving_and_reopen_without_replaying_rows() {
         assert_eq!(next["messages"][0]["payload"], "cold");
         assert!(next["next_cursor"].is_null());
 
+        let export = |format, out: &std::path::Path| Request::Export {
+            connection,
+            topic: topic.clone(),
+            format,
+            out: out.to_str().unwrap().into(),
+            decode: Decode::Original,
+        };
+        let online = [(Format::Jsonl, "jsonl"), (Format::Csv, "csv")];
+        for (format, extension) in online {
+            let file = path.join(format!("online.{extension}"));
+            let stats = app_core::agent::online_read(&core, export(format, &file))
+                .await
+                .unwrap();
+            assert_eq!(stats["messages"], 2);
+        }
         core.disconnect(connection).await.unwrap();
         core.shutdown().await.unwrap();
+        for (format, extension) in online {
+            let file = path.join(format!("offline.{extension}"));
+            let stats = app_core::agent::offline_read(&path, export(format, &file)).unwrap();
+            assert_eq!(stats["messages"], 2);
+            let bytes = std::fs::read(&file).unwrap();
+            assert_eq!(
+                bytes,
+                std::fs::read(path.join(format!("online.{extension}"))).unwrap()
+            );
+            assert_eq!(
+                app_core::agent::offline_read(&path, export(format, &file))
+                    .unwrap_err()
+                    .code,
+                Code::Io
+            );
+            assert_eq!(std::fs::read(file).unwrap(), bytes);
+        }
         let saved = path.join("wire.bin");
         let message_id =
             serde_json::from_value(first["messages"][0]["message_id"].clone()).unwrap();

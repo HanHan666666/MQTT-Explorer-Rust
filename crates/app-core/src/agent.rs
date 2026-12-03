@@ -11,7 +11,7 @@ use domain::{ConnectionId, ConnectionProfile, MessageId, MessageMeta, QoS, Topic
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    io::{BufWriter, Write},
+    io::Write,
     path::Path,
     time::{Duration, UNIX_EPOCH},
 };
@@ -922,93 +922,55 @@ async fn export(
     out: &str,
     decode: Decode,
 ) -> Result<Value, Error> {
-    if let Source::Online(core) = source {
-        let topic_id = core.topic_id(connection, topic).await?;
-        let format = match format {
-            Format::Csv => crate::ExportFormat::Csv,
-            Format::Jsonl => crate::ExportFormat::Jsonl,
-        };
-        let stats = core
-            .export_history(
-                connection,
-                topic_id,
-                out.into(),
-                format,
-                compression(decode),
-            )
-            .await?;
-        return Ok(
-            json!({"messages": stats.export.messages, "bytes": stats.export.bytes, "decode_fallbacks": stats.decode_fallbacks}),
-        );
-    }
-    let mut writer = BufWriter::new(new_file(out)?);
-    let mut fallbacks = 0;
-    let mut messages = 0;
-    let mut bounds = HistoryBounds {
-        time_ns: i64::MAX,
-        message: MessageId(Uuid::nil()),
-        since_ns: None,
-        limit: 100,
+    let format = match format {
+        Format::Csv => crate::ExportFormat::Csv,
+        Format::Jsonl => crate::ExportFormat::Jsonl,
     };
-    let io_error = |_| error(CoreError::Export);
-    if matches!(format, Format::Csv) {
-        writeln!(
-            writer,
-            "id,topic,received_at_ns,qos,retain,dup,payload_len,payload_base64,decoded_from"
-        )
-        .map_err(io_error)?;
-    }
-    loop {
-        let batch = source.history(connection, &topic, bounds).await?;
-        if batch.records.is_empty() {
-            break;
+    let compression = compression(decode);
+    let stats = match source {
+        Source::Online(core) => {
+            let topic_id = core.topic_id(connection, topic).await?;
+            core.export_history(connection, topic_id, out.into(), format, compression)
+                .await?
         }
-        for row in batch.records {
-            let original = source.payload(row.message_id).await?;
-            let expanded = decoder::expand_for_export(&original, compression(decode))
-                .unwrap_or_else(|_| {
-                    fallbacks += 1;
-                    None
-                });
-            let (codec, payload) = expanded
-                .as_ref()
-                .map_or((None, original.as_ref()), |(codec, bytes)| {
-                    (Some(codec.label()), bytes.as_slice())
-                });
-            match format {
-                Format::Jsonl => {
-                    let (encoding, payload) = match std::str::from_utf8(payload) {
-                        Ok(text) if !text.contains('\0') => ("utf8", text.to_owned()),
-                        _ => ("base64", STANDARD.encode(payload)),
-                    };
-                    let mut record = json!(row);
-                    record["payload"] = json!(payload);
-                    record["payload_encoding"] = json!(encoding);
-                    record["decoded_from"] = json!(codec);
-                    writeln!(writer, "{record}").map_err(io_error)?;
-                }
-                Format::Csv => writeln!(
-                    writer,
-                    "{},\"{}\",{},{},{},{},{},{},{}",
-                    row.message_id.0,
-                    row.topic.replace('"', "\"\""),
-                    row.received_at_ns,
-                    row.qos,
-                    row.retain,
-                    row.dup,
-                    row.payload_len,
-                    STANDARD.encode(payload),
-                    codec.unwrap_or_default()
-                )
-                .map_err(io_error)?,
+        Source::Offline(offline) => {
+            let offline = locked(offline);
+            let archive = offline.archive.as_ref().ok_or(CoreError::NotFound)?;
+            if archive
+                .topic_count(connection, &topic)
+                .map_err(|_| CoreError::Storage)?
+                == 0
+            {
+                return Err(error(CoreError::NotFound));
             }
-            messages += 1;
-            bounds.time_ns = row.received_at_ns;
-            bounds.message = row.message_id;
+            let mut writer = crate::worker::history_export::ExportWriter::open(
+                Path::new(out),
+                format,
+                compression,
+            )?;
+            let mut cursor = None;
+            loop {
+                let page = archive
+                    .query_page(connection, &topic, TopicId(0), cursor.as_ref(), 100)
+                    .map_err(|_| CoreError::Storage)?;
+                for row in page.messages {
+                    let PayloadLookup::Present(bytes) = archive
+                        .payload(row.meta.id)
+                        .map_err(|_| CoreError::Storage)?
+                    else {
+                        return Err(error(CoreError::Export));
+                    };
+                    writer.append(row.topic.as_str(), &row.meta, &bytes)?;
+                }
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            writer.finish()?
         }
-    }
-    writer.flush().map_err(io_error)?;
+    };
     Ok(
-        json!({"messages": messages, "bytes": writer.get_ref().metadata().map_err(io_error)?.len(), "decode_fallbacks": fallbacks}),
+        json!({"messages": stats.export.messages, "bytes": stats.export.bytes, "decode_fallbacks": stats.decode_fallbacks}),
     )
 }
