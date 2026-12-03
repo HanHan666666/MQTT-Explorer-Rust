@@ -130,3 +130,4 @@ if (-not (Test-Path -LiteralPath (Join-Path $smokeData 'config.sqlite') -PathTyp
     throw "Uninstall removed the isolated startup data. See $uninstallLog"
 }
 Write-Output "Verified per-user install, installed executable, startup and uninstall; disposable data and logs retained at $roamingProject and $scratch."
+exit 0
