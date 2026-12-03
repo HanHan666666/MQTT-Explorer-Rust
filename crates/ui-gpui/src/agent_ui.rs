@@ -247,7 +247,8 @@ impl AgentUi {
             return;
         }
         let allowed = cx.global::<Self>().grants.iter().any(|grant| match grant {
-            Grant::Test { target: granted } => granted.same_profile(&target),
+            Grant::Test { target: granted } => granted.same_profile(&target)
+                && !matches!(&request, Request::PublishBytes { .. }),
             Grant::Prefix { target: granted, prefix } => granted == &target && matches!(&request, Request::Publish { topic, retain: false, .. } if topic.as_str().starts_with(prefix)),
         });
         if allowed {
@@ -565,6 +566,30 @@ impl Explorer {
                         .map(|(parent, _)| format!("{parent}/"));
                 }
                 Some(safe_label(payload))
+            }
+            Request::PublishBytes {
+                qos,
+                retain,
+                payload,
+                ..
+            } => {
+                description.push_str(&format!(
+                    "\nQoS: {qos} · Retain: {retain} · {} bytes (binary)",
+                    payload.len()
+                ));
+                let preview = payload
+                    .iter()
+                    .take(64)
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(if payload.len() > 64 {
+                    format!("Hex (first 64 bytes): {preview} …")
+                } else if payload.is_empty() {
+                    "Empty payload".into()
+                } else {
+                    format!("Hex: {preview}")
+                })
             }
             Request::ClearRetained { .. } => {
                 description.push_str(

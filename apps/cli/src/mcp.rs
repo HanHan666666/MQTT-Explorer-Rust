@@ -137,7 +137,7 @@ fn decode_arguments(name: &str, parameters: &mut Value) -> Result<Request, Error
     if args.contains_key("command") {
         return Err(Error::invalid("Unexpected command argument."));
     }
-    for key in ["out", "save_to"] {
+    for key in ["out", "save_to", "save_decoded_to"] {
         if let Some(path) = args.get_mut(key)
             && let Some(text) = path.as_str()
         {
@@ -209,8 +209,8 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "message",
-            "Read a bounded message preview by ID or save original bytes to a new file.",
-            json!({"message_id":id,"decode":decode,"save_to":string}),
+            "Read a bounded preview by ID. Save original wire bytes with save_to or the full decompressed payload with save_decoded_to; both require a new file.",
+            json!({"message_id":id,"decode":decode,"save_to":string,"save_decoded_to":string}),
             &["message_id"],
         ),
         tool(

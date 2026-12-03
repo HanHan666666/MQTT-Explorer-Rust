@@ -70,7 +70,15 @@ fn console_emits_json_and_mcp_tools_through_pipes() {
 #[test]
 fn subcommand_help_and_argument_errors_work_with_a_running_desktop_lock() {
     let exe = env!("CARGO_BIN_EXE_mqtt-explorer-cli");
-    for command in ["topics", "search", "history", "latest", "mcp"] {
+    for (command, expected) in [
+        ("topics", "1–100"),
+        ("search", "1–100"),
+        ("history", "1–100"),
+        ("latest", "1–100"),
+        ("mcp", "standard input and output"),
+        ("message", "--save-decoded-to"),
+        ("publish", "--payload-file"),
+    ] {
         let output = Command::new(exe)
             .args([command, "--help"])
             .output()
@@ -78,9 +86,7 @@ fn subcommand_help_and_argument_errors_work_with_a_running_desktop_lock() {
         assert!(output.status.success());
         let help = String::from_utf8(output.stdout).unwrap();
         assert!(help.contains(command));
-        if command != "mcp" {
-            assert!(help.contains("1–100"));
-        }
+        assert!(help.contains(expected));
     }
     let workspace = tempfile::tempdir().unwrap();
     let lock = std::fs::File::create(workspace.path().join("desktop.lock")).unwrap();
@@ -116,6 +122,76 @@ fn subcommand_help_and_argument_errors_work_with_a_running_desktop_lock() {
                 .as_str()
                 .unwrap()
                 .contains(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn publish_file_sends_exact_bytes_to_the_desktop() {
+    use agent_api::{Mode, Request, Response, ipc::Listener};
+    use std::time::Duration;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let lock = std::fs::File::create(workspace.path().join("desktop.lock")).unwrap();
+    lock.lock().unwrap();
+    let listener = Listener::bind(workspace.path().to_owned()).await.unwrap();
+    let file = workspace.path().join("binary payload.lz4");
+    let payload = [0x04, 0x22, 0x4d, 0x18, 0xff, 0];
+    std::fs::write(&file, payload).unwrap();
+    let publish = |file: &std::path::Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mqtt-explorer-cli"));
+        command
+            .arg("--data-dir")
+            .arg(workspace.path())
+            .args([
+                "publish",
+                "test/raw",
+                "--connection",
+                "00000000-0000-0000-0000-000000000001",
+                "--qos",
+                "1",
+                "--payload-file",
+            ])
+            .arg(file);
+        command
+    };
+    let mut command = publish(&file);
+    let child = tokio::task::spawn_blocking(move || command.output().unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut peer = listener.accept().await.unwrap();
+        let request = peer.request().await.unwrap();
+        assert!(request.is_write());
+        assert!(matches!(request, Request::PublishBytes { payload: bytes, qos: 1, retain: false, topic, .. }
+            if bytes == payload && topic.as_str() == "test/raw"));
+        peer.respond(Response::new(Mode::Online, Ok(json!({"status":"acknowledged"}))))
+            .await.unwrap();
+        assert!(child.await.unwrap().status.success());
+    }).await.unwrap();
+
+    let oversized = workspace.path().join("oversized.bin");
+    std::fs::write(&oversized, vec![0; agent_api::MAX_WRITE_BYTES + 1]).unwrap();
+    for (output, reason) in [
+        (
+            publish(&file).args(["--payload", "text"]).output().unwrap(),
+            "Specify exactly one",
+        ),
+        (
+            publish(&oversized).output().unwrap(),
+            "file exceeds 16384 bytes",
+        ),
+        (
+            publish(workspace.path()).output().unwrap(),
+            "expected a regular file",
+        ),
+    ] {
+        assert_eq!(output.status.code(), Some(1));
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["error"]["code"], "INVALID_ARGUMENTS");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(reason)
         );
     }
 }

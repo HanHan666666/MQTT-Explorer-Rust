@@ -186,6 +186,9 @@ async fn handle(core: &CoreHandle, ui: &UiSender, request: Request) -> Result<Va
             let result = agent::execute_control(core, target, request.clone()).await?;
             if let Request::Publish {
                 connection, topic, ..
+            }
+            | Request::PublishBytes {
+                connection, topic, ..
             } = request
             {
                 let _ = ui.try_send(AgentEvent::Focus {
@@ -274,6 +277,30 @@ mod tests {
             }).await.unwrap();
         });
         assert_eq!(result.unwrap().error.unwrap().message, "Declined in test");
+        let bytes = vec![0xff, 0x00, 0x80];
+        let request = Request::PublishBytes {
+            connection,
+            topic: serde_json::from_value(serde_json::json!("test/raw")).unwrap(),
+            payload: bytes.clone(),
+            qos: 1,
+            retain: false,
+        };
+        let (result, ()) = tokio::join!(ipc::call(dir.path(), &request), async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let AgentEvent::Approve { target, request, reply } = events.recv().await.unwrap() {
+                        assert_eq!(target.id(), connection);
+                        assert!(matches!(request, Request::PublishBytes { payload, .. } if payload == bytes));
+                        reply.send(Err(Error::new(Code::PermissionDenied, "Binary publish declined"))).unwrap();
+                        break;
+                    }
+                }
+            }).await.unwrap();
+        });
+        assert_eq!(
+            result.unwrap().error.unwrap().message,
+            "Binary publish declined"
+        );
         assert_eq!(agent::connections(&core).await.unwrap()[0].state, "offline");
         core.shutdown().await.unwrap();
         service.stop();

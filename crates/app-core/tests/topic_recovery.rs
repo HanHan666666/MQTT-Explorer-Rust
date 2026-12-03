@@ -40,8 +40,12 @@ async fn agent_search_and_payloads_share_nul_terminated_lz4_decoding() {
     let path = temp_path();
     std::fs::create_dir(&path).unwrap();
     let connection = ConnectionId::new();
-    let text = br#"{"info":{"softVersion":"2.0","model":"Demo-RK3568"}}"#;
-    let mut wire = vec![0xf0, (text.len() + 1 - 15) as u8];
+    let text = serde_json::json!({"info":{"softVersion":"2.0","model":"Demo-RK3568"},"padding":"x".repeat(5000)}).to_string();
+    let text = text.as_bytes();
+    let extra_literals = text.len() + 1 - 15;
+    let mut wire = vec![0xf0];
+    wire.extend(std::iter::repeat_n(255, extra_literals / 255));
+    wire.push((extra_literals % 255) as u8);
     wire.extend(text);
     wire.push(0);
     let topic = TopicName::new("gateway/a/login").unwrap();
@@ -96,15 +100,20 @@ async fn agent_search_and_payloads_share_nul_terminated_lz4_decoding() {
             message_id: id,
             decode: Decode::Auto,
             save_to: None,
+            save_decoded_to: None,
         },
     )
     .await
     .unwrap();
-    assert_eq!(message["payload"], std::str::from_utf8(text).unwrap());
+    let inline_len = agent_api::MAX_INLINE_BYTES;
+    assert_eq!(
+        message["payload"],
+        std::str::from_utf8(&text[..inline_len]).unwrap()
+    );
     assert_eq!(message["decoded_len"], text.len() + 1);
     assert_eq!(message["payload_len"], wire.len());
-    assert_eq!(message["returned_len"], text.len());
-    assert_eq!(message["truncated"], false);
+    assert_eq!(message["returned_len"], inline_len);
+    assert_eq!(message["truncated"], true);
     assert_eq!(message["received_at_ns_exact"], "1796202593658614700");
     let latest = |after| Request::Latest {
         connection,
@@ -135,11 +144,43 @@ async fn agent_search_and_payloads_share_nul_terminated_lz4_decoding() {
             message_id: id,
             decode: Decode::Auto,
             save_to: Some(save.to_str().unwrap().into()),
+            save_decoded_to: None,
         },
     )
     .await
     .unwrap();
     assert_eq!(std::fs::read(save).unwrap(), wire);
+    let decoded_path = path.join("decoded.json");
+    let save_decoded = |decode, output: &std::path::Path| Request::Message {
+        message_id: id,
+        decode,
+        save_to: None,
+        save_decoded_to: Some(output.to_str().unwrap().into()),
+    };
+    let saved = app_core::agent::online_read(&core, save_decoded(Decode::Auto, &decoded_path))
+        .await
+        .unwrap();
+    assert_eq!(saved["saved_original"], false);
+    assert_eq!(saved["bytes_written"], text.len());
+    assert_eq!(saved["decoded_from"], "LZ4 Block");
+    assert_eq!(std::fs::read(&decoded_path).unwrap(), text);
+    assert_eq!(
+        app_core::agent::online_read(&core, save_decoded(Decode::Lz4Block, &decoded_path))
+            .await
+            .unwrap_err()
+            .code,
+        agent_api::Code::Io
+    );
+    assert_eq!(std::fs::read(&decoded_path).unwrap(), text);
+    let wrong_codec = path.join("wrong-codec.json");
+    assert_eq!(
+        app_core::agent::online_read(&core, save_decoded(Decode::Gzip, &wrong_codec))
+            .await
+            .unwrap_err()
+            .code,
+        agent_api::Code::Decode
+    );
+    assert!(!wrong_codec.exists());
     let export_path = path.join("decoded.jsonl");
     app_core::agent::online_read(
         &core,
@@ -155,16 +196,17 @@ async fn agent_search_and_payloads_share_nul_terminated_lz4_decoding() {
     .unwrap();
     let exported: serde_json::Value =
         serde_json::from_slice(&std::fs::read(export_path).unwrap()).unwrap();
+    assert_eq!(exported["payload"], std::str::from_utf8(text).unwrap());
+    assert_eq!(exported["returned_len"], text.len());
+    assert_eq!(exported["truncated"], false);
     for key in [
         "message_id",
         "received_at_ns_exact",
         "received_at",
-        "payload",
         "payload_encoding",
         "payload_len",
         "decoded_len",
         "content_len",
-        "returned_len",
     ] {
         assert_eq!(exported[key], message[key], "{key}");
     }

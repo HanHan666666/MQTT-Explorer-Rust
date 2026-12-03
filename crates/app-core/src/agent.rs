@@ -86,17 +86,32 @@ pub async fn execute_control(
             qos,
             retain,
         } if connection == id => {
-            let qos = match qos {
-                0 => QoS::AtMostOnce,
-                1 => QoS::AtLeastOnce,
-                _ => QoS::ExactlyOnce,
-            };
             core.publish_guarded(
                 id,
                 PublishOptions {
                     topic,
                     payload: payload.into(),
-                    qos,
+                    qos: publish_qos(qos),
+                    retain,
+                    properties: None,
+                },
+                Some(approved),
+            )
+            .await?
+        }
+        Request::PublishBytes {
+            connection,
+            topic,
+            payload,
+            qos,
+            retain,
+        } if connection == id => {
+            core.publish_guarded(
+                id,
+                PublishOptions {
+                    topic,
+                    payload: payload.into(),
+                    qos: publish_qos(qos),
                     retain,
                     properties: None,
                 },
@@ -142,6 +157,24 @@ pub async fn execute_control(
             "The publish outcome is unknown. Do not retry automatically.",
         )),
     }
+}
+
+fn publish_qos(qos: u8) -> QoS {
+    match qos {
+        0 => QoS::AtMostOnce,
+        1 => QoS::AtLeastOnce,
+        _ => QoS::ExactlyOnce,
+    }
+}
+
+pub fn read_publish_payload(path: &Path) -> Result<Vec<u8>, Error> {
+    crate::publish_file::read_bounded(path, agent_api::MAX_WRITE_BYTES).map_err(|cause| {
+        let code = match cause.kind() {
+            std::io::ErrorKind::InvalidInput => Code::InvalidArguments,
+            _ => Code::Io,
+        };
+        Error::new(code, format!("Cannot read --payload-file: {cause}."))
+    })
 }
 
 #[derive(Serialize)]
@@ -936,17 +969,34 @@ async fn read(source: Source<'_>, request: Request) -> Result<Value, Error> {
             message_id,
             decode,
             save_to,
+            save_decoded_to,
         } => {
             let record = source.message(message_id).await?;
-            if let Some(path) = save_to {
-                let bytes = source.payload(message_id).await?;
-                if matches!(source, Source::Offline(_)) {
-                    new_file(&path)?
-                        .write_all(&bytes)
-                        .map_err(|_| error(CoreError::Export))?;
-                } else {
-                    tokio_write(path, bytes).await?;
+            if let Some(path) = save_decoded_to {
+                let payload = source.payload(message_id).await?;
+                let mode = compression(decode);
+                let expanded = match source.decoder() {
+                    Some(pool) => pool.expand_file_payload(payload, mode, 16 * 1024 * 1024).await,
+                    None => decoder::expand_for_file(&payload, mode).map_err(Into::into),
                 }
+                .map_err(|cause| {
+                    let code = if matches!(cause, decoder::DecodeError::Busy) {
+                        Code::Busy
+                    } else {
+                        Code::Decode
+                    };
+                    Error::new(code, cause.to_string())
+                })?
+                .ok_or_else(|| Error::new(Code::Decode, "No supported compression detected. Select a codec or use --save-to for original bytes."))?;
+                let bytes_written = expanded.bytes.len();
+                let decoded_from = expanded.codec.label();
+                save_payload(&source, path, expanded.bytes.into()).await?;
+                Ok(
+                    json!({ "message": record, "saved_original": false, "decoded_from": decoded_from, "bytes_written": bytes_written }),
+                )
+            } else if let Some(path) = save_to {
+                let bytes = source.payload(message_id).await?;
+                save_payload(&source, path, bytes).await?;
                 Ok(json!({ "message": record, "saved_original": true }))
             } else {
                 source
@@ -1116,14 +1166,19 @@ fn new_file(path: &str) -> Result<std::fs::File, Error> {
         .map_err(|_| error(CoreError::Export))
 }
 
-async fn tokio_write(path: String, bytes: Bytes) -> Result<(), Error> {
-    tokio::task::spawn_blocking(move || {
-        new_file(&path)?
-            .write_all(&bytes)
-            .map_err(|_| error(CoreError::Export))
-    })
-    .await
-    .map_err(|_| error(CoreError::Export))?
+async fn save_payload(source: &Source<'_>, path: String, bytes: Bytes) -> Result<(), Error> {
+    if matches!(source, Source::Offline(_)) {
+        return write_payload(&path, &bytes);
+    }
+    tokio::task::spawn_blocking(move || write_payload(&path, &bytes))
+        .await
+        .map_err(|_| error(CoreError::Export))?
+}
+
+fn write_payload(path: &str, bytes: &[u8]) -> Result<(), Error> {
+    new_file(path)?
+        .write_all(bytes)
+        .map_err(|_| error(CoreError::Export))
 }
 
 async fn export(

@@ -197,10 +197,25 @@ async fn agent_pages_survive_archiving_and_reopen_without_replaying_rows() {
                 message_id,
                 decode: Decode::Original,
                 save_to: Some(saved.to_str().unwrap().into()),
+                save_decoded_to: None,
             },
         )
         .unwrap();
         assert_eq!(std::fs::read(saved).unwrap(), gzip);
+        let decoded = path.join("decoded.txt");
+        let saved = app_core::agent::offline_read(
+            &path,
+            Request::Message {
+                message_id,
+                decode: Decode::Auto,
+                save_to: None,
+                save_decoded_to: Some(decoded.to_str().unwrap().into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved["saved_original"], false);
+        assert_eq!(saved["bytes_written"], 3);
+        assert_eq!(std::fs::read(decoded).unwrap(), b"hot");
         assert_eq!(
             app_core::agent::offline_read(&path, history(Some(cursor)))
                 .unwrap_err()
@@ -267,6 +282,68 @@ async fn agent_control_rechecks_permission_and_saved_target_before_connecting() 
             .is_err()
     );
     core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn approved_binary_agent_publish_preserves_wire_bytes() {
+    use agent_api::{Permission, Request};
+
+    let path = timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = profile(listener.local_addr().unwrap().port());
+        let connection = config.id;
+        let path = temp_path();
+        let core = CoreHandle::open(path.clone()).unwrap();
+        core.upsert_profile_with_password(config, None)
+            .await
+            .unwrap();
+        let mut settings = core.settings().await.unwrap();
+        settings.agent_enabled = true;
+        settings.agent_permission = Permission::Confirm;
+        core.set_settings(settings).await.unwrap();
+        core.connect(connection).await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(packet(&mut stream).await.0, 0x10);
+        stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+        while app_core::agent::connections(&core).await.unwrap()[0].state != "connected" {
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        let topic = b"test/raw";
+        let bytes = [0xff, 0x80, 0, 0x04, 0x22, 0x4d, 0x18];
+        let request = Request::PublishBytes {
+            connection,
+            topic: TopicName::new(std::str::from_utf8(topic).unwrap()).unwrap(),
+            payload: bytes.to_vec(),
+            qos: 1,
+            retain: false,
+        };
+        let target = app_core::agent::target(&core, connection).await.unwrap();
+        let (result, ()) = tokio::join!(
+            app_core::agent::execute_control(&core, target, request),
+            async {
+                let (header, body) = packet(&mut stream).await;
+                assert_eq!(header, 0x32);
+                assert_eq!(u16::from_be_bytes([body[0], body[1]]) as usize, topic.len());
+                let packet_id = 2 + topic.len();
+                assert_eq!(&body[2..packet_id], topic);
+                assert_eq!(&body[packet_id + 2..], bytes);
+                stream
+                    .write_all(&[0x40, 2, body[packet_id], body[packet_id + 1]])
+                    .await
+                    .unwrap();
+            }
+        );
+        assert_eq!(result.unwrap()["broker_acknowledged"], true);
+        let (closed, ()) = tokio::join!(core.shutdown(), async {
+            assert_eq!(packet(&mut stream).await, (0xe0, vec![]));
+        });
+        closed.unwrap();
+        path
+    })
+    .await
+    .unwrap();
     let _ = std::fs::remove_dir_all(path);
 }
 

@@ -94,6 +94,8 @@ pub enum Request {
         message_id: MessageId,
         decode: Decode,
         save_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_decoded_to: Option<String>,
     },
     Export {
         connection: ConnectionId,
@@ -117,6 +119,13 @@ pub enum Request {
         connection: ConnectionId,
         topic: TopicName,
         payload: String,
+        qos: u8,
+        retain: bool,
+    },
+    PublishBytes {
+        connection: ConnectionId,
+        topic: TopicName,
+        payload: Vec<u8>,
         qos: u8,
         retain: bool,
     },
@@ -145,7 +154,7 @@ impl Request {
             Self::Export { .. } => "export",
             Self::Focus { .. } => "focus",
             Self::Watch { .. } => "watch",
-            Self::Publish { .. } => "publish",
+            Self::Publish { .. } | Self::PublishBytes { .. } => "publish",
             Self::ClearRetained { .. } => "clear-retained",
             Self::Connect { .. } => "connect",
             Self::Disconnect { .. } => "disconnect",
@@ -172,6 +181,9 @@ impl Request {
             | Self::Publish {
                 connection, topic, ..
             }
+            | Self::PublishBytes {
+                connection, topic, ..
+            }
             | Self::ClearRetained { connection, topic } => {
                 Some((*connection, Some(topic.as_str())))
             }
@@ -193,6 +205,7 @@ impl Request {
         matches!(
             self,
             Self::Publish { .. }
+                | Self::PublishBytes { .. }
                 | Self::ClearRetained { .. }
                 | Self::Connect { .. }
                 | Self::Disconnect { .. }
@@ -216,6 +229,34 @@ impl Request {
             | Self::History { limit, .. } => range("--limit", *limit, 1, MAX_ROWS)?,
             Self::Watch { count, .. } => range("--count", *count, 1, MAX_ROWS)?,
             _ => {}
+        }
+        let publish = match self {
+            Self::Publish { payload, qos, .. } => Some((payload.len(), *qos)),
+            Self::PublishBytes { payload, qos, .. } => Some((payload.len(), *qos)),
+            _ => None,
+        };
+        if let Some((len, qos)) = publish {
+            range("--qos", usize::from(qos), 0, 2)?;
+            range("Publish payload size in bytes", len, 0, MAX_WRITE_BYTES)?;
+        }
+        if let Self::Message {
+            decode,
+            save_to,
+            save_decoded_to,
+            ..
+        } = self
+            && save_decoded_to.is_some()
+        {
+            if save_to.is_some() {
+                return Err(Error::invalid(
+                    "Choose either --save-to or --save-decoded-to.",
+                ));
+            }
+            if matches!(decode, Decode::Original) {
+                return Err(Error::invalid(
+                    "--save-decoded-to requires auto or a compression codec.",
+                ));
+            }
         }
         match self {
             Self::History { max_bytes, .. } | Self::Latest { max_bytes, .. } => {
@@ -254,11 +295,15 @@ impl Request {
                         .is_some_and(|(since, until)| since > until)
                     && size(cursor, 512)
             }
-            Self::Publish { payload, qos, .. } => *qos <= 2 && payload.len() <= MAX_WRITE_BYTES,
             Self::Watch { timeout_ms, .. } => (1..=30_000).contains(timeout_ms),
-            Self::Message { save_to, .. } => save_to
-                .as_ref()
-                .is_none_or(|path| !path.is_empty() && path.len() <= 4096),
+            Self::Message {
+                save_to,
+                save_decoded_to,
+                ..
+            } => save_to
+                .iter()
+                .chain(save_decoded_to)
+                .all(|path| !path.is_empty() && path.len() <= 4096),
             Self::Export { out, .. } => !out.is_empty() && out.len() <= 4096,
             _ => true,
         };

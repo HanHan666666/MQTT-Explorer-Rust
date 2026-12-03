@@ -15,11 +15,11 @@ const USAGE: &str = "mqtt-explorer-cli [--data-dir PATH] <command> [--json]\n\n\
     search QUERY --connection UUID [--after PATH] [--limit N]\n\
     latest FILTER --connection UUID [--after PATH] [--limit N] [--max-bytes N] [--decode CODEC]\n\
     history TOPIC --connection UUID [--since 10m|RFC3339] [--until RFC3339] [--cursor CURSOR] [--limit N] [--max-bytes N] [--decode auto|original|gzip|zstd|lz4|lz4-block]\n\
-    message UUID [--decode CODEC] [--save-to PATH]\n\
+    message UUID [--decode CODEC] [--save-to PATH | --save-decoded-to PATH]\n\
     export TOPIC --connection UUID --format jsonl|csv --out PATH [--decode CODEC]\n\
     focus TOPIC --connection UUID [--window UUID]\n\
     watch FILTER --connection UUID [--count N] [--timeout 15s]\n\
-    publish TOPIC --connection UUID --payload TEXT [--qos 0|1|2] [--retain]\n\
+    publish TOPIC --connection UUID (--payload TEXT | --payload-file PATH) [--qos 0|1|2] [--retain]\n\
     clear-retained TOPIC --connection UUID\n\
     connect UUID | disconnect UUID\n";
 
@@ -157,7 +157,12 @@ fn command_help(command: &str) -> Option<String> {
         "history" => {
             "Read messages newest first. --limit: 1–100 (default 20); --max-bytes: 1–4096 (default 4096); resume with --cursor."
         }
-        "message" => "Read a bounded message preview or save original wire bytes to a new file.",
+        "message" => {
+            "Read a bounded preview. --save-to copies original wire bytes even with --decode. --save-decoded-to writes the full decompressed payload to a new file (default codec: auto)."
+        }
+        "publish" => {
+            "Publish UTF-8 text or send the exact bytes from a file (up to 16 KiB). The file is not compressed or decoded. File publishes require individual desktop approval."
+        }
         "watch" => {
             "Watch incoming messages from the desktop's existing Broker subscriptions. --count: 1–100 (default 5); --timeout: 1ms–30s (default 15s)."
         }
@@ -170,6 +175,9 @@ fn command_help(command: &str) -> Option<String> {
 }
 
 pub(crate) fn output_path(path: &str) -> Result<String, Error> {
+    if path.is_empty() {
+        return Err(Error::invalid("Specify a nonempty output path."));
+    }
     std::path::absolute(path)
         .ok()
         .and_then(|path| path.into_os_string().into_string().ok())
@@ -183,6 +191,7 @@ fn parse(args: Vec<String>, compact: &mut bool) -> Result<Request, Error> {
         .ok_or_else(|| Error::invalid("Specify a command. See --help."))?;
     let mut positional = None;
     let mut options = BTreeMap::new();
+    let mut payload_file = None;
     while let Some(arg) = args.next() {
         if let Some(option) = arg.strip_prefix("--") {
             if option == "json" {
@@ -270,13 +279,14 @@ fn parse(args: Vec<String>, compact: &mut bool) -> Result<Request, Error> {
             );
         }
         "message" => {
-            value["save_to"] = json!(
-                options
-                    .remove("save-to")
-                    .as_deref()
-                    .map(output_path)
-                    .transpose()?
-            )
+            for (flag, key) in [
+                ("save-to", "save_to"),
+                ("save-decoded-to", "save_decoded_to"),
+            ] {
+                if let Some(path) = options.remove(flag) {
+                    value[key] = json!(output_path(&path)?);
+                }
+            }
         }
         "export" => {
             let format = match required(&mut options, "format")?.as_str() {
@@ -296,7 +306,19 @@ fn parse(args: Vec<String>, compact: &mut bool) -> Result<Request, Error> {
             );
         }
         "publish" => {
-            value["payload"] = json!(required(&mut options, "payload")?);
+            match (options.remove("payload"), options.remove("payload-file")) {
+                (Some(text), None) => value["payload"] = json!(text),
+                (None, Some(path)) => {
+                    value["command"] = json!("publish-bytes");
+                    value["payload"] = json!([]);
+                    payload_file = Some(path);
+                }
+                _ => {
+                    return Err(Error::invalid(
+                        "Specify exactly one of --payload or --payload-file.",
+                    ));
+                }
+            }
             value["qos"] = number(&mut options, "qos", 0)?;
             value["retain"] = json!(options.remove("retain").is_some());
         }
@@ -326,7 +348,15 @@ fn parse(args: Vec<String>, compact: &mut bool) -> Result<Request, Error> {
             "Unknown option --{option} for {command}."
         )));
     }
-    serde_json::from_value(value).map_err(|error| Error::invalid(error.to_string()))
+    let mut request: Request =
+        serde_json::from_value(value).map_err(|error| Error::invalid(error.to_string()))?;
+    if let Some(path) = payload_file {
+        request.validate()?;
+        if let Request::PublishBytes { payload, .. } = &mut request {
+            *payload = app_core::agent::read_publish_payload(Path::new(&path))?;
+        }
+    }
+    Ok(request)
 }
 
 fn required(options: &mut BTreeMap<String, String>, key: &str) -> Result<String, Error> {

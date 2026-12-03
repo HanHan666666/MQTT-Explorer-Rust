@@ -60,6 +60,8 @@ pub enum DecodeError {
     InvalidUtf8(#[from] std::str::Utf8Error),
     #[error("invalid JSON: {0}")]
     InvalidJson(#[from] serde_json::Error),
+    #[error(transparent)]
+    Compression(#[from] CompressionError),
     #[error("decoder capacity is exhausted")]
     Busy,
     #[error("invalid decoder pool configuration or request budget")]
@@ -270,6 +272,22 @@ impl DecoderPool {
         let reserve = compression::reserve(&payload, Format::Utf8, mode, limits, usize::MAX)?;
         self.run(reserve, move || payload_preview(&payload, mode, limits))
             .await?
+    }
+
+    pub async fn expand_file_payload(
+        &self,
+        payload: bytes::Bytes,
+        mode: Compression,
+        max_input_bytes: usize,
+    ) -> Result<Option<ExpandedFilePayload>, DecodeError> {
+        let limits = Limits {
+            max_input_bytes,
+            max_output_bytes: 0,
+        };
+        let reserve = compression::reserve(&payload, Format::Utf8, mode, limits, usize::MAX)?;
+        Ok(self
+            .run(reserve, move || expand_for_file(&payload, mode))
+            .await??)
     }
 
     async fn run<T: Send + 'static>(
