@@ -15,6 +15,13 @@ use gpui_kit::component::{
 pub(super) const VALUE_CARD_INDEX: usize = 1;
 pub(super) const PUBLISH_CARD_INDEX: usize = 2;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CopyTarget {
+    Topic(selection::TopicRevision),
+    Value(selection::ValueRevision, MessageId),
+    Agent(&'static str, selection::TopicRevision),
+}
+
 fn decode_menu(
     menu: PopupMenu,
     view: WeakEntity<Explorer>,
@@ -252,6 +259,46 @@ fn history_bar(
 }
 
 impl Explorer {
+    pub(super) fn show_copy_feedback(&mut self, target: CopyTarget, cx: &mut Context<Self>) {
+        let reset = cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.copy_feedback = None;
+                cx.notify();
+            });
+        });
+        self.copy_feedback = Some((target, reset));
+        cx.notify();
+    }
+
+    pub(super) fn recently_copied(&self, target: CopyTarget) -> bool {
+        self.copy_feedback
+            .as_ref()
+            .is_some_and(|(copied, _)| *copied == target)
+    }
+
+    fn sidebar_copy_button(
+        &self,
+        id: &'static str,
+        target: Option<CopyTarget>,
+        label: &'static str,
+        copied_label: &'static str,
+        cx: &App,
+    ) -> Button {
+        let copied = target.is_some_and(|target| self.recently_copied(target));
+        icon_button(
+            id,
+            if copied {
+                IconName::Check
+            } else {
+                IconName::Copy
+            },
+            if copied { copied_label } else { label },
+            cx,
+        )
+        .disabled(target.is_none())
+    }
+
     pub(super) fn value_focus(&self, cx: &App) -> Option<FocusHandle> {
         if self.selection.message().is_some() {
             if self.value_comparison.diff_lines().is_some() {
@@ -310,32 +357,41 @@ impl Explorer {
 
     fn topic_details(&self, connected: bool, cx: &mut Context<Self>) -> AnyElement {
         let path = self.selection.topic_path();
-        let tools = [
-            self.copy_for_ai_button("copy-ai-topic", cx)
+        let copy = (!path.is_empty()).then_some(CopyTarget::Topic(self.selection.topic_revision()));
+        let tools = self
+            .copy_for_ai_button("copy-ai-topic", cx)
+            .map(IntoElement::into_any_element)
+            .into_iter()
+            .chain([
+                self.sidebar_copy_button("copy-topic", copy, "Copy topic", "Topic copied", cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let path = this.selection.topic_path();
+                        if !path.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.to_owned()));
+                            this.show_copy_feedback(
+                                CopyTarget::Topic(this.selection.topic_revision()),
+                                cx,
+                            );
+                        }
+                    }))
+                    .into_any_element(),
+                icon_button(
+                    "clear-retained-topic",
+                    IconName::Trash,
+                    "Clear retained topic",
+                    cx,
+                )
+                .disabled(
+                    path.is_empty()
+                        || !connected
+                        || self.retained_clear_pending()
+                        || self.clearing_all_history,
+                )
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.confirm_clear_retained(window, cx)),
+                )
                 .into_any_element(),
-            icon_button("copy-topic", IconName::Copy, "Copy topic", cx)
-                .disabled(path.is_empty())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        this.selection.topic_path().to_owned(),
-                    ));
-                }))
-                .into_any_element(),
-            icon_button(
-                "clear-retained-topic",
-                IconName::Trash,
-                "Clear retained topic",
-                cx,
-            )
-            .disabled(
-                path.is_empty()
-                    || !connected
-                    || self.retained_clear_pending()
-                    || self.clearing_all_history,
-            )
-            .on_click(cx.listener(|this, _, window, cx| this.confirm_clear_retained(window, cx)))
-            .into_any_element(),
-        ];
+            ]);
         card("topic-details", "Selected topic", cx)
             .child(card_header(
                 "topic-panel",
@@ -441,18 +497,27 @@ impl Explorer {
             .cloned();
         let count = self.history.rows.len();
         let more = count > 0 && self.history.more;
-        let tools = [
-            icon_button("copy-preview", IconName::Copy, "Copy value", cx)
-                .disabled(meta.is_none() || self.value_comparison.loading())
-                .on_click(cx.listener(|this, _, _, cx| {
+        let copy = meta
+            .as_ref()
+            .filter(|_| !self.value_comparison.loading())
+            .map(|meta| CopyTarget::Value(self.selection.value_revision(), meta.id));
+        let tools = [self
+            .sidebar_copy_button("copy-preview", copy, "Copy value", "Value copied", cx)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(CopyTarget::Value(revision, message)) = copy
+                    && revision == this.selection.value_revision()
+                    && this.value_comparison.displayed == Some(message)
+                    && !this.value_comparison.loading()
+                {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         this.value_comparison
                             .copy_value(this.fields.preview.read(cx))
                             .to_string(),
                     ));
-                }))
-                .into_any_element(),
-        ];
+                    this.show_copy_feedback(CopyTarget::Value(revision, message), cx);
+                }
+            }))
+            .into_any_element()];
         card("value-details", "Message value and history", cx)
             .child(card_header(
                 "value-panel",
@@ -849,7 +914,7 @@ impl Explorer {
                         .flex_wrap()
                         .items_center()
                         .gap(ui_px(4., cx))
-                        .child(self.copy_for_ai_button("copy-ai-history", cx))
+                        .children(self.copy_for_ai_button("copy-ai-history", cx))
                         .child(
                             Button::new("older")
                                 .ghost()

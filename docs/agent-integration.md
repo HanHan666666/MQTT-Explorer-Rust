@@ -1,6 +1,6 @@
 # Local Agent Integration
 
-Open **Settings → AI / Agent Integration** and enable **Local agent interface**. It is disabled by default, including when the desktop is closed. **Copy Skill** or **Export SKILL.md** provides the [agent instructions](../skills/mqtt-explorer/SKILL.md) with the installed CLI path. **Copy for AI** in the topic tree context menu, Topic panel, or History copies an anchor, not message payloads.
+Open **Settings → AI / Agent Integration** and enable **Local agent interface**. It is disabled by default, including when the desktop is closed. **Copy Skill** or **Export SKILL.md** provides the [agent instructions](../skills/mqtt-explorer/SKILL.md) with the installed CLI path. When the interface is enabled, **Copy for AI** in the topic tree context menu, Topic panel, or History copies an anchor, not message payloads. Regular topic and value copying does not require Agent Integration.
 
 ```sh
 mqtt-explorer-cli context --json

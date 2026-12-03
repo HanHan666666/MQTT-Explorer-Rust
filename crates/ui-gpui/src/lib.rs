@@ -270,6 +270,7 @@ impl Fields {
 
 pub struct Explorer {
     agent: agent_ui::WindowState,
+    copy_feedback: Option<(sidebar_ui::CopyTarget, Task<()>)>,
     core: Option<CoreHandle>,
     error: Option<String>,
     notice: String,
@@ -628,6 +629,7 @@ impl Explorer {
             snapshot: None,
             history_generation: 0,
             agent: Default::default(),
+            copy_feedback: None,
             clearing_all_history: false,
             retained_clear: None,
             selected_connection: None,
@@ -2383,7 +2385,7 @@ impl Render for Explorer {
                                     }).flatten();
                                     let preview = this.topic_summary(topic);
                                     let has_metadata = preview.is_some() || (has_children && !expanded);
-                                    row
+                                    let row = row
                                         .id(("topic", id.0))
                                         .font_family(topic_viewport::TOPIC_FONT_FAMILY)
                                         .role(Role::TreeItem)
@@ -2480,8 +2482,9 @@ impl Render for Explorer {
                                         )
                                         .child(topic_viewport::topic_row_metadata(
                                             topic, preview, muted, activity, cx,
-                                        ))
-                                        .context_menu({
+                                        ));
+                                    if this.agent_interface_enabled() {
+                                        row.context_menu({
                                             let view = cx.weak_entity();
                                             let path = topic.name.clone();
                                             move |menu, _, _| {
@@ -2493,6 +2496,9 @@ impl Render for Explorer {
                                             }
                                         })
                                         .into_any_element()
+                                    } else {
+                                        row.into_any_element()
+                                    }
                                 })
                                 .collect()
                             })

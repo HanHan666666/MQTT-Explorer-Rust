@@ -116,6 +116,7 @@ impl Explorer {
                                 if let Some(settings) = &mut this.settings {
                                     settings.agent_enabled = *checked;
                                     this.persist_preferences(cx);
+                                    cx.notify();
                                 }
                             },
                         )),

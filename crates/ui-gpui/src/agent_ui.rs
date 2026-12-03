@@ -1,6 +1,7 @@
 use super::*;
 use agent_api::{Code, Error, Request, UiFocusState, timestamp};
 use app_core::agent::Target;
+use gpui_kit::component::Icon;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, path::PathBuf};
 use tokio::sync::oneshot;
@@ -275,6 +276,12 @@ impl AgentUi {
 }
 
 impl Explorer {
+    pub(super) fn agent_interface_enabled(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|settings| settings.agent_enabled)
+    }
+
     fn agent_context(&self) -> UiFocusState {
         UiFocusState {
             window_id: self.agent.id.unwrap_or_default(),
@@ -294,7 +301,11 @@ impl Explorer {
         }
     }
 
-    pub(super) fn copy_for_ai(&self, topic: Option<&str>, cx: &mut App) {
+    pub(super) fn copy_for_ai(&self, topic: Option<&str>, cx: &mut App) -> bool {
+        if !self.agent_interface_enabled() || (topic.is_none() && self.selection.topic().is_none())
+        {
+            return false;
+        }
         let mut context = self.agent_context();
         if let Some(topic) = topic
             && context.topic.as_deref() != Some(topic)
@@ -316,15 +327,38 @@ impl Explorer {
         cx.write_to_clipboard(ClipboardItem::new_string(format!(
             "[MQTT Explorer Context]\n{value:#}"
         )));
+        true
     }
 
-    pub(super) fn copy_for_ai_button(&self, id: &'static str, cx: &mut Context<Self>) -> Button {
-        Button::new(id)
-            .compact()
-            .ghost()
-            .label("Copy for AI")
-            .disabled(self.selection.topic().is_none())
-            .on_click(cx.listener(|this, _, _, cx| this.copy_for_ai(None, cx)))
+    pub(super) fn copy_for_ai_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        use crate::sidebar_ui::CopyTarget;
+        if !self.agent_interface_enabled() {
+            return None;
+        }
+        let target = CopyTarget::Agent(id, self.selection.topic_revision());
+        Some(
+            Button::new(id)
+                .compact()
+                .ghost()
+                .label(if self.recently_copied(target) {
+                    "✓ Copied"
+                } else {
+                    "Copy for AI"
+                })
+                .disabled(self.selection.topic().is_none())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.copy_for_ai(None, cx) {
+                        this.show_copy_feedback(
+                            CopyTarget::Agent(id, this.selection.topic_revision()),
+                            cx,
+                        );
+                    }
+                })),
+        )
     }
 
     fn agent_skill(&self) -> String {
@@ -378,26 +412,65 @@ impl Explorer {
     }
 
     pub(super) fn agent_pill(&self, cx: &mut Context<Self>) -> Option<Button> {
-        if !self.settings.as_ref()?.agent_enabled {
+        if !self.agent_interface_enabled() {
             return None;
         }
-        let log = &cx.try_global::<AgentUi>()?.log;
-        let label = log
+        let running = cx
+            .try_global::<AgentUi>()?
+            .log
             .iter()
-            .find(|entry| entry.outcome.is_none())
-            .map_or_else(|| "AI".into(), |entry| format!("AI: {}", entry.command));
-        let tooltip = log
-            .iter()
-            .find(|entry| entry.outcome.is_none())
+            .find(|entry| entry.outcome.is_none());
+        let label = running.map_or_else(
+            || "AI activity and audit log".into(),
+            |entry| format!("AI activity: {} running", entry.command),
+        );
+        let tooltip = running
             .and_then(|entry| entry.topic.as_deref())
-            .map(safe_label)
-            .unwrap_or_else(|| "Agent activity and audit log".into());
+            .map_or_else(
+                || label.clone(),
+                |topic| format!("{label} · {}", safe_label(topic)),
+            );
+        let fill = if running.is_some() {
+            0xffffff29
+        } else {
+            0xffffff16
+        };
         Some(
-            Button::new("agent-activity")
+            button_ui::ButtonPalette::surface(rgba(fill), rgb(0xffffff))
+                .button("agent-activity", cx)
                 .compact()
-                .rounded_full()
-                .label(label)
+                .relative()
+                .flex_shrink_0()
+                .w(ui_px(60., cx))
+                .h(ui_px(32., cx))
+                .mr(ui_px(6., cx))
+                .rounded(ui_px(8., cx))
+                .accessibility_label(label)
                 .tooltip(tooltip)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(ui_px(5., cx))
+                        .child(Icon::new(IconName::Sparkles).size(ui_px(16., cx)))
+                        .child(
+                            div()
+                                .text_size(ui_px(13., cx))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("AI"),
+                        ),
+                )
+                .when(running.is_some(), |button| {
+                    button.child(
+                        div()
+                            .absolute()
+                            .top(ui_px(4., cx))
+                            .right(ui_px(4., cx))
+                            .size(ui_px(6., cx))
+                            .rounded_full()
+                            .bg(rgb(0x9de7d2)),
+                    )
+                })
                 .on_click(cx.listener(|this, _, window, cx| this.agent_audit(window, cx))),
         )
     }
