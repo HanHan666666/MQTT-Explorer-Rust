@@ -5,9 +5,9 @@ description: Inspect local MQTT Explorer Rust connections and message history, d
 
 # MQTT Explorer Rust
 
-Run `mqtt-explorer-cli context --json` first. Use the active window's connection UUID, exact topic and selected message. If there is no active selection, ask which profile or use `connections --json`. If this context includes an isolated data directory, pass `--data-dir PATH` before the command. The desktop's Agent Integration setting must be enabled.
+Run `mqtt-explorer-cli context --json` first. Use `context_window_id` to look up the window's connection UUID, exact topic and selected message. If there is no suitable selection, ask which profile or use `connections --json`. If this context includes an isolated data directory, pass `--data-dir PATH` before the command. The desktop's Agent Integration setting must be enabled.
 
-1. Narrow the scope with `topics --connection UUID --prefix PATH` or `search QUERY --connection UUID`. Continue with `--after` if the result includes `next_after`, even after an empty search page.
+1. Narrow the scope with `topics --connection UUID --prefix PATH` or `search QUERY --connection UUID`. Search covers topic names and the first 4 KiB of the latest decoded text, not older messages. Use `latest FILTER --connection UUID` to read the newest message on each matching topic. Continue with `--after` if the result includes `next_after`, even after an empty page.
 2. Use `history TOPIC --connection UUID --since 5m --limit 20`. Continue with `--cursor` and keep the original topic and connection. Restart pagination if history was invalidated. Check `truncated`, `payload_encoding`, and `decoded_from`; do not assume the displayed preview is the full payload.
 3. Use `message UUID` for a single message, `message UUID --save-to PATH` for original bytes, or `export TOPIC --connection UUID --format jsonl --out PATH` for larger analysis. The output path must be a new file. Keep exports local unless the user explicitly asks to share them.
 

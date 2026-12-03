@@ -1,5 +1,6 @@
 //! Payload compression detection and decoding, independent of display or export format.
 
+use crate::Content;
 use flate2::bufread::MultiGzDecoder;
 use lz4_flex::{block, frame::FrameDecoder};
 use ruzstd::decoding::{StreamingDecoder, errors::FrameDecoderError};
@@ -296,6 +297,7 @@ pub struct ExpandedFilePayload {
     pub codec: Codec,
     pub bytes: Vec<u8>,
     pub validated_json: bool,
+    pub decoded_len: usize,
 }
 
 pub fn expand_for_file(
@@ -304,13 +306,58 @@ pub fn expand_for_file(
 ) -> Result<Option<ExpandedFilePayload>, CompressionError> {
     let expanded = expand(payload, mode, MANUAL_OUTPUT, true).map_err(|(_, error)| error)?;
     Ok(expanded.map(|mut value| {
+        let decoded_len = value.bytes.len();
         value.bytes.truncate(value.text_len);
         ExpandedFilePayload {
             codec: value.codec,
             bytes: value.bytes,
             validated_json: value.validated_json,
+            decoded_len,
         }
     }))
+}
+
+pub fn payload_text(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes).ok().filter(|text| {
+        !text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
+    })
+}
+
+pub struct PayloadPreview {
+    pub content: Content,
+    pub decoded_from: Option<Codec>,
+    pub decoded_len: Option<usize>,
+    pub content_len: usize,
+    pub decode_error: Option<CompressionError>,
+}
+
+pub fn payload_preview(
+    payload: &[u8],
+    mode: Compression,
+    limits: Limits,
+) -> Result<PayloadPreview, DecodeError> {
+    check_input(payload, limits)?;
+    let (expanded, decode_error) = match expand_for_file(payload, mode) {
+        Ok(expanded) => (expanded, None),
+        Err(error) => (None, Some(error)),
+    };
+    let bytes = expanded
+        .as_ref()
+        .map_or(payload, |value| value.bytes.as_slice());
+    let cap = bytes.len().min(limits.max_output_bytes);
+    let content = match payload_text(bytes) {
+        Some(text) => Content::Text(text[..text.floor_char_boundary(cap)].to_owned()),
+        None => Content::Bytes(bytes[..cap].to_vec()),
+    };
+    Ok(PayloadPreview {
+        content,
+        decoded_from: expanded.as_ref().map(|value| value.codec),
+        decoded_len: expanded.as_ref().map(|value| value.decoded_len),
+        content_len: bytes.len(),
+        decode_error,
+    })
 }
 
 /// Expand one payload on a blocking export worker using the Value detection

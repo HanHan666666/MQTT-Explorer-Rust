@@ -390,6 +390,20 @@ impl HotStore {
         }
     }
 
+    pub fn visit_pending_topics(
+        &self,
+        connection: ConnectionId,
+        mut visitor: impl FnMut(&MessageMeta, usize),
+    ) {
+        for ((id, _), entries) in &self.pending_by_topic {
+            if *id == connection
+                && let Some(&(_, _, sequence)) = entries.last()
+            {
+                visitor(&self.entries[&sequence].meta, entries.len());
+            }
+        }
+    }
+
     /// Visit a single topic's pending history in newest-first keyset order.
     /// Both hot and pending-archive data remain visible until commit succeeds.
     pub fn visit_unarchived_topic(

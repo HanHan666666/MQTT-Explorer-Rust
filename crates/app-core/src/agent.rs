@@ -167,7 +167,7 @@ impl Connection {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub struct Record {
     pub message_id: MessageId,
     pub connection_id: ConnectionId,
@@ -180,11 +180,12 @@ pub struct Record {
 }
 impl Record {
     pub(crate) fn new(topic: &str, meta: &MessageMeta) -> Self {
+        let received_at_ns = timestamp(meta.received_at);
         Self {
             message_id: meta.id,
             connection_id: meta.connection_id,
             topic: topic.into(),
-            received_at_ns: timestamp(meta.received_at),
+            received_at_ns,
             qos: match meta.qos {
                 QoS::AtMostOnce => 0,
                 QoS::AtLeastOnce => 1,
@@ -195,6 +196,28 @@ impl Record {
             payload_len: meta.payload_len,
         }
     }
+}
+
+impl Serialize for Record {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let mut row = serializer.serialize_struct("Record", 10)?;
+        row.serialize_field("message_id", &self.message_id)?;
+        row.serialize_field("connection_id", &self.connection_id)?;
+        row.serialize_field("topic", &self.topic)?;
+        row.serialize_field("received_at_ns", &self.received_at_ns)?;
+        row.serialize_field("received_at_ns_exact", &self.received_at_ns.to_string())?;
+        row.serialize_field("received_at", &rfc3339(self.received_at_ns))?;
+        row.serialize_field("qos", &self.qos)?;
+        row.serialize_field("retain", &self.retain)?;
+        row.serialize_field("dup", &self.dup)?;
+        row.serialize_field("payload_len", &self.payload_len)?;
+        row.end()
+    }
+}
+
+pub(crate) fn rfc3339(ns: i64) -> String {
+    chrono::DateTime::from_timestamp_nanos(ns).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
 #[derive(Clone, Copy)]
@@ -218,7 +241,32 @@ pub(crate) struct HistoryBatch {
 }
 pub(crate) struct TopicBatch {
     pub generation: Uuid,
-    pub topics: Vec<(String, Option<MessageId>)>,
+    pub topics: Vec<TopicSummary>,
+}
+
+#[derive(Default)]
+pub(crate) struct TopicSummary {
+    pub topic: String,
+    pub count: u64,
+    pub latest: Option<(i64, MessageId)>,
+}
+
+impl From<archive_sqlite::repository::TopicAggregate> for TopicSummary {
+    fn from(row: archive_sqlite::repository::TopicAggregate) -> Self {
+        Self {
+            topic: row.topic.as_str().into(),
+            count: row.count,
+            latest: row.latest.map(|(id, at)| (timestamp(at), id)),
+        }
+    }
+}
+
+impl TopicSummary {
+    fn as_json(&self) -> Value {
+        json!({"topic": self.topic, "latest_message_id": self.latest.map(|(_, id)| id),
+            "message_count": self.count, "last_received_at_ns": self.latest.map(|(at, _)| at.to_string()),
+            "last_received_at": self.latest.map(|(at, _)| rfc3339(at))})
+    }
 }
 
 pub(crate) fn archive_history(
@@ -283,14 +331,18 @@ pub async fn watch(
 ) -> Result<Value, Error> {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let mut receiver = core.agent_events.subscribe();
-    let profiles = tokio::time::timeout_at(deadline, connections(core))
-        .await
-        .map_err(|_| {
-            Error::new(
-                Code::Busy,
-                "The connection state was not available before the watch deadline.",
-            )
-        })??;
+    let (profiles, subscriptions) = tokio::time::timeout_at(deadline, async {
+        let profiles = connections(core).await?;
+        let subscriptions = core.subscriptions(connection).await?;
+        Ok::<_, Error>((profiles, subscriptions))
+    })
+    .await
+    .map_err(|_| {
+        Error::new(
+            Code::Busy,
+            "The connection state was not available before the watch deadline.",
+        )
+    })??;
     if !profiles
         .iter()
         .any(|profile| profile.id == connection && profile.state == "connected")
@@ -300,6 +352,7 @@ pub async fn watch(
             "The profile is not connected.",
         ));
     }
+    let (subscriptions, subscription_coverage) = watch_scope(&filter, &subscriptions);
     let mut rows = Vec::new();
     let mut skipped: u64 = 0;
     let mut response_bytes = 0;
@@ -334,8 +387,55 @@ pub async fn watch(
         }
     }
     Ok(
-        json!({"timed_out": tokio::time::Instant::now() >= deadline, "skipped": skipped, "messages": rows}),
+        json!({"timed_out": tokio::time::Instant::now() >= deadline, "skipped": skipped, "messages": rows,
+        "configured_subscriptions": subscriptions, "subscription_coverage": subscription_coverage}),
     )
+}
+
+fn watch_scope(
+    filter: &domain::TopicFilter,
+    subscriptions: &[domain::Subscription],
+) -> (Value, &'static str) {
+    let mut filters = Vec::new();
+    let mut covered = false;
+    let mut used = 0;
+    for subscription in subscriptions {
+        covered |= covers_filter(&subscription.filter, filter);
+        let row = json!(subscription);
+        let size = row.to_string().len() + 1;
+        if size <= (4096_usize).saturating_sub(used) {
+            used += size;
+            filters.push(row);
+        }
+    }
+    let truncated = filters.len() < subscriptions.len();
+    let status = if covered {
+        "covered_by_configured_filter"
+    } else {
+        "not_covered_by_single_configured_filter"
+    };
+    (
+        json!({"filters": filters, "truncated": truncated, "total": subscriptions.len()}),
+        status,
+    )
+}
+
+fn covers_filter(configured: &domain::TopicFilter, requested: &domain::TopicFilter) -> bool {
+    let configured = configured.effective_filter();
+    let requested = requested.effective_filter();
+    if configured.starts_with('$') != requested.starts_with('$') {
+        return false;
+    }
+    let mut configured = configured.split('/');
+    let mut requested = requested.split('/');
+    loop {
+        match (configured.next(), requested.next()) {
+            (Some("#"), _) | (None, None) => return true,
+            (Some("+"), Some(level)) if level != "#" => {}
+            (Some(left), Some(right)) if left == right => {}
+            _ => return false,
+        }
+    }
 }
 
 struct Offline {
@@ -353,6 +453,13 @@ fn locked(offline: &std::sync::Mutex<Offline>) -> std::sync::MutexGuard<'_, Offl
         .expect("the read-only connection is private to one request")
 }
 impl Source<'_> {
+    fn decoder(&self) -> Option<&decoder::DecoderPool> {
+        match self {
+            Self::Online(core) => Some(&core.decoder),
+            Self::Offline(_) => None,
+        }
+    }
+
     async fn connections(&self) -> Result<Vec<Connection>, Error> {
         match self {
             Self::Online(core) => connections(core).await,
@@ -430,7 +537,9 @@ impl Source<'_> {
                         .archive
                         .as_ref()
                         .map_or(Ok(Vec::new()), |archive| {
-                            archive.agent_topic_page(connection, prefix, after, limit)
+                            archive
+                                .agent_topic_page(connection, prefix, after, limit)
+                                .map(|rows| rows.into_iter().map(TopicSummary::from).collect())
                         })
                         .map_err(|_| error(CoreError::Storage))?,
                 })
@@ -514,27 +623,46 @@ async fn present(
     max_bytes: usize,
     pool: Option<&decoder::DecoderPool>,
 ) -> Result<Value, Error> {
+    let preview = decode_preview(payload, decode, max_bytes, pool).await?;
+    let (encoding, payload, returned_len) = match preview.content {
+        decoder::Content::Text(text) => {
+            let len = text.len();
+            ("utf8", text, len)
+        }
+        decoder::Content::Bytes(bytes) => ("base64", STANDARD.encode(&bytes), bytes.len()),
+    };
+    let mut row = json!(record);
+    if encoding == "base64" {
+        row["payload_base64"] = json!(&payload);
+    }
+    row["payload"] = json!(payload);
+    row["payload_encoding"] = json!(encoding);
+    row["truncated"] = json!(returned_len < preview.content_len);
+    row["decoded_from"] = json!(preview.decoded_from.map(decoder::Codec::label));
+    row["decoded_len"] = json!(preview.decoded_len);
+    row["content_len"] = json!(preview.content_len);
+    row["returned_len"] = json!(returned_len);
+    if let Some(error) = preview.decode_error {
+        row["decode_error"] = json!(error.to_string());
+    }
+    Ok(row)
+}
+
+async fn decode_preview(
+    payload: Bytes,
+    decode: Decode,
+    max_bytes: usize,
+    pool: Option<&decoder::DecoderPool>,
+) -> Result<decoder::PayloadPreview, Error> {
     let limits = decoder::Limits {
         max_input_bytes: 16 * 1024 * 1024,
-        max_output_bytes: max_bytes.saturating_add(4),
+        max_output_bytes: max_bytes,
     };
-    let preview = if let Some(pool) = pool {
-        pool.preview_bounded_value(
-            payload,
-            decoder::Format::Raw,
-            compression(decode),
-            limits,
-            16 * 1024 * 1024,
-        )
-        .await
+    if let Some(pool) = pool {
+        pool.payload_preview(payload, compression(decode), limits)
+            .await
     } else {
-        decoder::preview_bounded_value(
-            &payload,
-            decoder::Format::Raw,
-            compression(decode),
-            limits,
-            16 * 1024 * 1024,
-        )
+        decoder::payload_preview(&payload, compression(decode), limits)
     }
     .map_err(|err| {
         error(if matches!(err, decoder::DecodeError::Busy) {
@@ -542,37 +670,7 @@ async fn present(
         } else {
             CoreError::Decode
         })
-    })?;
-    let codec = match preview.source {
-        decoder::ValueSource::Decompressed { codec, .. } => Some(codec.label()),
-        _ => None,
-    };
-    let decoder::Content::Bytes(bytes) = preview.preview.content else {
-        return Err(error(CoreError::Decode));
-    };
-    let available = &bytes[..max_bytes.min(bytes.len())];
-    let truncated = preview.preview.truncated || bytes.len() > max_bytes;
-    let text = match std::str::from_utf8(available) {
-        Ok(text) => Some(text),
-        Err(err) if truncated && err.error_len().is_none() => {
-            std::str::from_utf8(&available[..err.valid_up_to()]).ok()
-        }
-        _ => None,
-    }
-    .filter(|text| !text.contains('\0'));
-    let (encoding, payload) = match text {
-        Some(text) => ("utf8", text.to_owned()),
-        None => ("base64", STANDARD.encode(available)),
-    };
-    let mut row = json!(record);
-    row["payload"] = json!(payload);
-    row["payload_encoding"] = json!(encoding);
-    row["truncated"] = json!(truncated);
-    row["decoded_from"] = json!(codec);
-    if let Some(decoder::ValueFallback::Compression { error, .. }) = preview.fallback {
-        row["decode_error"] = json!(error.to_string());
-    }
-    Ok(row)
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -678,7 +776,9 @@ fn push_row(rows: &mut Vec<Value>, used: &mut usize, row: Value) -> bool {
 async fn read(source: Source<'_>, request: Request) -> Result<Value, Error> {
     request.validate()?;
     match request {
-        Request::Context => Ok(json!({ "active_window_id": null, "windows": [] })),
+        Request::Context => Ok(
+            json!({ "active_window_id": null, "last_focused_window_id": null, "context_window_id": null, "windows": [] }),
+        ),
         Request::Connections => {
             let mut rows = Vec::new();
             let mut used = 0;
@@ -696,6 +796,7 @@ async fn read(source: Source<'_>, request: Request) -> Result<Value, Error> {
             prefix,
             limit,
             after,
+            depth,
         } => {
             topic_query(
                 &source,
@@ -703,7 +804,7 @@ async fn read(source: Source<'_>, request: Request) -> Result<Value, Error> {
                 prefix.as_deref().unwrap_or(""),
                 after.unwrap_or_default(),
                 limit,
-                None,
+                TopicQuery::List { depth },
             )
             .await
         }
@@ -719,7 +820,30 @@ async fn read(source: Source<'_>, request: Request) -> Result<Value, Error> {
                 "",
                 after.unwrap_or_default(),
                 limit,
-                Some(query.to_lowercase()),
+                TopicQuery::Search(query.to_lowercase()),
+            )
+            .await
+        }
+        Request::Latest {
+            connection,
+            filter,
+            limit,
+            max_bytes,
+            after,
+            decode,
+        } => {
+            let prefix = filter_prefix(&filter);
+            topic_query(
+                &source,
+                connection,
+                prefix,
+                after.unwrap_or_default(),
+                limit,
+                TopicQuery::Latest {
+                    filter: &filter,
+                    max_bytes,
+                    decode,
+                },
             )
             .await
         }
@@ -849,51 +973,139 @@ fn scope_digest(scope: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(scope.as_bytes()))
 }
 
+enum TopicQuery<'a> {
+    List {
+        depth: Option<usize>,
+    },
+    Search(String),
+    Latest {
+        filter: &'a domain::TopicFilter,
+        max_bytes: usize,
+        decode: Decode,
+    },
+}
+
+fn filter_prefix(filter: &domain::TopicFilter) -> &str {
+    let filter = filter.effective_filter();
+    if let Some(parent) = filter.strip_suffix("/#")
+        && !parent.contains('+')
+    {
+        return parent;
+    }
+    filter.split(['+', '#']).next().unwrap_or_default()
+}
+
 async fn topic_query(
     source: &Source<'_>,
     connection: ConnectionId,
     prefix: &str,
     after: String,
     limit: usize,
-    query: Option<String>,
+    query: TopicQuery<'_>,
 ) -> Result<Value, Error> {
     let batch = source.topics(connection, prefix, &after, 101).await?;
     let mut rows = Vec::new();
     let mut scanned = 0;
     let mut bytes = 0;
     let mut after = None;
-    for (topic, latest) in batch.topics.iter().take(100) {
+    let mut branches = std::collections::BTreeMap::<&str, (usize, u64, Option<i64>)>::new();
+    for topic in batch.topics.iter().take(100) {
         if rows.len() == limit {
             break;
         }
-        let mut matched = query
-            .as_ref()
-            .is_none_or(|query| topic.to_lowercase().contains(query));
-        if !matched && let (Some(query), Some(id)) = (&query, latest) {
-            let record = source.message(*id).await?;
-            let preview = source
-                .present(&record, Decode::Auto, agent_api::MAX_INLINE_BYTES)
-                .await?;
-            matched = preview["payload_encoding"] == "utf8"
-                && preview["payload"]
-                    .as_str()
-                    .is_some_and(|text| text.to_lowercase().contains(query));
-        }
-        if matched
-            && !push_row(
-                &mut rows,
-                &mut bytes,
-                json!({"topic": topic, "latest_message_id": latest}),
-            )
-        {
+        let branch = match query {
+            TopicQuery::List { depth: Some(depth) } => Some(
+                topic
+                    .topic
+                    .match_indices('/')
+                    .nth(depth - 1)
+                    .map_or(topic.topic.as_str(), |(end, _)| &topic.topic[..end]),
+            ),
+            _ => None,
+        };
+        let row = match &query {
+            TopicQuery::List { .. } => Some(topic.as_json()),
+            TopicQuery::Search(needle) => {
+                let matched = if topic.topic.to_lowercase().contains(needle) {
+                    true
+                } else if let Some((_, id)) = topic.latest {
+                    let bytes = source.payload(id).await?;
+                    let preview = decode_preview(
+                        bytes,
+                        Decode::Auto,
+                        agent_api::MAX_INLINE_BYTES,
+                        source.decoder(),
+                    )
+                    .await?;
+                    matches!(preview.content, decoder::Content::Text(text) if text.to_lowercase().contains(needle))
+                } else {
+                    false
+                };
+                matched.then(|| topic.as_json())
+            }
+            TopicQuery::Latest {
+                filter,
+                max_bytes,
+                decode,
+            } => {
+                if let Some((_, id)) = topic.latest
+                    && topic_engine::matches_filter(filter, &topic.topic)
+                {
+                    let record = source.message(id).await?;
+                    Some(source.present(&record, *decode, *max_bytes).await?)
+                } else {
+                    None
+                }
+            }
+        };
+        let branch_bytes = branch
+            .filter(|key| !branches.contains_key(key))
+            .map_or(0, |key| json!(key).to_string().len() + 160);
+        let cursor_bytes = if batch.topics.len() > scanned + 1 {
+            json!(&topic.topic).to_string().len()
+        } else {
+            0
+        };
+        let mut page_bytes = bytes + branch_bytes + cursor_bytes;
+        let fits = match row {
+            Some(row) => push_row(&mut rows, &mut page_bytes, row),
+            None => page_bytes <= agent_api::FRAME_LIMIT - 8 * 1024,
+        };
+        if !fits {
+            if scanned == 0 {
+                return Err(Error::invalid(
+                    "A topic exceeds the response budget; narrow the query, omit --depth, or reduce --max-bytes.",
+                ));
+            }
             break;
         }
+        bytes = page_bytes - cursor_bytes;
+        if let Some(branch) = branch {
+            let totals = branches.entry(branch).or_default();
+            totals.0 += 1;
+            totals.1 = totals.1.saturating_add(topic.count);
+            totals.2 = totals.2.max(topic.latest.map(|(at, _)| at));
+        }
         scanned += 1;
-        after = Some(topic);
+        after = Some(topic.topic.as_str());
     }
-    Ok(
-        json!({"history_generation": batch.generation, "topics": rows, "next_after": if batch.topics.len() > scanned { after } else { None }}),
-    )
+    let next = if batch.topics.len() > scanned {
+        after
+    } else {
+        None
+    };
+    let mut output = json!({"history_generation": batch.generation, "next_after": next});
+    output[if matches!(query, TopicQuery::Latest { .. }) {
+        "messages"
+    } else {
+        "topics"
+    }] = json!(rows);
+    if let TopicQuery::List { depth: Some(depth) } = query {
+        output["branch_depth"] = json!(depth);
+        output["branches_scope"] = json!("page");
+        output["branches"] = json!(branches.into_iter().map(|(branch, (topics, messages, at))| json!({"prefix": branch, "topic_count": topics, "message_count": messages, "last_received_at_ns": at.map(|at| at.to_string())})).collect::<Vec<_>>());
+    }
+    Ok(output)
 }
 
 fn new_file(path: &str) -> Result<std::fs::File, Error> {
@@ -973,4 +1185,43 @@ async fn export(
     Ok(
         json!({"messages": stats.export.messages, "bytes": stats.export.bytes, "decode_fallbacks": stats.decode_fallbacks}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::{Subscription, TopicFilter};
+
+    #[test]
+    fn watch_reports_configured_coverage_even_when_filter_list_is_truncated() {
+        let first = Subscription {
+            filter: TopicFilter::new(format!("devices/{}", "a".repeat(4096))).unwrap(),
+            qos: QoS::AtMostOnce,
+        };
+        let broad = Subscription {
+            filter: TopicFilter::new("$share/group/devices/+/status/#").unwrap(),
+            qos: QoS::AtLeastOnce,
+        };
+        let watch = first.filter.clone();
+        let subscriptions = [first, broad];
+        let (configured, coverage) = watch_scope(&watch, &subscriptions);
+        assert_eq!(coverage, "covered_by_configured_filter");
+        assert_eq!(configured["total"], 2);
+        assert_eq!(configured["truncated"], true);
+        assert_eq!(configured["filters"].as_array().unwrap().len(), 1);
+
+        let unrestricted = TopicFilter::new("#").unwrap();
+        let system = TopicFilter::new("$SYS/#").unwrap();
+        assert!(!covers_filter(&unrestricted, &system));
+        assert!(covers_filter(&system, &system));
+        let parent = TopicFilter::new("devices/a/status").unwrap();
+        assert!(covers_filter(&subscriptions[1].filter, &parent));
+        let all_devices = TopicFilter::new("devices/#").unwrap();
+        for configured in [&subscriptions[..], &[]] {
+            assert_eq!(
+                watch_scope(&all_devices, configured).1,
+                "not_covered_by_single_configured_filter"
+            );
+        }
+    }
 }

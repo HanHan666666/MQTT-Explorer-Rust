@@ -50,7 +50,13 @@ fn console_emits_json_and_mcp_tools_through_pipes() {
         .collect::<Vec<_>>();
     assert_eq!(replies.len(), 3);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 13);
+    assert!(
+        replies[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "latest")
+    );
     let result = &replies[2]["result"];
     assert_eq!(result["isError"], true);
     assert_eq!(
@@ -59,4 +65,57 @@ fn console_emits_json_and_mcp_tools_through_pipes() {
         "AGENT_DISABLED"
     );
     assert!(!workspace.exists());
+}
+
+#[test]
+fn subcommand_help_and_argument_errors_work_with_a_running_desktop_lock() {
+    let exe = env!("CARGO_BIN_EXE_mqtt-explorer-cli");
+    for command in ["topics", "search", "history", "latest", "mcp"] {
+        let output = Command::new(exe)
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains(command));
+        if command != "mcp" {
+            assert!(help.contains("1–100"));
+        }
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    let lock = std::fs::File::create(workspace.path().join("desktop.lock")).unwrap();
+    lock.lock().unwrap();
+    for (flag, value, expected) in [
+        ("--decode", "bad", "Unknown --decode value"),
+        ("--max-btyes", "20", "Unknown option --max-btyes"),
+        (
+            "--limit",
+            "101",
+            "--limit must be between 1 and 100 (got 101)",
+        ),
+    ] {
+        let output = Command::new(exe)
+            .arg("--data-dir")
+            .arg(workspace.path())
+            .args([
+                "history",
+                "demo/login",
+                "--connection",
+                "00000000-0000-0000-0000-000000000001",
+                flag,
+                value,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["mode"], "online");
+        assert_eq!(response["error"]["code"], "INVALID_ARGUMENTS");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+    }
 }

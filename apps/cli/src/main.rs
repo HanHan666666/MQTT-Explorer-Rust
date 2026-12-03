@@ -4,14 +4,16 @@ use agent_api::{Code, Decode, Error, Format, Mode, Request, Response, ipc};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    io::IsTerminal as _,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 const USAGE: &str = "mqtt-explorer-cli [--data-dir PATH] <command> [--json]\n\n\
     context | connections | mcp\n\
-    topics --connection UUID [--prefix PATH] [--after PATH] [--limit N]\n\
+    topics --connection UUID [--prefix PATH] [--after PATH] [--limit N] [--depth N]\n\
     search QUERY --connection UUID [--after PATH] [--limit N]\n\
+    latest FILTER --connection UUID [--after PATH] [--limit N] [--max-bytes N] [--decode CODEC]\n\
     history TOPIC --connection UUID [--since 10m|RFC3339] [--until RFC3339] [--cursor CURSOR] [--limit N] [--max-bytes N] [--decode auto|original|gzip|zstd|lz4|lz4-block]\n\
     message UUID [--decode CODEC] [--save-to PATH]\n\
     export TOPIC --connection UUID --format jsonl|csv --out PATH [--decode CODEC]\n\
@@ -32,25 +34,50 @@ async fn main() -> std::process::ExitCode {
         println!("mqtt-explorer-cli {}", env!("CARGO_PKG_VERSION"));
         return std::process::ExitCode::SUCCESS;
     }
+    let mut mode = Mode::Unknown;
+    let mut compact = !std::io::stdout().is_terminal();
+    let mut mcp_stdio = false;
     let result = async {
         let dir = directory(&mut args)?;
+        if let [command, flag] = args.as_slice()
+            && matches!(flag.as_str(), "--help" | "-h")
+            && let Some(help) = command_help(command)
+        {
+            println!("{help}");
+            return Ok(None);
+        }
         if matches!(args.as_slice(), [command] if command == "mcp") {
+            mcp_stdio = true;
             mcp::run(dir)
                 .await
                 .map_err(|_| Error::new(Code::Io, "MCP stdio failed."))?;
             return Ok(None);
         }
-        let request = parse(args)?;
-        Ok::<_, Error>(Some(dispatch(&dir, request).await))
+        let mut json = false;
+        let request = parse(args, &mut json);
+        compact |= json;
+        if request.is_err() {
+            mode = desktop_mode(&dir).unwrap_or(Mode::Unknown);
+        }
+        Ok::<_, Error>(Some(dispatch(&dir, request?).await))
     }
     .await;
     let response = match result {
         Ok(Some(response)) => response,
         Ok(None) => return std::process::ExitCode::SUCCESS,
-        Err(error) => Response::new(Mode::Offline, Err(error)),
+        Err(error) if mcp_stdio => {
+            eprintln!("{error}");
+            return std::process::ExitCode::FAILURE;
+        }
+        Err(error) => Response::new(mode, Err(error)),
     };
     let error = response.error.is_some();
-    let printed = serde_json::to_writer(std::io::stdout().lock(), &response).is_ok();
+    let printed = if compact {
+        serde_json::to_writer(std::io::stdout().lock(), &response)
+    } else {
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &response)
+    }
+    .is_ok();
     if printed {
         println!();
     }
@@ -77,23 +104,14 @@ fn directory(args: &mut Vec<String>) -> Result<PathBuf, Error> {
 }
 
 pub(crate) async fn dispatch(dir: &Path, request: Request) -> Response {
-    let online = match ipc::desktop_running(dir) {
-        Ok(value) => value,
-        Err(_) => {
-            return Response::new(
-                Mode::Offline,
-                Err(Error::new(
-                    Code::Io,
-                    "Cannot inspect the desktop instance lock.",
-                )),
-            );
-        }
+    let mode = match desktop_mode(dir) {
+        Ok(mode) => mode,
+        Err(error) => return Response::new(Mode::Unknown, Err(error)),
     };
-    let mode = if online { Mode::Online } else { Mode::Offline };
     if let Err(error) = request.validate() {
         return Response::new(mode, Err(error));
     }
-    if online {
+    if matches!(mode, Mode::Online) {
         ipc::call(dir, &request)
             .await
             .unwrap_or_else(|error| Response::new(mode, Err(error)))
@@ -107,6 +125,50 @@ pub(crate) async fn dispatch(dir: &Path, request: Request) -> Response {
     }
 }
 
+pub(crate) fn desktop_mode(dir: &Path) -> Result<Mode, Error> {
+    ipc::desktop_running(dir)
+        .map(|online| if online { Mode::Online } else { Mode::Offline })
+        .map_err(|_| Error::new(Code::Io, "Cannot inspect the desktop instance lock."))
+}
+
+fn command_help(command: &str) -> Option<String> {
+    let usage = USAGE
+        .lines()
+        .map(str::trim)
+        .find(|line| line.split_whitespace().next() == Some(command));
+    let usage = match command {
+        "context" => "context",
+        "connections" => "connections",
+        "mcp" => "mcp",
+        "connect" => "connect UUID",
+        "disconnect" => "disconnect UUID",
+        _ => usage?,
+    };
+    let detail = match command {
+        "topics" => {
+            "List concrete topics with message counts and latest activity. --limit: 1–100 (default 100); resume with --after. --depth: 1–32, include branch totals for the current page."
+        }
+        "search" => {
+            "Match topic names or up to 4096 bytes of the latest decoded text (Auto: Gzip, Zstd, LZ4). --limit: 1–100 (default 50); continue with --after even if a page is empty."
+        }
+        "latest" => {
+            "Read the latest message per topic matching MQTT +/#. --limit: 1–100 (default 20); --max-bytes: 1–4096 (default 4096); resume with --after."
+        }
+        "history" => {
+            "Read messages newest first. --limit: 1–100 (default 20); --max-bytes: 1–4096 (default 4096); resume with --cursor."
+        }
+        "message" => "Read a bounded message preview or save original wire bytes to a new file.",
+        "watch" => {
+            "Watch incoming messages from the desktop's existing Broker subscriptions. --count: 1–100 (default 5); --timeout: 1ms–30s (default 15s)."
+        }
+        "mcp" => "Serve MCP over standard input and output.",
+        _ => "Use --json for compact JSON. JSON is also compact when piped.",
+    };
+    Some(format!(
+        "Usage: mqtt-explorer-cli [--data-dir PATH] {usage}\n\n{detail}"
+    ))
+}
+
 pub(crate) fn output_path(path: &str) -> Result<String, Error> {
     std::path::absolute(path)
         .ok()
@@ -114,7 +176,7 @@ pub(crate) fn output_path(path: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::invalid("Use an absolute, UTF-8 output path."))
 }
 
-fn parse(args: Vec<String>) -> Result<Request, Error> {
+fn parse(args: Vec<String>, compact: &mut bool) -> Result<Request, Error> {
     let mut args = args.into_iter();
     let command = args
         .next()
@@ -124,6 +186,7 @@ fn parse(args: Vec<String>) -> Result<Request, Error> {
     while let Some(arg) = args.next() {
         if let Some(option) = arg.strip_prefix("--") {
             if option == "json" {
+                *compact = true;
                 continue;
             }
             let value = if option == "retain" {
@@ -144,6 +207,7 @@ fn parse(args: Vec<String>) -> Result<Request, Error> {
         command.as_str(),
         "topics"
             | "search"
+            | "latest"
             | "history"
             | "export"
             | "focus"
@@ -158,7 +222,7 @@ fn parse(args: Vec<String>) -> Result<Request, Error> {
         "context" | "connections" | "topics" => None,
         "search" => Some("query"),
         "message" => Some("message_id"),
-        "watch" => Some("filter"),
+        "watch" | "latest" => Some("filter"),
         "connect" | "disconnect" => Some("connection"),
         "history" | "export" | "focus" | "publish" | "clear-retained" => Some("topic"),
         _ => return Err(Error::invalid("Unknown command. See --help.")),
@@ -178,7 +242,15 @@ fn parse(args: Vec<String>) -> Result<Request, Error> {
             value["after"] = json!(options.remove("after"));
             if command == "topics" {
                 value["prefix"] = json!(options.remove("prefix"));
+                if options.contains_key("depth") {
+                    value["depth"] = number(&mut options, "depth", 1)?;
+                }
             }
+        }
+        "latest" => {
+            value["limit"] = number(&mut options, "limit", 20)?;
+            value["max_bytes"] = number(&mut options, "max-bytes", 4096)?;
+            value["after"] = json!(options.remove("after"));
         }
         "history" => {
             value["limit"] = number(&mut options, "limit", 20)?;
@@ -230,7 +302,10 @@ fn parse(args: Vec<String>) -> Result<Request, Error> {
         }
         _ => {}
     }
-    if matches!(command.as_str(), "history" | "message" | "export") {
+    if matches!(
+        command.as_str(),
+        "history" | "message" | "export" | "latest"
+    ) {
         let decode = match options.remove("decode").as_deref() {
             None | Some("auto") => Decode::Auto,
             Some("original") => Decode::Original,
@@ -238,7 +313,11 @@ fn parse(args: Vec<String>) -> Result<Request, Error> {
             Some("zstd") => Decode::Zstd,
             Some("lz4") => Decode::Lz4,
             Some("lz4-block") => Decode::Lz4Block,
-            _ => return Err(Error::invalid("Unknown decode mode.")),
+            Some(value) => {
+                return Err(Error::invalid(format!(
+                    "Unknown --decode value {value:?}; use auto, original, gzip, zstd, lz4, or lz4-block."
+                )));
+            }
         };
         value["decode"] = json!(decode);
     }

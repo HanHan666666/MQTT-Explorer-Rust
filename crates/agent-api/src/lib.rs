@@ -63,12 +63,22 @@ pub enum Request {
         prefix: Option<String>,
         limit: usize,
         after: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<usize>,
     },
     Search {
         connection: ConnectionId,
         query: String,
         limit: usize,
         after: Option<String>,
+    },
+    Latest {
+        connection: ConnectionId,
+        filter: TopicFilter,
+        limit: usize,
+        max_bytes: usize,
+        after: Option<String>,
+        decode: Decode,
     },
     History {
         connection: ConnectionId,
@@ -129,6 +139,7 @@ impl Request {
             Self::Connections => "connections",
             Self::Topics { .. } => "topics",
             Self::Search { .. } => "search",
+            Self::Latest { .. } => "latest",
             Self::History { .. } => "history",
             Self::Message { .. } => "message",
             Self::Export { .. } => "export",
@@ -166,6 +177,9 @@ impl Request {
             }
             Self::Watch {
                 connection, filter, ..
+            }
+            | Self::Latest {
+                connection, filter, ..
             } => Some((*connection, Some(filter.as_str()))),
             _ => None,
         }
@@ -186,37 +200,54 @@ impl Request {
     }
 
     pub fn validate(&self) -> Result<(), Error> {
+        fn range(name: &str, value: usize, min: usize, max: usize) -> Result<(), Error> {
+            if (min..=max).contains(&value) {
+                Ok(())
+            } else {
+                Err(Error::invalid(format!(
+                    "{name} must be between {min} and {max} (got {value})."
+                )))
+            }
+        }
+        match self {
+            Self::Topics { limit, .. }
+            | Self::Search { limit, .. }
+            | Self::Latest { limit, .. }
+            | Self::History { limit, .. } => range("--limit", *limit, 1, MAX_ROWS)?,
+            Self::Watch { count, .. } => range("--count", *count, 1, MAX_ROWS)?,
+            _ => {}
+        }
+        match self {
+            Self::History { max_bytes, .. } | Self::Latest { max_bytes, .. } => {
+                range("--max-bytes", *max_bytes, 1, MAX_INLINE_BYTES)?
+            }
+            _ => {}
+        }
         let size =
             |value: &Option<String>, max| value.as_ref().is_none_or(|text| text.len() <= max);
         let valid = match self {
             Self::Topics {
                 prefix,
-                limit,
                 after,
-                ..
-            } => (1..=MAX_ROWS).contains(limit) && size(prefix, 65535) && size(after, 65535),
-            Self::Search {
-                query,
-                limit,
-                after,
+                depth,
                 ..
             } => {
-                !query.is_empty()
-                    && query.len() <= 1024
-                    && (1..=MAX_ROWS).contains(limit)
-                    && size(after, 65535)
+                if let Some(depth) = depth {
+                    range("--depth", *depth, 1, 32)?;
+                }
+                size(prefix, 65535) && size(after, 65535)
+            }
+            Self::Latest { after, .. } => size(after, 65535),
+            Self::Search { query, after, .. } => {
+                !query.is_empty() && query.len() <= 1024 && size(after, 65535)
             }
             Self::History {
-                limit,
-                max_bytes,
                 since_ns,
                 until_ns,
                 cursor,
                 ..
             } => {
-                (1..=MAX_ROWS).contains(limit)
-                    && (1..=MAX_INLINE_BYTES).contains(max_bytes)
-                    && since_ns.is_none_or(|ns| ns >= 0)
+                since_ns.is_none_or(|ns| ns >= 0)
                     && until_ns.is_none_or(|ns| ns >= 0)
                     && !since_ns
                         .zip(*until_ns)
@@ -224,9 +255,7 @@ impl Request {
                     && size(cursor, 512)
             }
             Self::Publish { payload, qos, .. } => *qos <= 2 && payload.len() <= MAX_WRITE_BYTES,
-            Self::Watch {
-                count, timeout_ms, ..
-            } => (1..=MAX_ROWS).contains(count) && (1..=30_000).contains(timeout_ms),
+            Self::Watch { timeout_ms, .. } => (1..=30_000).contains(timeout_ms),
             Self::Message { save_to, .. } => save_to
                 .as_ref()
                 .is_none_or(|path| !path.is_empty() && path.len() <= 4096),
@@ -287,6 +316,7 @@ impl std::error::Error for Error {}
 pub enum Mode {
     Online,
     Offline,
+    Unknown,
 }
 
 #[derive(Deserialize, Serialize)]

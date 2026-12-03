@@ -127,8 +127,27 @@ async fn agent_pages_survive_archiving_and_reopen_without_replaying_rows() {
         };
         assert_eq!(first["messages"][0]["payload"], "hot");
         assert_eq!(first["messages"][0]["decoded_from"], "Gzip");
+        let topics = || Request::Topics {
+            connection,
+            prefix: Some("agent/".into()),
+            limit: 100,
+            after: None,
+            depth: Some(1),
+        };
+        let pending = app_core::agent::online_read(&core, topics()).await.unwrap();
+        assert_eq!(pending["topics"][0]["message_count"], 2);
+        assert_eq!(pending["branches"][0]["prefix"], "agent");
+        assert_eq!(pending["branches"][0]["message_count"], 2);
+        assert_eq!(
+            pending["topics"][0]["last_received_at_ns"],
+            first["messages"][0]["received_at_ns_exact"]
+        );
         let cursor = first["next_cursor"].as_str().unwrap().to_owned();
         core.flush().await.unwrap();
+        assert_eq!(
+            app_core::agent::online_read(&core, topics()).await.unwrap(),
+            pending
+        );
         let next = app_core::agent::online_read(&core, history(Some(cursor.clone())))
             .await
             .unwrap();

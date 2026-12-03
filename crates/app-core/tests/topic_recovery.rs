@@ -35,6 +35,203 @@ fn temp_path() -> PathBuf {
 }
 
 #[tokio::test]
+async fn agent_search_and_payloads_share_nul_terminated_lz4_decoding() {
+    use agent_api::{Decode, Request};
+    let path = temp_path();
+    std::fs::create_dir(&path).unwrap();
+    let connection = ConnectionId::new();
+    let text = br#"{"info":{"softVersion":"2.0","model":"Demo-RK3568"}}"#;
+    let mut wire = vec![0xf0, (text.len() + 1 - 15) as u8];
+    wire.extend(text);
+    wire.push(0);
+    let topic = TopicName::new("gateway/a/login").unwrap();
+    let id = MessageId::new();
+    let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(1_796_202_593_658_614_700);
+    let rows = [
+        (topic.clone(), id, Bytes::from(wire.clone())),
+        (
+            TopicName::new("gateway/b/login").unwrap(),
+            MessageId::new(),
+            Bytes::from_static(b"ordinary"),
+        ),
+    ];
+    Repository::open(path.join("history.sqlite"))
+        .unwrap()
+        .append_batch(&rows.map(|(topic, id, payload)| ArchiveRecord {
+            topic,
+            meta: MessageMeta {
+                id,
+                connection_id: connection,
+                topic_id: TopicId(1),
+                received_at: at,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                duplicate: false,
+                payload_len: payload.len() as u64,
+                properties: None,
+                payload_state: PayloadState::PendingArchive,
+            },
+            payload,
+        }))
+        .unwrap();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    for query in ["softVersion", "demo-rk3568"] {
+        let result = app_core::agent::online_read(
+            &core,
+            Request::Search {
+                connection,
+                query: query.into(),
+                limit: 50,
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["topics"].as_array().unwrap().len(), 1);
+        assert_eq!(result["topics"][0]["topic"], topic.as_str());
+    }
+    let message = app_core::agent::online_read(
+        &core,
+        Request::Message {
+            message_id: id,
+            decode: Decode::Auto,
+            save_to: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(message["payload"], std::str::from_utf8(text).unwrap());
+    assert_eq!(message["decoded_len"], text.len() + 1);
+    assert_eq!(message["payload_len"], wire.len());
+    assert_eq!(message["returned_len"], text.len());
+    assert_eq!(message["truncated"], false);
+    assert_eq!(message["received_at_ns_exact"], "1796202593658614700");
+    let latest = |after| Request::Latest {
+        connection,
+        filter: domain::TopicFilter::new("gateway/+/login").unwrap(),
+        limit: 1,
+        max_bytes: 20,
+        after,
+        decode: Decode::Auto,
+    };
+    let first = app_core::agent::online_read(&core, latest(None))
+        .await
+        .unwrap();
+    assert_eq!(first["messages"][0]["truncated"], true);
+    assert_eq!(first["messages"][0]["returned_len"], 20);
+    assert_eq!(first["messages"][0]["decoded_len"], text.len() + 1);
+    let second = app_core::agent::online_read(
+        &core,
+        latest(Some(first["next_after"].as_str().unwrap().into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second["messages"][0]["topic"], "gateway/b/login");
+    assert!(second["next_after"].is_null());
+    let save = path.join("original.bin");
+    app_core::agent::online_read(
+        &core,
+        Request::Message {
+            message_id: id,
+            decode: Decode::Auto,
+            save_to: Some(save.to_str().unwrap().into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(save).unwrap(), wire);
+    let export_path = path.join("decoded.jsonl");
+    app_core::agent::online_read(
+        &core,
+        Request::Export {
+            connection,
+            topic,
+            format: agent_api::Format::Jsonl,
+            out: export_path.to_str().unwrap().into(),
+            decode: Decode::Auto,
+        },
+    )
+    .await
+    .unwrap();
+    let exported: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(export_path).unwrap()).unwrap();
+    for key in [
+        "message_id",
+        "received_at_ns_exact",
+        "received_at",
+        "payload",
+        "payload_encoding",
+        "payload_len",
+        "decoded_len",
+        "content_len",
+        "returned_len",
+    ] {
+        assert_eq!(exported[key], message[key], "{key}");
+    }
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
+async fn agent_topics_reserve_room_for_large_escaped_branch_and_cursor() {
+    use agent_api::{FRAME_LIMIT, Mode, Request, Response};
+    let path = temp_path();
+    std::fs::create_dir(&path).unwrap();
+    let connection = ConnectionId::new();
+    let at = SystemTime::now();
+    let names = ['a', 'b', 'c'].map(|suffix| format!("{}{suffix}", "\"".repeat(60_000)));
+    Repository::open(path.join("history.sqlite"))
+        .unwrap()
+        .append_batch(&names.each_ref().map(|name| ArchiveRecord {
+            topic: TopicName::new(name.clone()).unwrap(),
+            meta: MessageMeta {
+                id: MessageId::new(),
+                connection_id: connection,
+                topic_id: TopicId(1),
+                received_at: at,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                duplicate: false,
+                payload_len: 1,
+                properties: None,
+                payload_state: PayloadState::PendingArchive,
+            },
+            payload: Bytes::from_static(b"x"),
+        }))
+        .unwrap();
+    let core = CoreHandle::open(path.clone()).unwrap();
+    let mut after = None;
+    let mut read = Vec::new();
+    for _ in 0..names.len() {
+        let page = app_core::agent::online_read(
+            &core,
+            Request::Topics {
+                connection,
+                prefix: None,
+                limit: 100,
+                after,
+                depth: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+        let wire = serde_json::to_vec(&Response::new(Mode::Online, Ok(page.clone()))).unwrap();
+        assert!(wire.len() <= FRAME_LIMIT);
+        for topic in page["topics"].as_array().unwrap() {
+            read.push(topic["topic"].as_str().unwrap().to_owned());
+        }
+        after = page["next_after"].as_str().map(str::to_owned);
+        if after.is_none() {
+            break;
+        }
+    }
+    assert!(after.is_none());
+    assert_eq!(read, names);
+    core.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn export_refusal_explains_retry_and_never_overwrites_existing_file() {
     use app_core::{CoreError, ExportFormat};
 

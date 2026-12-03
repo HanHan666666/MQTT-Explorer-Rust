@@ -116,7 +116,10 @@ async fn respond(dir: &std::path::Path, message: Value, initialized: &mut bool) 
                 .unwrap_or_else(|| json!({}));
             let response = match decode_arguments(name, &mut parameters) {
                 Ok(request) => dispatch(dir, request).await,
-                Err(error) => Response::new(Mode::Offline, Err(error)),
+                Err(error) => Response::new(
+                    crate::desktop_mode(dir).unwrap_or(Mode::Unknown),
+                    Err(error),
+                ),
             };
             let failed = response.error.is_some();
             let value = json!(response);
@@ -144,7 +147,7 @@ fn decode_arguments(name: &str, parameters: &mut Value) -> Result<Request, Error
     for (key, value) in match name {
         "topics" => vec![("limit", json!(100))],
         "search" => vec![("limit", json!(50))],
-        "history" => vec![
+        "history" | "latest" => vec![
             ("limit", json!(20)),
             ("max_bytes", json!(4096)),
             ("decode", json!("auto")),
@@ -182,15 +185,21 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "topics",
-            "List topic paths and latest message IDs. Continue using next_after.",
-            json!({"connection":id,"prefix":string,"after":string,"limit":rows}),
+            "List topic counts and latest activity. Optional depth adds branch totals for this page. Continue using next_after.",
+            json!({"connection":id,"prefix":string,"after":string,"limit":rows,"depth":{"type":"integer","minimum":1,"maximum":32}}),
             &["connection"],
         ),
         tool(
             "search",
-            "Search bounded pages of paths and latest decoded text previews. Continue using next_after even when a page is empty.",
+            "Search paths and the first 4 KiB of each latest decoded text (Gzip, Zstd, LZ4 Auto). Continue using next_after even when a page is empty.",
             json!({"connection":id,"query":string,"after":string,"limit":rows}),
             &["connection", "query"],
+        ),
+        tool(
+            "latest",
+            "Read the latest message for multiple topics matching an MQTT filter (+/#). Continue using next_after, even after an empty page.",
+            json!({"connection":id,"filter":string,"after":string,"limit":rows,"max_bytes":{"type":"integer","minimum":1,"maximum":4096},"decode":decode}),
+            &["connection", "filter"],
         ),
         tool(
             "history",

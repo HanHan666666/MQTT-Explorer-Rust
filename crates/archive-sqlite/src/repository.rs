@@ -191,11 +191,11 @@ impl Repository {
         prefix: &str,
         after: &str,
         limit: usize,
-    ) -> Result<Vec<(String, Option<MessageId>)>, Error> {
+    ) -> Result<Vec<TopicAggregate>, Error> {
         if !(1..=101).contains(&limit) {
             return Err(Error::InvalidData("topic page size"));
         }
-        let mut query = self.connection.prepare_cached("SELECT topic, latest_id FROM topics WHERE profile_id=?1 AND topic>?2 COLLATE BINARY AND topic>=?3 COLLATE BINARY ORDER BY topic COLLATE BINARY LIMIT ?4")?;
+        let mut query = self.connection.prepare_cached("SELECT topic, message_count, latest_id, latest_at_ns FROM topics WHERE profile_id=?1 AND topic>?2 COLLATE BINARY AND topic>=?3 COLLATE BINARY ORDER BY topic COLLATE BINARY LIMIT ?4")?;
         let mut rows = query.query(params![
             connection.0.to_string(),
             after,
@@ -208,12 +208,24 @@ impl Repository {
             if !topic.starts_with(prefix) {
                 break;
             }
-            let id: Option<String> = row.get(1)?;
-            topics.push((
-                topic,
-                id.map(|id| Uuid::parse_str(&id).map(MessageId))
-                    .transpose()?,
-            ));
+            let count = u64::try_from(row.get::<_, i64>(1)?)
+                .map_err(|_| Error::InvalidData("topic count"))?;
+            let latest = match (
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ) {
+                (Some(id), Some(at)) if count > 0 => {
+                    Some((MessageId(Uuid::parse_str(&id)?), time(at)?))
+                }
+                (None, None) if count == 0 => None,
+                _ => return Err(Error::InvalidData("topic aggregate")),
+            };
+            topics.push(TopicAggregate {
+                topic: TopicName::new(topic).map_err(|_| Error::InvalidData("topic"))?,
+                count,
+                latest,
+                latest_has_payload: false,
+            });
         }
         Ok(topics)
     }

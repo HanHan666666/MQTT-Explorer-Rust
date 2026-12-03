@@ -1,5 +1,7 @@
 use super::*;
-use crate::agent::{HistoryBatch, HistoryBounds, Record, TopicBatch, archive_history};
+use crate::agent::{
+    HistoryBatch, HistoryBounds, Record, TopicBatch, TopicSummary, archive_history,
+};
 
 impl Worker {
     pub(super) fn agent_target(&self, id: ConnectionId) -> Result<crate::agent::Target, CoreError> {
@@ -86,24 +88,21 @@ impl Worker {
             .agent_topic_page(connection, prefix, after, limit)
             .map_err(|_| CoreError::Storage)?
             .into_iter()
+            .map(|row| (row.topic.as_str().to_owned(), TopicSummary::from(row)))
             .collect::<std::collections::BTreeMap<_, _>>();
         if self.hot.unarchived_count() != 0
             && let Some(trie) = self.tries.get(&connection)
         {
-            self.hot.visit_unarchived_metadata(|meta| {
-                if meta.connection_id != connection
-                    || trie
-                        .get(meta.topic_id)
-                        .and_then(|topic| topic.direct_latest_message)
-                        != Some(meta.id)
-                {
-                    return;
-                }
+            self.hot.visit_pending_topics(connection, |meta, count| {
                 let Some(name) = trie.topic(meta.topic_id) else {
                     return;
                 };
                 if name.as_str() > after && name.starts_with(prefix) {
-                    topics.insert(name, Some(meta.id));
+                    let row = topics.entry(name).or_default();
+                    row.count = row.count.saturating_add(count as u64);
+                    row.latest = row
+                        .latest
+                        .max(Some((agent_api::timestamp(meta.received_at), meta.id)));
                     if topics.len() > limit {
                         topics.pop_last();
                     }
@@ -112,7 +111,13 @@ impl Worker {
         }
         Ok(TopicBatch {
             generation: self.agent_generation,
-            topics: topics.into_iter().collect(),
+            topics: topics
+                .into_iter()
+                .map(|(topic, mut summary)| {
+                    summary.topic = topic;
+                    summary
+                })
+                .collect(),
         })
     }
 

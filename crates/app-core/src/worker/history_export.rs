@@ -57,21 +57,28 @@ impl ExportWriter {
         meta: &MessageMeta,
         payload: &[u8],
     ) -> Result<(), CoreError> {
-        let expanded = match decoder::expand_for_export(payload, self.compression) {
+        let expanded = match decoder::expand_for_file(payload, self.compression) {
             Ok(expanded) => expanded,
             Err(_) => {
                 self.stats.decode_fallbacks += 1;
                 None
             }
         };
-        let (decoded_from, output) = expanded.as_ref().map_or((None, payload), |(codec, bytes)| {
-            (Some(codec.label()), bytes.as_slice())
-        });
-        let timestamp = meta
-            .received_at
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|_| CoreError::Export)?
-            .as_nanos();
+        let (decoded_from, decoded_len, output) =
+            expanded.as_ref().map_or((None, None, payload), |value| {
+                (
+                    Some(value.codec.label()),
+                    Some(value.decoded_len),
+                    value.bytes.as_slice(),
+                )
+            });
+        let timestamp = i64::try_from(
+            meta.received_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|_| CoreError::Export)?
+                .as_nanos(),
+        )
+        .map_err(|_| CoreError::Export)?;
         let qos = match meta.qos {
             QoS::AtMostOnce => 0,
             QoS::AtLeastOnce => 1,
@@ -80,14 +87,22 @@ impl ExportWriter {
         let line = match self.format {
             ExportFormat::Jsonl => serde_json::to_string(&JsonlRecord {
                 id: meta.id.0,
+                message_id: meta.id.0,
+                connection_id: meta.connection_id,
                 topic,
                 received_at_ns: timestamp.to_string(),
+                received_at_ns_exact: timestamp.to_string(),
+                received_at: crate::agent::rfc3339(timestamp),
                 qos,
                 retain: meta.retain,
                 dup: meta.duplicate,
                 payload_len: meta.payload_len,
                 payload: JsonlPayload::from_bytes(output),
                 decoded_from,
+                decoded_len,
+                content_len: output.len(),
+                returned_len: output.len(),
+                truncated: false,
                 properties: &meta.properties,
             })
             .map_err(|_| CoreError::Export)?,
@@ -144,8 +159,12 @@ fn csv_field(value: &str) -> String {
 #[derive(serde::Serialize)]
 struct JsonlRecord<'a> {
     id: uuid::Uuid,
+    message_id: uuid::Uuid,
+    connection_id: domain::ConnectionId,
     topic: &'a str,
     received_at_ns: String,
+    received_at_ns_exact: String,
+    received_at: String,
     qos: u8,
     retain: bool,
     dup: bool,
@@ -154,6 +173,10 @@ struct JsonlRecord<'a> {
     payload: JsonlPayload<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decoded_from: Option<&'static str>,
+    decoded_len: Option<usize>,
+    content_len: usize,
+    returned_len: usize,
+    truncated: bool,
     properties: &'a Option<PublishProperties>,
 }
 
@@ -166,15 +189,9 @@ enum JsonlPayload<'a> {
 
 impl<'a> JsonlPayload<'a> {
     fn from_bytes(bytes: &'a [u8]) -> Self {
-        match std::str::from_utf8(bytes) {
-            Ok(payload)
-                if !payload
-                    .chars()
-                    .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n')) =>
-            {
-                Self::Utf8 { payload }
-            }
-            _ => Self::Base64 {
+        match decoder::payload_text(bytes) {
+            Some(payload) => Self::Utf8 { payload },
+            None => Self::Base64 {
                 payload_base64: STANDARD.encode(bytes),
             },
         }

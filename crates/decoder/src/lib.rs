@@ -6,9 +6,9 @@
 
 mod compression;
 pub use compression::{
-    Codec, Compression, CompressionError, ExpandedFilePayload, ValueFallback, ValuePreview,
-    ValueSource, codecs, expand_for_export, expand_for_file,
-    preview_value as preview_bounded_value,
+    Codec, Compression, CompressionError, ExpandedFilePayload, PayloadPreview, ValueFallback,
+    ValuePreview, ValueSource, codecs, expand_for_export, expand_for_file, payload_preview,
+    payload_text, preview_value as preview_bounded_value,
 };
 
 use std::{
@@ -259,6 +259,17 @@ impl DecoderPool {
             compression::preview_value(&payload, format, compression, limits, max_expanded)
         })
         .await?
+    }
+
+    pub async fn payload_preview(
+        &self,
+        payload: bytes::Bytes,
+        mode: Compression,
+        limits: Limits,
+    ) -> Result<PayloadPreview, DecodeError> {
+        let reserve = compression::reserve(&payload, Format::Utf8, mode, limits, usize::MAX)?;
+        self.run(reserve, move || payload_preview(&payload, mode, limits))
+            .await?
     }
 
     async fn run<T: Send + 'static>(
