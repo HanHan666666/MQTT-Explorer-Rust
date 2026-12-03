@@ -74,6 +74,10 @@ app="$stage/MQTT Explorer Rust.app"
 resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources"
 cp -X "$executable" "$app/Contents/MacOS/mqtt-explorer-rust"
+cli="$(dirname -- "$executable")/mqtt-explorer-cli"
+[[ $(lipo -archs "$cli") == "$mach_arch" ]] || fail "Unexpected CLI architecture: $cli"
+install -m755 "$cli" "$app/Contents/MacOS/mqtt-explorer-cli"
+cp -X "$workspace/skills/mqtt-explorer/SKILL.md" "$resources/SKILL.md"
 chmod 755 "$app/Contents/MacOS/mqtt-explorer-rust"
 cp -X "$workspace/packaging/EVALUATION.md" "$resources/EVALUATION.md"
 cp -X "$workspace/docs/UI.md" "$resources/USER-GUIDE.md"
@@ -114,6 +118,7 @@ cat > "$plist" <<EOF
 </plist>
 EOF
 plutil -lint "$plist"
+codesign --force --sign - "$app/Contents/MacOS/mqtt-explorer-cli"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 mkdir "$mountpoint"

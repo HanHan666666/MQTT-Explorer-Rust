@@ -66,7 +66,7 @@ if [[ $profile == deepin ]]; then
     export PKG_CONFIG_SYSROOT_DIR="$sysroot"
     export PKG_CONFIG_LIBDIR="$sysroot/usr/lib/loongarch64-linux-gnu/pkgconfig:$sysroot/usr/share/pkgconfig"
 fi
-cargo build --locked --release -p mqtt-explorer-rust --target "$target" --jobs "${CARGO_BUILD_JOBS:-4}"
+cargo build --locked --release -p mqtt-explorer-rust -p mqtt-explorer-cli --target "$target" --jobs "${CARGO_BUILD_JOBS:-4}"
 executable="$CARGO_TARGET_DIR/$target/release/mqtt-explorer-rust"
 if [[ $profile == deepin ]]; then
     versions=$(readelf --version-info "$executable" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu)
@@ -83,3 +83,4 @@ if [[ $profile == deepin ]]; then
     printf '%s\n' "$version_output"
 fi
 install -m755 "$executable" "$output"
+install -m755 "$CARGO_TARGET_DIR/$target/release/mqtt-explorer-cli" "$(dirname -- "$output")/mqtt-explorer-cli"

@@ -27,6 +27,8 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm
 
 [Files]
 Source: "mqtt-explorer-rust.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "mqtt-explorer-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "SKILL.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "EVALUATION.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "USER-GUIDE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}\docs"; Flags: ignoreversion

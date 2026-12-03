@@ -59,7 +59,7 @@ export PKG_CONFIG_SYSROOT_DIR_loongarch64_unknown_linux_gnu="$native_sysroot"
 export PKG_CONFIG_LIBDIR_loongarch64_unknown_linux_gnu="$native_sysroot/usr/lib/pkgconfig:$native_sysroot/usr/share/pkgconfig"
 export PKG_CONFIG_PATH_loongarch64_unknown_linux_gnu=''
 export RUST_FONTCONFIG_DLOPEN=1
-cargo build --locked --release -p mqtt-explorer-rust --target "$target" --jobs "${CARGO_BUILD_JOBS:-4}"
+cargo build --locked --release -p mqtt-explorer-rust -p mqtt-explorer-cli --target "$target" --jobs "${CARGO_BUILD_JOBS:-4}"
 
 executable="$CARGO_TARGET_DIR/$target/release/mqtt-explorer-rust"
 linux_validate_elf "$executable" gnu loong64
@@ -73,3 +73,7 @@ qemu=(qemu-loongarch64 -L "$libc_sysroot" -E LD_BIND_NOW=1 "$loader" --inhibit-c
 "${qemu[@]}" --version | grep -F '2.36'
 timeout 15 "${qemu[@]}" "$executable" --version | grep -Fx "MQTT Explorer Rust $version"
 install -m755 -- "$executable" "$output"
+cli="$CARGO_TARGET_DIR/$target/release/mqtt-explorer-cli"
+linux_check_glibc_max "$cli" 2.36
+timeout 15 "${qemu[@]}" "$cli" --version | grep -Fx "mqtt-explorer-cli $version"
+install -m755 -- "$cli" "$(dirname -- "$output")/mqtt-explorer-cli"

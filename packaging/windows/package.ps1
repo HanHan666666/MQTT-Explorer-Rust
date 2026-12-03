@@ -2,17 +2,23 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [string] $OutputZip
+    [string] $OutputZip,
+    [string] $Notices
 )
 
 $ErrorActionPreference = 'Stop'
 $workspace = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $executable = Join-Path $workspace 'target/release/mqtt-explorer-rust.exe'
+$cli = Join-Path $workspace 'target/release/mqtt-explorer-cli.exe'
+$skill = Join-Path $workspace 'skills/mqtt-explorer/SKILL.md'
 $guide = Join-Path $workspace 'docs/UI.md'
 $readme = Join-Path $PSScriptRoot 'PORTABLE.md'
 $iconNotice = Join-Path $workspace 'apps/desktop/resources/ICON-NOTICE.txt'
+$license = Join-Path $workspace 'LICENSE'
+$sources = @($executable, $cli, $skill, $guide, $readme, $iconNotice, $license)
+if ($Notices) { $sources += $Notices }
 
-foreach ($source in @($executable, $guide, $readme, $iconNotice)) {
+foreach ($source in $sources) {
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
         throw "Required file is missing: $source"
     }
@@ -45,10 +51,14 @@ try {
     try {
         $items = @(
             @{ Source = $executable; Name = 'mqtt-explorer-rust.exe' }
+            @{ Source = $cli; Name = 'mqtt-explorer-cli.exe' }
+            @{ Source = $skill; Name = 'SKILL.md' }
             @{ Source = $readme; Name = 'README.md' }
             @{ Source = $guide; Name = 'USER-GUIDE.md' }
             @{ Source = $iconNotice; Name = 'ICON-NOTICE.txt' }
+            @{ Source = $license; Name = 'LICENSE' }
         )
+        if ($Notices) { $items += @{ Source = $Notices; Name = 'THIRD-PARTY-NOTICES' } }
         foreach ($item in $items) {
             $entry = $zip.CreateEntry($item.Name, $compression)
             $inputStream = [System.IO.File]::OpenRead($item.Source)

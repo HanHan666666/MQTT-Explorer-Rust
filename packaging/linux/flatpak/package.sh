@@ -45,6 +45,8 @@ repo="$work/repo"
 artifact="$work/$app.flatpak"
 
 install -Dm755 "$executable" "$build/files/bin/$app"
+install -Dm755 "$stage/usr/bin/mqtt-explorer-cli" "$build/files/bin/mqtt-explorer-cli"
+install -Dm644 "$documentation/SKILL.md" "$build/files/share/doc/$app/SKILL.md"
 install -Dm644 "$desktop" "$build/files/share/applications/$app_id.desktop"
 install -Dm644 "$stage/usr/$icon" "$build/files/$icon"
 for name in EVALUATION.md USER-GUIDE.md ICON-NOTICE.txt LICENSE THIRD-PARTY-NOTICES; do

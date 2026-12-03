@@ -32,6 +32,7 @@ $roamingProject = Join-Path $roaming $projectName
 $localProject = Join-Path $local $projectName
 $installDir = Join-Path $local 'Programs\MQTT Explorer Rust'
 $installedExecutable = Join-Path $installDir 'mqtt-explorer-rust.exe'
+$installedCli = Join-Path $installDir 'mqtt-explorer-cli.exe'
 $docDir = Join-Path $installDir 'docs'
 $docNames = @('EVALUATION.md', 'USER-GUIDE.md', 'LICENSE', 'ICON-NOTICE.txt')
 $docHashes = @{ LICENSE = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '../../LICENSE') -Algorithm SHA256).Hash }
@@ -91,6 +92,11 @@ try {
         }
     }
 
+    if (-not (Test-Path -LiteralPath (Join-Path $docDir 'SKILL.md') -PathType Leaf)) { throw 'Missing installed SKILL.md' }
+    $cliOutput = & $installedCli --data-dir $smokeData context --json
+    if ($LASTEXITCODE -ne 1 -or ($cliOutput | ConvertFrom-Json).error.code -ne 'AGENT_DISABLED') {
+        throw 'Installed CLI did not return the expected piped JSON response.'
+    }
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new($installedExecutable)
     $startInfo.UseShellExecute = $false
     foreach ($argument in @('--smoke-test', '--data-dir', $smokeData)) { $startInfo.ArgumentList.Add($argument) }
@@ -114,7 +120,7 @@ try {
 }
 
 $installedDocs = $docNames | ForEach-Object { Join-Path $docDir $_ }
-foreach ($path in @($installedExecutable, $currentUserKey) + $installedDocs) {
+foreach ($path in @($installedExecutable, $installedCli, (Join-Path $docDir 'SKILL.md'), $currentUserKey) + $installedDocs) {
     if (Test-Path -LiteralPath $path) { throw "Uninstall did not remove $path. See $uninstallLog" }
 }
 if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf) -or (Get-Content -LiteralPath $sentinel -Raw) -cne $sentinelText) {

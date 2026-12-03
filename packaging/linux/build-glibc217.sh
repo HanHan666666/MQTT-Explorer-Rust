@@ -61,9 +61,13 @@ chmod 755 "$scratch/rustup-init"
 rustup set auto-self-update disable
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$scratch/target}
-cargo build --locked --release -p mqtt-explorer-rust --jobs "${CARGO_BUILD_JOBS:-4}"
+cargo build --locked --release -p mqtt-explorer-rust -p mqtt-explorer-cli --jobs "${CARGO_BUILD_JOBS:-4}"
 executable="$CARGO_TARGET_DIR/release/mqtt-explorer-rust"
 linux_validate_elf "$executable" gnu "$arch"
 linux_check_glibc_max "$executable" 2.17
 env -u LD_LIBRARY_PATH LD_BIND_NOW=1 timeout 15 "$executable" --version | grep -Fx "MQTT Explorer Rust $2"
 install -m755 -- "$executable" "$output"
+cli="$CARGO_TARGET_DIR/release/mqtt-explorer-cli"
+linux_check_glibc_max "$cli" 2.17
+env -u LD_LIBRARY_PATH LD_BIND_NOW=1 timeout 15 "$cli" --version | grep -Fx "mqtt-explorer-cli $2"
+install -m755 -- "$cli" "$(dirname -- "$output")/mqtt-explorer-cli"

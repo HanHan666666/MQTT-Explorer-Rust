@@ -25,3 +25,5 @@ trap 'rm -rf -- "$scratch"' EXIT
 tar -xzf "$archive" -C "$scratch" --strip-components=1
 printf 'Checking %s with %s (%s)\n' "${archive##*/}" "$glibc" "$suite"
 LD_BIND_NOW=1 timeout 15 "$scratch/usr/bin/mqtt-explorer-rust" --version | grep -Fx "MQTT Explorer Rust $version"
+LD_BIND_NOW=1 timeout 15 "$scratch/usr/bin/mqtt-explorer-cli" --version | grep -Fx "mqtt-explorer-cli $version"
+test -s "$scratch/usr/share/doc/mqtt-explorer-rust/SKILL.md"

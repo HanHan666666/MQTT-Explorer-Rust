@@ -81,5 +81,9 @@ cmp -s "$workspace/apps/desktop/resources/ICON-NOTICE.txt" "$resources/ICON-NOTI
 printf '%s\n' 'Verified the original application and volume icons in the mounted disk image.'
 [[ $(lipo -archs "$executable") == "$(uname -m)" ]] || fail 'Run the smoke test on a host matching the app architecture.'
 codesign --verify --strict "$app"
+codesign --verify --strict "$app/Contents/MacOS/mqtt-explorer-cli"
+test -s "$app/Contents/Resources/SKILL.md"
+version=$(bash "$workspace/packaging/version.sh")
+"$app/Contents/MacOS/mqtt-explorer-cli" --version | grep -Fx "mqtt-explorer-cli $version"
 "$executable" --smoke-test --data-dir "$data_dir"
 [[ -f $data_dir/config.sqlite ]] || fail 'The app did not initialize its isolated smoke data.'

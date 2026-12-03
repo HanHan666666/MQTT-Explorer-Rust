@@ -60,7 +60,7 @@ jobs:
         with:
           key: packaging-release
       - name: Build the Windows x64 executable
-        run: cargo build --locked --release -p mqtt-explorer-rust
+        run: cargo build --locked --release -p mqtt-explorer-rust -p mqtt-explorer-cli
       - name: Build installer with pinned Inno Setup
         shell: pwsh
         run: |
@@ -81,11 +81,14 @@ jobs:
           $notices = 'dist/notices/THIRD-PARTY-NOTICES'
           ./packaging/windows/installer.ps1 -Executable target/release/mqtt-explorer-rust.exe -Version $version -OutputDirectory dist/windows -CompilerPath (Join-Path $compilerDir 'ISCC.exe') -Notices $notices
           ./packaging/windows/verify-installer.ps1 -Installer "dist/windows/mqtt-explorer-rust-$version-windows-x64-setup.exe" -Portable "dist/windows/mqtt-explorer-rust-$version-windows-x64.exe" -Notices $notices -DisposableUser
+          ./packaging/windows/package.ps1 -OutputZip "dist/windows/mqtt-explorer-rust-$version-windows-x64.zip" -Notices $notices
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: github.event_name == 'push' || inputs.retain_packages
         with:
           name: packages-windows-x64
-          path: dist/windows/*.exe
+          path: |
+            dist/windows/*.exe
+            dist/windows/*.zip
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -114,7 +117,7 @@ jobs:
         with:
           key: packaging-release
       - name: Build the native macOS executable
-        run: cargo build --locked --release -p mqtt-explorer-rust
+        run: cargo build --locked --release -p mqtt-explorer-rust -p mqtt-explorer-cli
       - name: Build, mount, and smoke-test the DMG
         timeout-minutes: 5
         env:

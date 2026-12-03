@@ -42,6 +42,10 @@ printf '%s  %s\n' "$digest" "$work/bundle" | sha256sum --check
 layer=/layers/$app/binary
 dump.erofs --cat --path="$layer/files/$entry" "$work/bundle" > "$work/executable"
 cmp -- "$executable" "$work/executable"
+dump.erofs --cat --path="$layer/files/bin/mqtt-explorer-cli" "$work/bundle" > "$work/cli"
+cmp -- "$(dirname -- "$executable")/mqtt-explorer-cli" "$work/cli"
+dump.erofs --cat --path="$layer/files/share/doc/mqtt-explorer-rust/SKILL.md" "$work/bundle" > "$work/SKILL.md"
+cmp -- "$workspace/skills/mqtt-explorer/SKILL.md" "$work/SKILL.md"
 for tree in files entries; do
   share="$work/$tree/share"
   mkdir -p "$share/icons/hicolor/256x256/apps" "$share/applications"

@@ -39,6 +39,10 @@ for arch in amd64 arm64 loong64; do
     dpkg-deb -f "$original" | sed -e "s|^Package: $app$|Package: $store_id|" \
         -e "s|^Version: $version$|Version: $store_version|" > "$root/DEBIAN/control"
     install -Dm755 "$input/usr/bin/$app" "$payload/files/bin/$app"
+    if [[ -f $input/usr/bin/mqtt-explorer-cli ]]; then
+        install -Dm755 "$input/usr/bin/mqtt-explorer-cli" "$payload/files/bin/mqtt-explorer-cli"
+        install -Dm644 "$input/usr/share/doc/$app/SKILL.md" "$payload/files/share/doc/$app/SKILL.md"
+    fi
     install -Dm644 "$icon" "$payload/entries/icons/hicolor/256x256/apps/$store_id.png"
     for doc in LICENSE THIRD-PARTY-NOTICES USER-GUIDE.md EVALUATION.md; do
         install -Dm644 "$input/usr/share/doc/$app/$doc" "$payload/files/share/doc/$app/$doc"

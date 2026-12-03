@@ -15,6 +15,7 @@ cp -a "%{app_stage}/usr/." "%{buildroot}%{_prefix}/"
 
 %files
 %{_bindir}/mqtt-explorer-rust
+%{_bindir}/mqtt-explorer-cli
 %{_datadir}/applications/io.github.hanhan666666.MQTTExplorerRust.desktop
 %{_datadir}/icons/hicolor/256x256/apps/io.github.hanhan666666.MQTTExplorerRust.png
 %{_docdir}/mqtt-explorer-rust

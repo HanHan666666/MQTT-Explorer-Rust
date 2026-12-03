@@ -91,6 +91,8 @@ try {
     $workspace = Join-Path $PSScriptRoot '../..'
     [System.IO.File]::Copy((Join-Path $PSScriptRoot 'setup.iss'), $stagedScript, $false)
     [System.IO.File]::Copy($source.FullName, $stagedExecutable, $false)
+    [System.IO.File]::Copy((Join-Path $source.DirectoryName 'mqtt-explorer-cli.exe'), (Join-Path $staging.FullName 'mqtt-explorer-cli.exe'), $false)
+    [System.IO.File]::Copy((Join-Path $workspace 'skills/mqtt-explorer/SKILL.md'), (Join-Path $staging.FullName 'SKILL.md'), $false)
     [System.IO.File]::Copy((Join-Path $workspace 'apps/desktop/resources/app.ico'), (Join-Path $staging.FullName 'app.ico'), $false)
     [System.IO.File]::Copy((Join-Path $workspace 'apps/desktop/resources/ICON-NOTICE.txt'), (Join-Path $staging.FullName 'ICON-NOTICE.txt'), $false)
     [System.IO.File]::Copy((Join-Path $workspace 'packaging/EVALUATION.md'), (Join-Path $staging.FullName 'EVALUATION.md'), $false)

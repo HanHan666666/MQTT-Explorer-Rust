@@ -76,7 +76,7 @@ collect packages-linux-x86_64-glibc "$name-$version-linux-x86_64.tar.gz" "${name
 collect packages-linux-aarch64-glibc "$name-$version-linux-arm64.tar.gz" "${name}_${version}_arm64.deb" \
     "$name-$version-1.aarch64.rpm" "$name-$version-linux-aarch64.AppImage"
 collect packages-linux-loong64-glibc "$name-$version-linux-loong64.tar.gz" "${name}_${version}_loong64.deb"
-collect packages-windows-x64 "$name-$version-windows-x64-setup.exe" "$name-$version-windows-x64.exe"
+collect packages-windows-x64 "$name-$version-windows-x64-setup.exe" "$name-$version-windows-x64.exe" "$name-$version-windows-x64.zip"
 collect packages-macos-x64 "$name-$version-macos-x64.dmg"
 collect packages-macos-arm64 "$name-$version-macos-arm64.dmg"
 collect packages-alpine-x86_64 "$name-$version-r0.apk"
@@ -99,7 +99,7 @@ MQTT Explorer Rust uses its own data directory and credential namespace. On firs
 
 | Target | Choose |
 | --- | --- |
-| Windows x64 | `*-setup.exe` for per-user installation, or the portable `.exe` |
+| Windows x64 | `*-setup.exe` for per-user installation, the portable `.zip` with the Agent CLI, or the standalone GUI `.exe` |
 | macOS | `*-arm64.dmg` for Apple Silicon, `*-x64.dmg` for Intel. Drag the app into Applications. |
 | Debian 12 | `*_amd64.deb` (x86-64) or `*_arm64.deb` (ARM64) |
 | Debian Forky, LoongArch64 | `*_loong64.deb` or `*-linux-loong64.tar.gz` (package and version checks under QEMU) |

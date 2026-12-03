@@ -24,7 +24,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$scratch/target}
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=-crt-static"
 cd -- "$workspace"
-cargo build --locked --release -p mqtt-explorer-rust --target x86_64-unknown-linux-musl --jobs "${CARGO_BUILD_JOBS:-5}"
+cargo build --locked --release -p mqtt-explorer-rust -p mqtt-explorer-cli --target x86_64-unknown-linux-musl --jobs "${CARGO_BUILD_JOBS:-5}"
 version=$(bash "$workspace/packaging/version.sh")
 bash "$linux_dir/stage.sh" "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/mqtt-explorer-rust" "$scratch/stage" musl
 bash "$linux_dir/alpine/package.sh" "$scratch/stage" "$version" "$output"
