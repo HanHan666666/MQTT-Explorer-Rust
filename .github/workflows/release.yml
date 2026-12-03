@@ -2,27 +2,28 @@ name: Publish tested desktop release
 
 on:
   workflow_dispatch:
-    inputs:
-      validation_run:
-        description: Successful Desktop validation run ID
-        required: true
-        type: string
-      packaging_run:
-        description: Successful Desktop packaging run ID
-        required: true
-        type: string
 
 permissions:
-  actions: read
-  contents: write
+  contents: read
 
 concurrency:
   group: desktop-release
   cancel-in-progress: false
 
 jobs:
-  publish:
+  validate:
     if: github.ref == 'refs/heads/master'
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    if: github.ref == 'refs/heads/master'
+    uses: ./.github/workflows/packaging.yml
+
+  publish:
+    needs: [validate, package]
+    permissions:
+      actions: read
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -37,8 +38,6 @@ jobs:
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
-          VALIDATION_RUN: ${{ inputs.validation_run }}
-          PACKAGING_RUN: ${{ inputs.packaging_run }}
         run: bash .github/scripts/publish-release.sh
 
   uos-store:

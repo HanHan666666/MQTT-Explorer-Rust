@@ -37,13 +37,13 @@ For AppImage, install the host's `libfuse3` shared library (on Debian 12: `libfu
 
 ## Publishing a tested build
 
-After reviewing the notices and getting successful **Desktop validation** and **Desktop packaging** push runs for the same `master` commit, dispatch the [release workflow](../.github/workflows/release.yml):
+Review the notices, then make sure `master` contains the intended release commit and a new workspace version in `Cargo.toml`. Dispatch **Publish tested desktop release** from GitHub Actions on `master`, or run:
 
 ```sh
-gh workflow run release.yml --ref master -f validation_run=VALIDATION_RUN_ID -f packaging_run=PACKAGING_RUN_ID
+gh workflow run release.yml --ref master
 ```
 
-The workflow checks the run provenance, required artifact contents, and SHA-256 digests. It creates a GitHub draft for the version in the tested commit, checks the uploaded assets, and tags the tested commit before publication. It refuses to modify existing releases or tags. If publication fails after creating a draft, inspect that draft and any tag before retrying. Once the release is public, GitHub requests a separate Gitea run to update the existing UOS drafts. The store drafts are not submitted for review. A failed request or store job does not fail GitHub publication.
+Pushes and pull requests do not run **Desktop validation** or **Desktop packaging**. The release workflow runs both automatically for its selected `master` commit and publishes only after both succeed. No run IDs are needed. The publisher takes artifacts from that release run, checks their contents and SHA-256 digests, creates a GitHub draft, verifies the uploaded assets, and tags the tested commit before publication. It refuses to modify existing releases or tags. If publication fails after creating a draft, inspect that draft and any tag before retrying. Once the release is public, GitHub requests a separate Gitea run to update the existing UOS drafts. The store drafts are not submitted for review. A failed request or store job does not fail GitHub publication.
 
 ## What the smoke checks cover
 

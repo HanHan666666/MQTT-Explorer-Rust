@@ -1,23 +1,7 @@
 name: Desktop packaging
 
 on:
-  push:
-    branches: [master]
-    paths:
-      - '.github/workflows/packaging.yml'
-      - 'packaging/**'
-      - 'Cargo.*'
-      - 'rust-toolchain.toml'
-      - 'LICENSE'
-      - 'apps/**'
-      - 'crates/**'
-      - 'docs/UI.md'
-  workflow_dispatch:
-    inputs:
-      retain_packages:
-        description: Keep tested binaries and build dependent Linux bundles (no Release)
-        type: boolean
-        default: false
+  workflow_call:
 
 permissions:
   contents: read
@@ -83,7 +67,6 @@ jobs:
           ./packaging/windows/verify-installer.ps1 -Installer "dist/windows/mqtt-explorer-rust-$version-windows-x64-setup.exe" -Portable "dist/windows/mqtt-explorer-rust-$version-windows-x64.exe" -Notices $notices -DisposableUser
           ./packaging/windows/package.ps1 -OutputZip "dist/windows/mqtt-explorer-rust-$version-windows-x64.zip" -Notices $notices
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: github.event_name == 'push' || inputs.retain_packages
         with:
           name: packages-windows-x64
           path: |
@@ -129,7 +112,6 @@ jobs:
           bash packaging/macos/package.sh target/release/mqtt-explorer-rust "$version" "$PACKAGE_ARCH" dist/macos
           bash packaging/macos/verify.sh "dist/macos/mqtt-explorer-rust-$version-macos-$PACKAGE_ARCH.dmg"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: github.event_name == 'push' || inputs.retain_packages
         with:
           name: packages-macos-${{ matrix.arch }}
           path: dist/macos/*.dmg
@@ -216,7 +198,6 @@ jobs:
           bash packaging/linux/flatpak/package.sh dist/linux-stage "$PACKAGE_VERSION" dist/linux
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash packaging/linux/flatpak/verify.sh "$bundle"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: github.event_name == 'push' || inputs.retain_packages
         with:
           name: packages-linux-${{ matrix.arch }}-glibc
           path: dist/linux/
@@ -253,7 +234,6 @@ jobs:
             debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05 \
             bash /source/packaging/linux/ci.sh loong64 loong64
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: github.event_name == 'push' || inputs.retain_packages
         with:
           name: packages-linux-loong64-glibc
           path: dist/linux/
@@ -263,7 +243,6 @@ jobs:
 
   linux-slackware-nix:
     needs: linux-glibc
-    if: github.event_name == 'push' || inputs.retain_packages
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -300,7 +279,6 @@ jobs:
 
   linux-linyaps:
     needs: [notices, linux-glibc]
-    if: github.event_name == 'push' || inputs.retain_packages
     strategy:
       fail-fast: false
       matrix:
@@ -382,7 +360,6 @@ jobs:
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist/alpine:/artifacts:ro" alpine:3.23 \
             sh -ec 'apk add --no-cache dbus xvfb xvfb-run xauth mesa-vulkan-swrast font-dejavu; apk add --no-cache --allow-untrusted /artifacts/*.apk; sh /source/packaging/linux/verify-icon.sh /usr/share; mqtt-explorer-rust --version; sh /source/packaging/linux/verify-startup.sh mqtt-explorer-rust'
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: github.event_name == 'push' || inputs.retain_packages
         with:
           name: packages-alpine-x86_64
           path: dist/alpine/*.apk

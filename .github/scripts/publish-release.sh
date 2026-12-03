@@ -4,23 +4,11 @@ set -euo pipefail
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 repo=${GITHUB_REPOSITORY:?Run on the GitHub-hosted release workflow}
-validation_run=${VALIDATION_RUN:?Set the Desktop validation run ID}
-packaging_run=${PACKAGING_RUN:?Set the Desktop packaging run ID}
-[[ $validation_run =~ ^[0-9]+$ && $packaging_run =~ ^[0-9]+$ ]] || fail 'Run IDs must be numeric.'
-
-verified_commit() {
-    gh api "repos/$repo/actions/runs/$1" | jq -er --arg repo "$repo" --arg path "$2" '
-        if .repository.full_name == $repo and .head_repository.full_name == $repo
-           and (.path | split("@")[0]) == $path and .head_branch == "master" and .event == "push"
-           and .status == "completed" and .conclusion == "success"
-           and (.head_sha | test("^[0-9a-f]{40}$"))
-        then .head_sha else error("Expected a successful master push: " + $path) end'
-}
-
-commit=$(verified_commit "$packaging_run" .github/workflows/packaging.yml)
-validated=$(verified_commit "$validation_run" .github/workflows/ci.yml)
-[[ $commit == "$validated" ]] || fail 'Validation and packaging must come from the same commit.'
-git merge-base --is-ancestor "$commit" HEAD || fail 'The tested commit is not an ancestor of the release workflow.'
+release_run=${GITHUB_RUN_ID:?Run on the GitHub-hosted release workflow}
+commit=${GITHUB_SHA:?Missing release commit}
+[[ ${GITHUB_REF:-} == refs/heads/master && ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]] || fail 'Dispatch the release workflow on master.'
+[[ $release_run =~ ^[0-9]+$ && $commit =~ ^[0-9a-f]{40}$ ]] || fail 'Expected a numeric run ID and a full release commit SHA.'
+[[ $(git rev-parse HEAD) == "$commit" ]] || fail 'The checked-out commit does not match the release commit.'
 
 version=$(git show "${commit}:Cargo.toml" | python3 -c \
     'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])')
@@ -34,7 +22,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 out=$work/assets
 mkdir "$out"
-gh api "repos/$repo/actions/runs/$packaging_run/artifacts?per_page=100" > "$work/artifacts.json"
+gh api "repos/$repo/actions/runs/$release_run/artifacts?per_page=100" > "$work/artifacts.json"
 
 collect() {
     local name=$1 artifact id digest archive entry
@@ -123,8 +111,8 @@ UOS Store drafts are prepared separately; they are not automatically submitted f
 
 The original implementation is licensed under CC BY-ND 4.0. Bundled dependencies and assets retain their own terms; see `LICENSE` and `THIRD-PARTY-NOTICES`.
 EOF
-printf '\n[Desktop validation](https://github.com/%s/actions/runs/%s) and [package checks](https://github.com/%s/actions/runs/%s) passed for `%s`. See the [packaging guide](https://github.com/%s/blob/%s/packaging/README.md).\n' \
-    "$repo" "$validation_run" "$repo" "$packaging_run" "$commit" "$repo" "$commit" >> "$work/notes.md"
+printf '\n[Desktop validation and package checks](https://github.com/%s/actions/runs/%s) passed for `%s`. See the [packaging guide](https://github.com/%s/blob/%s/packaging/README.md).\n' \
+    "$repo" "$release_run" "$commit" "$repo" "$commit" >> "$work/notes.md"
 
 gh release create "$tag" -R "$repo" --draft --target "$commit" \
     --title "MQTT Explorer Rust $tag" --notes-file "$work/notes.md" "${assets[@]}"
