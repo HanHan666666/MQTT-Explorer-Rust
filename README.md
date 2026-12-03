@@ -2,16 +2,22 @@
 
 English | [简体中文](README.zh-CN.md)
 
+[![Latest Release](https://img.shields.io/github/v/release/HanHan666666/MQTT-Explorer-Rust?include_prereleases&label=release)](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest)
+[![License: CC BY-ND 4.0](https://img.shields.io/badge/License-CC%20BY--ND%204.0-lightgrey.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest)
+
 [Download for Windows, macOS, or Linux](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest) · [Packaging and Linux compatibility](packaging/README.md)
 
-A native desktop MQTT client for Windows, macOS, and Linux, built in Rust with [GPUI](https://gpui-kit.com/) to recreate the classic Electron-based [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) workflow without Electron or Chromium overhead.
+**A 1:1 native Rust remake of the original Electron [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer), striving to faithfully restore a 1:1 user experience—without Electron or Chromium overhead.**
 
-This repository is an **independent Rust implementation** written from scratch: I have done my best to faithfully reproduce MQTT Explorer's features, compact two-pane layout, stacked sidebar panels, connection modal, charting, diff view, and overall user experience as close to 1:1 as possible, while also making targeted optimizations under the hood—including an async Rust core, bounded memory caches, and SQLite WAL persistence. The unchanged classic application icon is [attributed separately](apps/desktop/resources/ICON-NOTICE.txt); no upstream application code is included.
+Built from scratch in Rust with [GPUI](https://gpui-kit.com/), this independent cross-platform desktop **MQTT 3.1.1 & 5.0 client** (and lightweight Electron alternative) for Windows, macOS, and Linux recreates MQTT Explorer's classic two-pane layout, stacked sidebar panels, connection manager, live charting, and diff view, while adding under-the-hood improvements such as an async Rust core, bounded memory caches, and SQLite WAL persistence. The unchanged classic application icon is [attributed separately](apps/desktop/resources/ICON-NOTICE.txt); no upstream application code is included.
 
 Beyond reproducing the classic feature set, this implementation also introduces new capabilities:
 - **Persistent Message History & Workspace State:** Archives message history in a local SQLite WAL database so you can reopen and browse offline history across restarts, while persisting connection profiles, subscription filters, pinned chart definitions/settings, and UI preferences.
 - **Compressed Payload Decompression (`LZ4`, `Gzip`, `Zstd`):** Automatically detects or lets you manually select **LZ4** (Frame & Block), **Gzip**, and **Zstandard (`zstd`)** decompression via `Value → … → Decode as…`, integrated across Value previews and diffs, Topic Tree and History summaries, live charts, and CSV / JSONL exports while keeping original wire bytes intact on disk.
 - **Open and Compare Payloads Externally:** Use `↗` in the Value panel to inspect a full payload in your default app or compare two messages in a tool such as VS Code, IntelliJ IDEA, Zed, WinMerge, or Beyond Compare.
+- **Message History Export (`CSV` & `JSONL`):** Export topic message history to **CSV** or **JSONL** with one click, automatically applying your active decompression mode (`LZ4`, `Gzip`, `Zstd`).
+- **Low-Memory Compact Mode for Embedded Linux:** Automatically engages on `<= 2 GiB` Linux systems (such as Raspberry Pi), scaling the hot payload cache down to 16 MiB so the client stays responsive on resource-constrained devices.
 - **Local Agent Integration:** Use `mqtt-explorer-cli` or its stdio MCP server to inspect the selected topic and query live and archived messages together. The interface is off by default; broker control requires separate desktop authorization. See the [agent guide](docs/agent-integration.md).
 
 > [!NOTE]
