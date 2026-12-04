@@ -16,7 +16,11 @@ use gpui_kit::{
     component::WindowExt as _, div, prelude::FluentBuilder as _, px, rgb,
 };
 
-use super::{Explorer, list_preview::ListPreviews, ui_px};
+use super::{
+    Explorer,
+    list_preview::{ListPreviews, PreviewList},
+    ui_px,
+};
 
 pub(super) const TOPIC_FONT_FAMILY: &str = if cfg!(target_os = "windows") {
     "Segoe UI"
@@ -348,7 +352,7 @@ impl UniformListDecoration for TopicViewport {
                         view.load_topic_window(start, window, cx);
                     } else {
                         let keys = view.missing_topic_previews(&visible);
-                        ListPreviews::load(|view| &mut view.tree_previews, view, keys, cx);
+                        ListPreviews::load(PreviewList::Topics, view, keys, cx);
                     }
                 });
             });
@@ -413,7 +417,8 @@ impl Explorer {
     fn topic_summary_key(&self, row: &TopicRow) -> Option<ListPreviewKey> {
         let original = row.preview.as_deref()?;
         let compression = self.topic_compression(&row.name);
-        if compression == Compression::Original || original.is_empty() {
+        if original.is_empty() || (compression == Compression::Original && !original.ends_with('…'))
+        {
             return None;
         }
         // Complete, printable messages already have their final Auto preview.

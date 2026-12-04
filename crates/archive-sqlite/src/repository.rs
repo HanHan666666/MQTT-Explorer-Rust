@@ -582,10 +582,22 @@ impl Repository {
         ids: &[MessageId],
         whole_payload_limit: usize,
     ) -> Result<Vec<Option<TopicPreview>>, Error> {
+        self.preview_inputs_with_prefix(ids, whole_payload_limit, PREVIEW_BYTES)
+    }
+
+    /// Read a bounded prefix of messages that exceed the whole-payload limit.
+    pub fn preview_inputs_with_prefix(
+        &self,
+        ids: &[MessageId],
+        whole_payload_limit: usize,
+        prefix_bytes: usize,
+    ) -> Result<Vec<Option<TopicPreview>>, Error> {
         if ids.len() > 500 {
             return Err(Error::InvalidData("preview batch exceeds 500 messages"));
         }
-        if !(PREVIEW_BYTES..=16 * 1024).contains(&whole_payload_limit) {
+        if !(PREVIEW_BYTES..=16 * 1024).contains(&whole_payload_limit)
+            || !(1..=whole_payload_limit).contains(&prefix_bytes)
+        {
             return Err(Error::InvalidData(
                 "preview read limit outside supported range",
             ));
@@ -611,7 +623,7 @@ impl Repository {
             let payload_len =
                 u64::try_from(len).map_err(|_| Error::InvalidData("payload length"))?;
             let prefix = if payload_len > whole_payload_limit as u64 {
-                let mut prefix = vec![0; PREVIEW_BYTES];
+                let mut prefix = vec![0; prefix_bytes];
                 self.connection
                     .blob_open(MAIN_DB, c"archived_messages", c"payload", row.get(0)?, true)?
                     .read_at_exact(&mut prefix, 0)?;

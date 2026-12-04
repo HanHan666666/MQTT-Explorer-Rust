@@ -95,6 +95,11 @@ fn message_previews_are_bounded_ordered_and_respect_retention() {
     assert_eq!(inputs[1], None);
     let below = repo.preview_inputs(&ids, 4095).unwrap();
     assert_eq!(below[0].as_ref().unwrap().prefix, newest.prefix);
+    let wide = repo.preview_inputs_with_prefix(&ids, 2048, 2048).unwrap();
+    assert_eq!(wide[0].as_ref().unwrap().prefix, latest.payload[..2048]);
+    assert_eq!(wide[0].as_ref().unwrap().payload_len, 4096);
+    assert_eq!(wide[1], None);
+    assert!(repo.preview_inputs_with_prefix(&ids, 2048, 2049).is_err());
     assert!(repo.preview_inputs(&ids, 16 * 1024 + 1).is_err());
     assert!(repo.message_previews(&vec![missing; 501]).is_err());
     repo.prune(RetentionPolicy {

@@ -15,7 +15,7 @@ pub(super) struct HistoryView {
     pub(super) more: bool,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
-    previews: ListPreviews,
+    pub(super) previews: ListPreviews,
 }
 
 impl HistoryView {
@@ -109,7 +109,12 @@ impl UniformListDecoration for HistoryViewport {
                             let keys = this
                                 .history
                                 .missing_previews(visible, this.value_compression());
-                            ListPreviews::load(|view| &mut view.history.previews, this, keys, cx);
+                            ListPreviews::load(
+                                super::list_preview::PreviewList::History,
+                                this,
+                                keys,
+                                cx,
+                            );
                         }
                     });
                 });

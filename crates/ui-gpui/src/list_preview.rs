@@ -47,7 +47,7 @@ impl ListPreviews {
     }
 
     pub(super) fn load(
-        view: fn(&mut Explorer) -> &mut Self,
+        target: PreviewList,
         owner: &mut Explorer,
         keys: Vec<ListPreviewKey>,
         cx: &mut Context<Explorer>,
@@ -55,15 +55,18 @@ impl ListPreviews {
         let Some(core) = owner.core.clone() else {
             return;
         };
-        let previews = view(owner);
+        let previews = target.cache(owner);
         if keys.is_empty() || previews.task.is_some() {
             return;
         }
         let generation = previews.generation;
         previews.task = Some(cx.spawn(async move |entity, cx| {
-            let result = core.decoded_list_previews(keys.clone()).await;
+            let result = match target {
+                PreviewList::Topics => core.wide_topic_previews(keys.clone()).await,
+                PreviewList::History => core.decoded_list_previews(keys.clone()).await,
+            };
             let _ = entity.update(cx, |owner, cx| {
-                let previews = view(owner);
+                let previews = target.cache(owner);
                 if previews.generation != generation {
                     return;
                 }
@@ -93,6 +96,21 @@ impl ListPreviews {
             {
                 self.values.remove(&oldest);
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PreviewList {
+    Topics,
+    History,
+}
+
+impl PreviewList {
+    fn cache(self, owner: &mut Explorer) -> &mut ListPreviews {
+        match self {
+            Self::Topics => &mut owner.tree_previews,
+            Self::History => &mut owner.history.previews,
         }
     }
 }

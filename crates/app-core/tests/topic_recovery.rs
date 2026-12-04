@@ -719,11 +719,12 @@ async fn decoded_list_previews_cover_latest_and_older_values_without_changing_wi
     let topic = TopicName::new("test/lz4").unwrap();
     let payloads = [
         literal_block(b"{\n\"seq\": 7\n}\0"),
-        literal_block(format!("{{\"seq\": 8, \"label\": \"{}\"}}\0", "界".repeat(80)).as_bytes()),
+        literal_block(format!("{{\"seq\": 8, \"label\": \"{}\"}}\0", "界".repeat(700)).as_bytes()),
         literal_block(b"two\nlines"),
         Bytes::from_static(b"normal\ntext"),
         Bytes::from_static(b"\xff\0"),
         literal_block(&vec![b'x'; 16 * 1024]),
+        Bytes::from("界".repeat(8192).into_bytes()),
     ];
     let ids: Vec<_> = (0..payloads.len()).map(|_| MessageId::new()).collect();
     let now = SystemTime::now();
@@ -823,6 +824,27 @@ async fn decoded_list_previews_cover_latest_and_older_values_without_changing_wi
     assert!(
         matches!(core.payload(ids[1]).await.unwrap(), PayloadLookup::Present(bytes) if bytes == payloads[1])
     );
+    let large = snapshot
+        .topics
+        .iter()
+        .find(|row| row.name == "fixture/6")
+        .unwrap();
+    assert_eq!(large.preview_message, Some(ids[6]));
+    let wide = core
+        .wide_topic_previews(vec![
+            keys[0],
+            key(ids[6], auto),
+            key(ids[6], Compression::Original),
+        ])
+        .await
+        .unwrap();
+    let decoded = wide[0].as_deref().unwrap();
+    assert!(decoded.starts_with("{\"seq\": 8, \"label\": \"界"));
+    assert_eq!(decoded.chars().count(), 513);
+    assert!(decoded.ends_with('…'));
+    let large_summary = format!("{}…", "界".repeat(512));
+    assert_eq!(wide[1].as_deref(), Some(large_summary.as_str()));
+    assert_eq!(wide[1], wide[2]);
     core.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(path);
 }

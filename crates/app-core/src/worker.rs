@@ -27,6 +27,21 @@ const LIST_PREVIEW_INPUT: usize = 16 * 1024;
 const LIST_PREVIEW_EXPANDED: usize = 64 * 1024;
 const PREVIEW_PREFIX: usize = 129;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ListPreviewSize {
+    Short,
+    Wide,
+}
+
+impl ListPreviewSize {
+    fn prefix_bytes(self) -> usize {
+        match self {
+            Self::Short => PREVIEW_PREFIX,
+            Self::Wide => 2048,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ListPreviewKey {
     pub message: MessageId,
@@ -135,7 +150,7 @@ pub struct TopicRow {
     pub last_received_at: Option<SystemTime>,
     /// Bounded, single-line preview of the latest direct message payload.
     pub preview: Option<String>,
-    /// Latest direct value if it fits the list decoder's input budget.
+    /// Latest nonempty direct value for an on-demand list summary.
     /// Identify it by message so a delayed result cannot replace a newer value.
     pub preview_message: Option<MessageId>,
     pub depth: usize,
@@ -158,14 +173,24 @@ impl From<&TopicRow> for TopicStats {
     }
 }
 fn topic_payload_preview(prefix: &[u8], payload_len: u64) -> String {
-    printable_payload_preview(prefix, payload_len)
+    payload_summary(prefix, payload_len, ListPreviewSize::Short)
+}
+
+fn payload_summary(prefix: &[u8], payload_len: u64, size: ListPreviewSize) -> String {
+    printable_payload_preview(prefix, payload_len, size)
         .unwrap_or_else(|| format!("[binary: {payload_len} B]"))
 }
 
-fn printable_payload_preview(prefix: &[u8], payload_len: u64) -> Option<String> {
-    const MAX_BYTES: usize = 128;
-    const MAX_CHARS: usize = 96;
-    let available = prefix.len().min(MAX_BYTES);
+fn printable_payload_preview(
+    prefix: &[u8],
+    payload_len: u64,
+    size: ListPreviewSize,
+) -> Option<String> {
+    let (max_bytes, max_chars) = match size {
+        ListPreviewSize::Short => (PREVIEW_PREFIX - 1, 96),
+        ListPreviewSize::Wide => (size.prefix_bytes(), 512),
+    };
+    let available = prefix.len().min(max_bytes);
     let visible = &prefix[..available];
     let text = match std::str::from_utf8(visible) {
         Ok(text) => text,
@@ -182,7 +207,7 @@ fn printable_payload_preview(prefix: &[u8], payload_len: u64) -> Option<String> 
     }
     let mut result = String::new();
     let mut chars = text.chars();
-    for ch in chars.by_ref().take(MAX_CHARS) {
+    for ch in chars.by_ref().take(max_chars) {
         result.push(if ch.is_whitespace() { ' ' } else { ch });
     }
     if chars.next().is_some() || payload_len > available as u64 {
@@ -191,11 +216,12 @@ fn printable_payload_preview(prefix: &[u8], payload_len: u64) -> Option<String> 
     Some(result)
 }
 
-fn eligible_list_message(id: MessageId, len: u64) -> Option<MessageId> {
-    (len > 0 && len <= LIST_PREVIEW_INPUT as u64).then_some(id)
-}
-
-fn list_payload_preview(payload: &[u8], len: u64, mode: decoder::Compression) -> String {
+fn list_payload_preview(
+    payload: &[u8],
+    len: u64,
+    mode: decoder::Compression,
+    size: ListPreviewSize,
+) -> String {
     // The archive may return only a prefix. Never feed a partial stream into a codec.
     if mode != decoder::Compression::Original
         && len == payload.len() as u64
@@ -206,19 +232,22 @@ fn list_payload_preview(payload: &[u8], len: u64, mode: decoder::Compression) ->
             mode,
             decoder::Limits {
                 max_input_bytes: LIST_PREVIEW_INPUT,
-                max_output_bytes: PREVIEW_PREFIX,
+                max_output_bytes: size.prefix_bytes(),
             },
             LIST_PREVIEW_EXPANDED,
         )
         && matches!(value.source, decoder::ValueSource::Decompressed { .. })
         && value.format == decoder::Format::Utf8
         && let decoder::Content::Text(text) = value.preview.content
-        && let Some(summary) =
-            printable_payload_preview(text.as_bytes(), value.preview.total_input_bytes as u64)
+        && let Some(summary) = printable_payload_preview(
+            text.as_bytes(),
+            value.preview.total_input_bytes as u64,
+            size,
+        )
     {
         return summary;
     }
-    topic_payload_preview(payload, len)
+    payload_summary(payload, len, size)
 }
 fn row_order(order: TopicOrder) -> RowOrder {
     match order {
@@ -470,7 +499,11 @@ pub(crate) enum Request {
     ),
     AgentMessage(MessageId, Reply<crate::agent::Record>),
     MessagePreviews(Vec<MessageId>, Reply<Vec<Option<String>>>),
-    ListPreviewInputs(Vec<ListPreviewKey>, Reply<Vec<ListPreviewInput>>),
+    ListPreviewInputs(
+        Vec<ListPreviewKey>,
+        ListPreviewSize,
+        Reply<Vec<ListPreviewInput>>,
+    ),
     ExportPage(
         ConnectionId,
         Option<TopicId>,
@@ -1196,6 +1229,22 @@ impl CoreHandle {
         &self,
         keys: Vec<ListPreviewKey>,
     ) -> Result<Vec<Option<String>>, CoreError> {
+        self.list_previews(keys, ListPreviewSize::Short).await
+    }
+
+    /// Longer summaries for visible topic rows, without enlarging snapshot previews.
+    pub async fn wide_topic_previews(
+        &self,
+        keys: Vec<ListPreviewKey>,
+    ) -> Result<Vec<Option<String>>, CoreError> {
+        self.list_previews(keys, ListPreviewSize::Wide).await
+    }
+
+    async fn list_previews(
+        &self,
+        keys: Vec<ListPreviewKey>,
+        size: ListPreviewSize,
+    ) -> Result<Vec<Option<String>>, CoreError> {
         if keys.len() > LIST_PREVIEW_BATCH {
             return Err(CoreError::Configuration);
         }
@@ -1210,7 +1259,7 @@ impl CoreHandle {
             .await
             .map_err(|_| CoreError::Stopped)?;
         let (tx, rx) = oneshot::channel();
-        self.send(Request::ListPreviewInputs(keys.clone(), tx))?;
+        self.send(Request::ListPreviewInputs(keys.clone(), size, tx))?;
         let inputs = rx.await.map_err(|_| CoreError::Stopped)??;
         self.runtime
             .spawn_blocking(move || {
@@ -1220,7 +1269,9 @@ impl CoreHandle {
                     .into_iter()
                     .zip(keys)
                     .map(|(input, key)| {
-                        input.map(|(bytes, len)| list_payload_preview(&bytes, len, key.compression))
+                        input.map(|(bytes, len)| {
+                            list_payload_preview(&bytes, len, key.compression, size)
+                        })
                     })
                     .collect()
             })
@@ -1488,12 +1539,12 @@ impl TopicPreviews {
     fn get(&self, connection: ConnectionId, message: MessageId) -> Option<(&str, bool)> {
         self.values
             .get(&(connection, message))
-            .map(|(text, can_decode)| (text.as_str(), *can_decode))
+            .map(|(text, has_payload)| (text.as_str(), *has_payload))
     }
 
-    fn insert(&mut self, key: (ConnectionId, MessageId), preview: String, can_decode: bool) {
+    fn insert(&mut self, key: (ConnectionId, MessageId), preview: String, has_payload: bool) {
         if let std::collections::hash_map::Entry::Vacant(entry) = self.values.entry(key) {
-            entry.insert((preview, can_decode));
+            entry.insert((preview, has_payload));
             self.insertion_order.push_back(key);
             if self.insertion_order.len() > Self::CAPACITY
                 && let Some(oldest) = self.insertion_order.pop_front()
@@ -2195,13 +2246,13 @@ impl Worker {
                     .filter(|_| matched)
                     .and_then(|message| {
                         if let Some(payload) = self.hot.hot_payload(message) {
-                            preview_message = eligible_list_message(message, payload.len() as u64);
+                            preview_message = (!payload.is_empty()).then_some(message);
                             let prefix = &payload[..payload.len().min(PREVIEW_PREFIX)];
                             Some(topic_payload_preview(prefix, payload.len() as u64))
-                        } else if let Some((preview, can_decode)) =
+                        } else if let Some((preview, has_payload)) =
                             self.topic_previews.get(id, message)
                         {
-                            preview_message = can_decode.then_some(message);
+                            preview_message = has_payload.then_some(message);
                             Some(preview.to_owned())
                         } else {
                             archived_preview_ids.push(message);
@@ -2231,7 +2282,7 @@ impl Worker {
                 for (index, preview) in archived_preview_rows.into_iter().zip(previews) {
                     if let Some(preview) = preview {
                         let text = topic_payload_preview(&preview.prefix, preview.payload_len);
-                        let message = eligible_list_message(preview.id, preview.payload_len);
+                        let message = (preview.payload_len > 0).then_some(preview.id);
                         self.topic_previews.insert(
                             (id, preview.id),
                             text.clone(),
@@ -2279,7 +2330,7 @@ impl Worker {
         for (index, &id) in ids.iter().enumerate() {
             if let Some(payload) = self.hot.hot_payload(id) {
                 result[index] = Some(topic_payload_preview(
-                    &payload[..payload.len().min(129)],
+                    &payload[..payload.len().min(PREVIEW_PREFIX)],
                     payload.len() as u64,
                 ));
             } else {
@@ -2302,7 +2353,9 @@ impl Worker {
     fn list_preview_inputs(
         &self,
         keys: &[ListPreviewKey],
+        size: ListPreviewSize,
     ) -> Result<Vec<ListPreviewInput>, CoreError> {
+        let prefix_bytes = size.prefix_bytes();
         let mut inputs = vec![None; keys.len()];
         let mut original = Vec::new();
         let mut decode = Vec::new();
@@ -2312,7 +2365,7 @@ impl Worker {
                 let len = bytes.len();
                 let bytes = if raw || len > LIST_PREVIEW_INPUT {
                     // Do not keep a large hot payload alive for a short summary.
-                    Bytes::copy_from_slice(&bytes[..len.min(PREVIEW_PREFIX)])
+                    Bytes::copy_from_slice(&bytes[..len.min(prefix_bytes)])
                 } else {
                     bytes
                 };
@@ -2323,14 +2376,14 @@ impl Worker {
                 decode.push((index, key.message));
             }
         }
-        for (cold, limit) in [(original, PREVIEW_PREFIX), (decode, LIST_PREVIEW_INPUT)] {
+        for (cold, limit) in [(original, prefix_bytes), (decode, LIST_PREVIEW_INPUT)] {
             if cold.is_empty() {
                 continue;
             }
             let ids: Vec<_> = cold.iter().map(|&(_, id)| id).collect();
             let rows = self
                 .archive
-                .preview_inputs(&ids, limit)
+                .preview_inputs_with_prefix(&ids, limit, prefix_bytes)
                 .map_err(|_| CoreError::Storage)?;
             for ((index, _), row) in cold.into_iter().zip(rows) {
                 inputs[index] = row.map(|row| (Bytes::from(row.prefix), row.payload_len));
@@ -3112,9 +3165,9 @@ impl Worker {
                 Request::MessagePreviews(ids, tx) => {
                     let _ = tx.send(self.message_previews(&ids));
                 }
-                Request::ListPreviewInputs(keys, tx) => {
+                Request::ListPreviewInputs(keys, size, tx) => {
                     if !tx.is_closed() {
-                        let _ = tx.send(self.list_preview_inputs(&keys));
+                        let _ = tx.send(self.list_preview_inputs(&keys, size));
                     }
                 }
                 Request::Ingest(id, generation, envelope, tx) => {
