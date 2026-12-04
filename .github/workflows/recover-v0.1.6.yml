@@ -1,0 +1,109 @@
+name: Publish v0.1.6 from existing Actions artifacts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+      commit: ${{ steps.publish.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: e87caf0be84161abde7ff706b8c7cb66cea1ffea
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the existing build and publish v0.1.6
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import tomllib
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          run_id = '47339344191'
+          commit = 'e87caf0be84161abde7ff706b8c7cb66cea1ffea'
+
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/{path}']))
+
+          run = api(f'actions/runs/{run_id}')
+          if (run['head_repository']['full_name'], run['head_sha'], run['head_branch'],
+                  run['path'], run['event'], run['status']) != (
+                  repo, commit, 'master', '.github/workflows/release.yml', 'workflow_dispatch', 'completed'):
+              raise SystemExit('Unexpected source build identity')
+          if tomllib.loads(Path('Cargo.toml').read_text())['workspace']['package']['version'] != '0.1.6':
+              raise SystemExit('This exception only applies to v0.1.6')
+
+          jobs = api(f'actions/runs/{run_id}/jobs?per_page=100&filter=latest')['jobs']
+          validation = {job['name']: job for job in jobs if job['name'].startswith('validate / ')}
+          required = {'validate / validate (ubuntu-24.04)', 'validate / validate (windows-latest)'}
+          waived_name = 'validate / validate (macos-latest)'
+          if set(validation) != required | {waived_name} or any(
+                  validation[name]['conclusion'] != 'success' for name in required):
+              raise SystemExit('Windows and Linux validation must both pass')
+          waived = validation[waived_name]
+          if waived['conclusion'] != 'cancelled' or waived['steps'] or waived['runner_name']:
+              raise SystemExit('The macOS validation job must have been cancelled before running')
+          annotations = api(f'check-runs/{waived["id"]}/annotations')
+          if not any('not acquired by Runner' in item['message'] for item in annotations):
+              raise SystemExit('Missing hosted runner capacity annotation')
+
+          packages = [job for job in jobs if job['name'].startswith('package / ')]
+          if len(packages) != 12 or any(job['conclusion'] != 'success' for job in packages):
+              raise SystemExit('All package jobs must pass')
+          for name in ('package / macos (macos-15, arm64)', 'package / macos (macos-15-intel, x64)'):
+              steps = [step for job in packages if job['name'] == name for step in job['steps']]
+              if not any(step['name'] == 'Build, mount, and smoke-test the DMG'
+                         and step['conclusion'] == 'success' for step in steps):
+                  raise SystemExit(f'Missing DMG package check: {name}')
+          artifacts = api(f'actions/runs/{run_id}/artifacts?per_page=100')['artifacts']
+          if len(artifacts) != 12 or any(item['expired'] or item['workflow_run']['head_sha'] != commit
+                                        for item in artifacts):
+              raise SystemExit('Unexpected artifact inventory or provenance')
+
+          publisher = Path('.github/scripts/publish-release.sh').read_text()
+          notice = '[Desktop validation and package checks](https://github.com/%s/actions/runs/%s) passed for `%s`.'
+          if publisher.count(notice) != 1:
+              raise SystemExit('Unexpected original release notes template')
+          publisher = publisher.replace(notice,
+              '[GitHub Actions build and checks](https://github.com/%s/actions/runs/%s) for `%s`: '
+              'Windows and Linux validation and all package checks passed, including the smoke tests of both '
+              'macOS DMGs. The separate macOS workspace validation did not run because GitHub could not '
+              'allocate an Apple Silicon runner. This exception applies only to v0.1.6.')
+          subprocess.run(['bash', '-s'], input=publisher, text=True, check=True,
+                         env={**os.environ, 'GITHUB_RUN_ID': run_id, 'GITHUB_SHA': commit})
+          PY
+
+  uos-store:
+    needs: publish
+    permissions:
+      contents: read
+    uses: ./.github/workflows/uos-store-dispatch.yml
+    with:
+      release_tag: ${{ needs.publish.outputs.tag }}
+      source_sha: ${{ needs.publish.outputs.commit }}
+      save_draft: true
+      fail_open: true
+    secrets:
+      GITEA_UOS_TOKEN: ${{ secrets.GITEA_UOS_TOKEN }}
