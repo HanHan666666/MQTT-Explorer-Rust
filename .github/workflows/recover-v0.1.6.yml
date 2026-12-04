@@ -93,22 +93,23 @@ jobs:
           publisher = publisher.replace(guard, read_ref + '''
           [[ $tag_commit == "$commit" ]] || fail 'The existing tag does not point to the build commit.'
           draft=$(gh api "repos/$repo/releases/469364591")
-          jq -e --arg tag "$tag" --arg commit "$commit" \
-              '.draft and (.prerelease | not) and .tag_name == $tag and .target_commitish == $commit' \
-              <<< "$draft" >/dev/null || fail 'The expected draft is not editable.'
-          jq '.assets' <<< "$draft" > "$work/existing.json"''').replace(create_ref, read_ref)
+          jq -e --arg tag "$tag" --arg commit "$commit" '.draft and (.prerelease | not) and .tag_name == $tag and .target_commitish == $commit' <<< "$draft" >/dev/null || fail 'The expected draft is not editable.'
+          ''').replace(create_ref, read_ref)
           publisher = publisher.replace(create_release, '''
           mkdir -p "$RUNNER_TEMP/verified-v0.1.6/assets"
           cp "$work/notes.md" "$RUNNER_TEMP/verified-v0.1.6/release-notes.md"
           cp "${assets[@]}" "$RUNNER_TEMP/verified-v0.1.6/assets/"
+          jq '.assets' <<< "$draft" > "$work/existing.json"
           for file in "${assets[@]}"; do
               filename=${file##*/}
               if jq -e --arg filename "$filename" 'any(.[]; .name == $filename)' "$work/existing.json" >/dev/null; then
                   verify_uploaded "$work/existing.json" "$file"
                   continue
               fi
-              gh api --method POST "https://uploads.github.com/repos/$repo/releases/469364591/assets?name=$filename" \\
-                  -H 'Content-Type: application/octet-stream' --input "$file" --silent
+              curl --fail-with-body --silent --show-error --output "$work/upload-response.json" \\
+                  -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \\
+                  --data-binary "@$file" "https://uploads.github.com/repos/$repo/releases/469364591/assets?name=$filename" \\
+                  || { cat "$work/upload-response.json" >&2; fail "Upload failed: $filename"; }
           done''')
           publisher = publisher.replace(finalize, 'cat "$work/notes.md" >> "$GITHUB_STEP_SUMMARY"')
           notice = '[Desktop validation and package checks](https://github.com/%s/actions/runs/%s) passed for `%s`.'
