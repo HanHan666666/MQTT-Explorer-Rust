@@ -4,6 +4,7 @@ use std::{collections::VecDeque, rc::Rc, time::Duration};
 
 use app_core::{
     Compression, Content, CoreHandle, Format, ValueFallback, ValuePreview, ValueSource,
+    config::ValueViewMode,
 };
 use domain::{ConnectionId, MessageId, MessageMeta, TopicId};
 use gpui_kit::{
@@ -236,11 +237,31 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.value_comparison.enabled == enabled {
+        let Some(settings) = &mut self.settings else {
             return;
+        };
+        let mode = if enabled {
+            ValueViewMode::Diff
+        } else {
+            ValueViewMode::Preview
+        };
+        if settings.value_view_mode != mode {
+            settings.value_view_mode = mode;
+            self.persist_preferences(cx);
         }
-        self.value_comparison.enabled = enabled;
-        self.reload_message_value(window, cx);
+        if self.sync_value_view_mode() {
+            self.reload_message_value(window, cx);
+        }
+    }
+
+    pub(super) fn sync_value_view_mode(&mut self) -> bool {
+        let enabled = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.value_view_mode)
+            .unwrap_or_default()
+            == ValueViewMode::Diff;
+        std::mem::replace(&mut self.value_comparison.enabled, enabled) != enabled
     }
 
     pub(super) fn load_message_value(

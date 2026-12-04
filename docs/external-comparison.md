@@ -1,6 +1,6 @@
 # External Comparison
 
-Use the external-open button (`↗`) next to the Value format menu. In single-value mode it uses the operating system's file association. In diff mode (`<>`) it compares the same two messages as the Value panel, older on the left and newer on the right. That also works when the pair is too large for the in-app preview. It requires two available messages; an expired payload cannot be recreated.
+Use the external-open button (`↗`) next to the Value format menu. In single-value mode, or when there is no message pair to compare, it uses the operating system's file association to open the displayed message. In diff mode (`<>`) with two messages, it compares the same pair as the Value panel, older on the left and newer on the right. That also works when the pair is too large for the in-app preview. An expired payload cannot be recreated.
 
 The first comparison opens a menu of detected tools. After a launch, `↗` reuses the selected tool and the adjacent chevron lets you change it. If a supported tool is not detected, use **Choose executable…** to select its launcher (`.exe` on Windows, executable CLI or script on Unix). **Export both files…** works without an installed tool and writes the pair to a new subdirectory of your chosen folder.
 

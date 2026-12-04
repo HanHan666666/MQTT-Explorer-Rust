@@ -153,6 +153,14 @@ pub struct ExternalDiffPreference {
     pub executable: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueViewMode {
+    #[default]
+    Diff,
+    Preview,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub hot_bytes: u64,
@@ -177,6 +185,8 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_diff: Option<ExternalDiffPreference>,
     #[serde(default)]
+    pub value_view_mode: ValueViewMode,
+    #[serde(default)]
     pub agent_enabled: bool,
     #[serde(default)]
     pub agent_permission: agent_api::Permission,
@@ -197,6 +207,7 @@ impl Default for AppSettings {
             time_format: TimeFormat::default(),
             saved_charts: Vec::new(),
             external_diff: None,
+            value_view_mode: ValueViewMode::default(),
             agent_enabled: false,
             agent_permission: agent_api::Permission::default(),
         }
@@ -229,6 +240,7 @@ impl AppSettings {
             time_format,
             saved_charts,
             external_diff,
+            value_view_mode,
             agent_enabled,
             agent_permission
         );
@@ -1002,14 +1014,55 @@ mod tests {
             .connection
             .execute("INSERT INTO settings(id,json) VALUES (1,?1)", [legacy])
             .unwrap();
+        let saved = store.settings().unwrap();
+        assert_eq!(saved.value_view_mode, ValueViewMode::Diff);
         assert_eq!(
-            store.settings().unwrap(),
+            saved,
             AppSettings {
                 theme: ThemeMode::Dark,
                 time_format: TimeFormat::System,
                 ..Default::default()
             }
         );
+    }
+    #[test]
+    fn value_view_mode_survives_reopen_and_merges_with_other_edits() {
+        let path =
+            std::env::temp_dir().join(format!("mqtt-value-view-{}.db", uuid::Uuid::new_v4()));
+        let mut store = ConfigStore::open(&path).unwrap();
+        let base = store.settings().unwrap();
+        let edited = AppSettings {
+            value_view_mode: ValueViewMode::Preview,
+            ..base.clone()
+        };
+        let current = AppSettings {
+            show_activity: false,
+            ..base.clone()
+        };
+        let merged = current.merge_preferences(&base, &edited).unwrap();
+        store.set_settings(&merged).unwrap();
+        drop(store);
+        {
+            let mut reopened = ConfigStore::open(&path).unwrap();
+            let saved = reopened.settings().unwrap();
+            assert_eq!(saved.value_view_mode, ValueViewMode::Preview);
+            assert!(!saved.show_activity);
+            reopened
+                .set_settings(&AppSettings {
+                    value_view_mode: ValueViewMode::Diff,
+                    ..saved
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            ConfigStore::open(&path)
+                .unwrap()
+                .settings()
+                .unwrap()
+                .value_view_mode,
+            ValueViewMode::Diff
+        );
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn saved_time_format_names_remain_compatible() {

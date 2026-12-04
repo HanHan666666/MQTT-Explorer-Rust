@@ -858,8 +858,11 @@ impl Explorer {
             .sync(&snapshot.topics, SystemTime::now(), Instant::now());
         self.snapshot = Some(snapshot);
         self.finish_tree_jump(window, cx);
+        let value_mode_changed = self.sync_value_view_mode();
         if let Some(id) = newest {
             self.show_message(id, window, cx);
+        } else if value_mode_changed {
+            self.reload_message_value(window, cx);
         }
         self.sync_scalar_chart(cx);
         // Opening on every disconnected snapshot would prevent offline

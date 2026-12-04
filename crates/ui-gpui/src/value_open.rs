@@ -67,6 +67,21 @@ impl ExternalDiff {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenTarget {
+    Value,
+    Compare([MessageId; 2]),
+}
+
+impl OpenTarget {
+    fn for_displayed(compare: bool, pair: Option<[MessageId; 2]>) -> Self {
+        match (compare, pair) {
+            (true, Some(pair)) => Self::Compare(pair),
+            _ => Self::Value,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DiffSelection {
     messages: [MessageId; 2],
@@ -106,7 +121,7 @@ impl Explorer {
                 .w(ui_px(36., cx))
                 .h(ui_px(36., cx))
         };
-        if !self.value_comparison.enabled {
+        let OpenTarget::Compare(messages) = self.external_open_target() else {
             return button(
                 "value-open-external",
                 IconName::ExternalLink,
@@ -119,19 +134,25 @@ impl Explorer {
                 }),
             )
             .into_any_element();
-        }
-        let (Some(selection), Some(service)) = (
-            self.external_diff_selection(),
-            cx.try_global::<ExternalDiff>(),
-        ) else {
-            let label = if self.value_comparison.displayed_pair.is_none() {
-                "Select a topic with two messages to compare"
-            } else {
-                "Looking for comparison tools…"
-            };
-            return button("value-open-external", IconName::ExternalLink, label)
-                .disabled(true)
-                .into_any_element();
+        };
+        let Some(service) = cx.try_global::<ExternalDiff>() else {
+            return button(
+                "value-open-external",
+                IconName::ExternalLink,
+                "Looking for comparison tools…",
+            )
+            .disabled(true)
+            .into_any_element();
+        };
+        let selection = DiffSelection {
+            messages,
+            compression: self.value_comparison.displayed_compression,
+            connection: self.selected_connection,
+            topic: self.selection.topic_revision(),
+            history: self
+                .selection
+                .paused()
+                .then_some(self.value_comparison.displayed),
         };
         let tools = service.tools.clone();
         let saved = self
@@ -244,20 +265,11 @@ impl Explorer {
         }
     }
 
-    fn external_diff_selection(&self) -> Option<DiffSelection> {
-        if !self.value_comparison.enabled {
-            return None;
-        }
-        Some(DiffSelection {
-            messages: self.value_comparison.displayed_pair?,
-            compression: self.value_comparison.displayed_compression,
-            connection: self.selected_connection,
-            topic: self.selection.topic_revision(),
-            history: self
-                .selection
-                .paused()
-                .then_some(self.value_comparison.displayed),
-        })
+    fn external_open_target(&self) -> OpenTarget {
+        OpenTarget::for_displayed(
+            self.value_comparison.enabled,
+            self.value_comparison.displayed_pair,
+        )
     }
 
     fn external_diff(
@@ -380,7 +392,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         if self.opening_value
-            || self.value_comparison.enabled
+            || self.external_open_target() != OpenTarget::Value
             || self.value_comparison.displayed != Some(message)
         {
             return;
@@ -437,5 +449,25 @@ async fn diff_payload(core: &CoreHandle, id: MessageId, side: &str) -> Result<By
             Err(format!("The {side} message is no longer available"))
         }
         Err(error) => Err(format!("Could not read the {side} message: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_one_value_unless_diff_mode_has_a_pair() {
+        let pair = [MessageId::new(), MessageId::new()];
+        assert_eq!(OpenTarget::for_displayed(true, None), OpenTarget::Value);
+        assert_eq!(OpenTarget::for_displayed(false, None), OpenTarget::Value);
+        assert_eq!(
+            OpenTarget::for_displayed(false, Some(pair)),
+            OpenTarget::Value
+        );
+        assert_eq!(
+            OpenTarget::for_displayed(true, Some(pair)),
+            OpenTarget::Compare(pair)
+        );
     }
 }
