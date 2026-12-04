@@ -20,6 +20,11 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+git show "${commit}:CHANGELOG.md" | awk -v heading="## $tag" '
+    /^## / { selected = ($0 == heading); matches += selected; next }
+    selected { print; if ($0 ~ /[^[:space:]]/) has_content = 1 }
+    END { if (matches != 1 || !has_content) exit 1 }
+' > "$work/changes.md" || fail "Expected exactly one nonempty changelog section for $tag."
 out=$work/assets
 mkdir "$out"
 gh api "repos/$repo/actions/runs/$release_run/artifacts?per_page=100" > "$work/artifacts.json"
@@ -83,7 +88,12 @@ MQTT Explorer Rust is an independent native desktop client for MQTT 3.1.1 and 5.
 
 MQTT Explorer Rust uses its own data directory and credential namespace. On first startup it can import saved connections from the classic Electron MQTT Explorer; it does not import message history or global preferences. The connection list includes the public `test.mosquitto.org` example without connecting automatically.
 
-### Downloads
+## What's changed
+EOF
+cat "$work/changes.md" >> "$work/notes.md"
+cat >> "$work/notes.md" <<'EOF'
+
+## Downloads
 
 | Target | Choose |
 | --- | --- |

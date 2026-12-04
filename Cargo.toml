@@ -4,7 +4,7 @@ members = ["apps/desktop", "apps/cli", "crates/agent-api", "crates/ui-gpui", "cr
 default-members = ["crates/app-core"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.98.1"
 license = "CC-BY-ND-4.0"

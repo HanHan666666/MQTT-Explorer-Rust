@@ -51,7 +51,7 @@ These packages are for evaluation only and are not collected by the release or U
 
 ## Publishing a tested build
 
-Review the notices, then make sure `master` contains the intended release commit and a new workspace version in `Cargo.toml`. Dispatch **Publish tested desktop release** from GitHub Actions on `master`, or run:
+Review the notices, then make sure `master` contains the intended release commit, a new workspace version in `Cargo.toml`, and a matching `## vMAJOR.MINOR.PATCH` section in [CHANGELOG.md](../CHANGELOG.md). The publisher includes that section in the GitHub release notes. Dispatch **Publish tested desktop release** from GitHub Actions on `master`, or run:
 
 ```sh
 gh workflow run release.yml --ref master
