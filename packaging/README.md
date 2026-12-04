@@ -35,6 +35,20 @@ On Debian 9 or 10, use the `.tar.gz` executable rather than the `.deb` or standa
 
 For AppImage, install the host's `libfuse3` shared library (on Debian 12: `libfuse3-3`) and the regular application runtime libraries. Give the file execute permission with `chmod +x FILE.AppImage`. Normal mounting also needs the system `fusermount3` helper and access to `/dev/fuse`; `./FILE.AppImage --appimage-extract-and-run` does not need the mount device or helper. See [AppImage runtime build and notices](linux/appimage/README.md).
 
+### Experimental LoongArch ABI 1.0 (UOS V20)
+
+The [upstream Rust LoongArch GNU target](https://doc.rust-lang.org/rustc/platform-support/loongarch-linux.html) starts at glibc 2.36. UOS V20 systems using the older ABI require a separate build against glibc 2.28. The two builds use different loaders and Debian architecture names: `/lib64/ld.so.1` with `loongarch64` for ABI 1.0, and `/lib64/ld-linux-loongarch-lp64d.so.1` with `loong64` for the upstream ABI. Do not relabel one as the other.
+
+In a disposable Debian Forky x86-64 builder, install the workspace Cargo 1.98.1 and `build-essential bison ca-certificates cmake curl jq meson ninja-build pkgconf python3 xz-utils`. Run from the source root with an existing `dist` directory:
+
+```sh
+bash packaging/linux/loong64/build-abi1.sh dist/loongarch64-abi1
+```
+
+The recipe keeps the locked crate graph and uses a pinned Loongnix Rust compiler and standard library for ABI 1.0. It checks the loader, object ABI and imported glibc symbols for both executables before building the `*_loongarch64.deb` and `*-linux-loongarch64.tar.gz`. `LOONGARCH_SOURCE_CACHE` can point to a local directory of exact upstream archives; checksums are verified with or without it. Cargo uses its own dependency cache. Set `THIRD_PARTY_NOTICES` to the generated notices file when available.
+
+These packages are for evaluation only and are not collected by the release or UOS handoff workflows. Verify dependency resolution and launch of the installed DEB on a UOS V20 LoongArch system before adding it to the store pipeline. The Linyaps package retains its new-world base and does not target UOS V20's ABI 1.0.
+
 ## Publishing a tested build
 
 Review the notices, then make sure `master` contains the intended release commit and a new workspace version in `Cargo.toml`. Dispatch **Publish tested desktop release** from GitHub Actions on `master`, or run:

@@ -5,12 +5,16 @@ sysroot=$1
 target=loongarch64-unknown-linux-gnu
 build=$(gcc -dumpmachine)
 jobs=${CARGO_BUILD_JOBS:-4}
-xorg=https://www.x.org/releases/individual
+xorg=https://xorg.freedesktop.org/archive/individual
 
 fetch() {
     local url=$1 digest=$2 archive
     archive=${url##*/}
-    curl -fLsS --retry 3 --retry-all-errors -o "$archive" "$url"
+    if [[ -n ${LOONGARCH_SOURCE_CACHE:-} && -f $LOONGARCH_SOURCE_CACHE/$archive ]]; then
+        cp -- "$LOONGARCH_SOURCE_CACHE/$archive" "$archive"
+    else
+        curl -fLsS --retry 3 --retry-all-errors -o "$archive" "$url"
+    fi
     printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
     tar -xJf "$archive"
 }

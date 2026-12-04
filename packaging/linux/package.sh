@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -lt 4 || $# -gt 5 ]]; then
-    echo 'Usage: package.sh {tar|deb|rpm|appimage} STAGE VERSION OUTPUT_DIRECTORY [x86_64|aarch64|loong64]' >&2
+    echo 'Usage: package.sh {tar|deb|rpm|appimage} STAGE VERSION OUTPUT_DIRECTORY [x86_64|aarch64|loong64|loongarch64]' >&2
     exit 2
 fi
 
@@ -24,6 +24,12 @@ fi
 
 source "$linux_dir/architecture.sh"
 linux_validate_elf "$executable" gnu "$arch"
+if [[ $arch == loongarch64 ]]; then
+    cli=$stage/usr/bin/mqtt-explorer-cli
+    linux_validate_elf "$cli" gnu "$arch"
+    linux_check_glibc_max "$executable" 2.28
+    linux_check_glibc_max "$cli" 2.28
+fi
 sh "$linux_dir/verify-icon.sh" "$stage/usr/share"
 tar_arch=$(linux_tar_arch "$arch")
 stem=$app-$version-linux-$tar_arch
@@ -35,7 +41,7 @@ case "$format" in
         filename=${app}_${version}_$deb_arch.deb
         ;;
     rpm|appimage)
-        if [[ $arch == loong64 ]]; then
+        if [[ $arch == loong64 || $arch == loongarch64 ]]; then
             echo "Unsupported $format architecture: $arch" >&2
             exit 2
         fi
@@ -69,7 +75,13 @@ case "$format" in
             echo "Could not determine glibc requirement for $executable" >&2
             exit 1
         fi
-        if dpkg --compare-versions "$glibc_min" lt 2.36; then glibc_min=2.36; fi
+        gcc_runtime=libgcc-s1
+        if [[ $arch == loongarch64 ]]; then
+            glibc_min=2.28
+            gcc_runtime='libgcc1 | libgcc-s1'
+        elif dpkg --compare-versions "$glibc_min" lt 2.36; then
+            glibc_min=2.36
+        fi
         cat > "$work/deb/DEBIAN/control" <<EOF
 Package: $app
 Version: $version
@@ -78,7 +90,7 @@ Section: net
 Priority: optional
 Maintainer: MQTT Explorer Rust contributors
 Homepage: https://github.com/HanHan666666/MQTT-Explorer-Rust
-Depends: libc6 (>= $glibc_min), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libvulkan1, libwayland-client0, libdbus-1-3, ca-certificates
+Depends: libc6 (>= $glibc_min), $gcc_runtime, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libvulkan1, libwayland-client0, libdbus-1-3, ca-certificates
 Recommends: fonts-dejavu-core, xdg-desktop-portal
 Description: Native desktop MQTT client
  Browse MQTT topics, inspect payloads and read local message history.

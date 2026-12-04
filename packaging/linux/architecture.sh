@@ -2,7 +2,7 @@ linux_deb_arch() {
     case "$1" in
         x86_64) echo amd64 ;;
         aarch64) echo arm64 ;;
-        loong64) echo loong64 ;;
+        loong64|loongarch64) echo "$1" ;;
         *) echo "Unsupported Linux architecture: $1" >&2; return 2 ;;
     esac
 }
@@ -12,11 +12,12 @@ linux_tar_arch() {
 }
 
 linux_validate_elf() {
-    local executable=$1 libc=$2 arch=$3 interpreter expected_machine elf_headers class machine
+    local executable=$1 libc=$2 arch=$3 interpreter expected_machine elf_headers class machine flags expected_flags=''
     case "$libc:$arch" in
         gnu:x86_64) interpreter=/lib64/ld-linux-x86-64.so.2; expected_machine='Advanced Micro Devices X86-64' ;;
         gnu:aarch64) interpreter=/lib/ld-linux-aarch64.so.1; expected_machine=AArch64 ;;
-        gnu:loong64) interpreter=/lib64/ld-linux-loongarch-lp64d.so.1; expected_machine=LoongArch ;;
+        gnu:loong64) interpreter=/lib64/ld-linux-loongarch-lp64d.so.1; expected_machine=LoongArch; expected_flags=0x43 ;;
+        gnu:loongarch64) interpreter=/lib64/ld.so.1; expected_machine=LoongArch; expected_flags=0x3 ;;
         musl:x86_64) interpreter=/lib/ld-musl-x86_64.so.1; expected_machine='Advanced Micro Devices X86-64' ;;
         *) echo "Unsupported Linux libc/architecture: $libc/$arch" >&2; return 2 ;;
     esac
@@ -33,6 +34,13 @@ linux_validate_elf() {
     if [[ $elf_headers != *"[Requesting program interpreter: $interpreter]"* ]]; then
         echo "Expected interpreter $interpreter: $executable" >&2
         return 1
+    fi
+    if [[ -n $expected_flags ]]; then
+        flags=$(awk '/^[[:blank:]]*Flags:/ {sub(/,$/, "", $2); print $2}' <<< "$elf_headers")
+        if [[ $flags != "$expected_flags" ]]; then
+            echo "Expected LoongArch ELF flags $expected_flags, got $flags: $executable" >&2
+            return 1
+        fi
     fi
 }
 
