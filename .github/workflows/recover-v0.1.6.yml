@@ -83,6 +83,19 @@ jobs:
               raise SystemExit('Unexpected artifact inventory or provenance')
 
           publisher = Path('.github/scripts/publish-release.sh').read_text()
+          guard = '''if git show-ref --quiet --verify "refs/tags/$tag" || gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
+              fail "$tag already exists; refusing to overwrite a tag or release."
+          fi'''
+          create_ref = '''tag_commit=$(gh api --method POST "repos/$repo/git/refs" \\
+              -f "ref=refs/tags/$tag" -f "sha=$commit" --jq .object.sha)'''
+          if publisher.count(guard) != 1 or publisher.count(create_ref) != 1:
+              raise SystemExit('Unexpected original tag handling')
+          read_ref = '''tag_commit=$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)'''
+          publisher = publisher.replace(guard, read_ref + '''
+          [[ $tag_commit == "$commit" ]] || fail 'The existing tag does not point to the build commit.'
+          if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
+              fail "$tag already has a release; refusing to overwrite it."
+          fi''').replace(create_ref, read_ref).replace('--draft --target', '--draft --verify-tag --target')
           notice = '[Desktop validation and package checks](https://github.com/%s/actions/runs/%s) passed for `%s`.'
           if publisher.count(notice) != 1:
               raise SystemExit('Unexpected original release notes template')
