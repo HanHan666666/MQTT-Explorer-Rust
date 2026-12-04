@@ -278,7 +278,7 @@ jobs:
           compression-level: 0
 
   linux-linyaps:
-    needs: [notices, linux-glibc]
+    needs: [linux-glibc, linux-loong64]
     strategy:
       fail-fast: false
       matrix:
@@ -288,6 +288,7 @@ jobs:
           - arch: arm64
             source_arch: aarch64
           - arch: loong64
+            source_arch: loong64
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -297,31 +298,22 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        if: matrix.arch != 'loong64'
         with:
           name: packages-linux-${{ matrix.source_arch }}-glibc
           path: dist/input
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        if: matrix.arch == 'loong64'
-        with:
-          name: license-notices
-          path: dist/notices
-      - name: Stage the native or Deepin-targeted payload
+      - name: Stage the tested native payload
         run: |
           version=$(bash packaging/version.sh)
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
-          mkdir -p dist/uab
-          if [[ $PACKAGE_ARCH == loong64 ]]; then
-            docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" \
-              debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05 \
-              bash /source/packaging/linux/build-loong64.sh /output/mqtt-explorer-rust-deepin deepin
-            THIRD_PARTY_NOTICES=dist/notices/THIRD-PARTY-NOTICES \
-              bash packaging/linux/stage.sh dist/mqtt-explorer-rust-deepin dist/linux-stage gnu loong64
-          else
-            mkdir dist/linux-stage
-            tar -xzf "dist/input/mqtt-explorer-rust-$version-linux-$PACKAGE_ARCH.tar.gz" \
-              -C dist/linux-stage --strip-components=1
-          fi
+          mkdir -p dist/uab dist/linux-stage
+          tar -xzf "dist/input/mqtt-explorer-rust-$version-linux-$PACKAGE_ARCH.tar.gz" \
+            -C dist/linux-stage --strip-components=1
+      - name: Test the LoongArch UAB payload against Deepin's libraries
+        if: matrix.arch == 'loong64'
+        run: |
+          docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist/linux-stage:/stage:ro" \
+            debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05 \
+            bash /source/packaging/linux/linyaps/verify-loong64-runtime.sh /stage "$PACKAGE_VERSION"
       - name: Export and verify the installable UAB
         run: |
           docker run --rm --init --privileged --tmpfs /work:exec,mode=0700,size=6g \

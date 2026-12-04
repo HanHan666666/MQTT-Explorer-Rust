@@ -26,10 +26,12 @@ case $arch in
 esac
 linux_validate_elf "$executable" gnu "$elf_arch"
 sh "$recipe_dir/../verify-icon.sh" "$stage/usr/share"
-glibc_min=$(linux_glibc_requirement "$executable")
-[[ $glibc_min =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die 'could not determine ELF glibc requirement'
-[[ $(printf '%s\n' 2.38 "$glibc_min" | sort -V | tail -n 1) == 2.38 ]] ||
-  die "the staged ELF needs glibc $glibc_min but org.deepin.base/25.2.2 provides 2.38"
+glibc_max=2.38
+if [[ $arch == loong64 ]]; then glibc_max=2.36; fi
+linux_check_glibc_max "$executable" "$glibc_max"
+cli=$stage/usr/bin/mqtt-explorer-cli
+linux_validate_elf "$cli" gnu "$elf_arch"
+linux_check_glibc_max "$cli" "$glibc_max"
 
 for tool in ll-builder objcopy jq dump.erofs; do
   command -v "$tool" >/dev/null || die "required tool not found: $tool"
