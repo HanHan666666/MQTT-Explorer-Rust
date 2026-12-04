@@ -1,4 +1,4 @@
-name: Publish v0.1.6 from existing Actions artifacts
+name: Stage v0.1.6 from existing Actions artifacts
 
 on:
   workflow_dispatch:
@@ -19,17 +19,13 @@ jobs:
       actions: read
       checks: read
       contents: write
-    outputs:
-      tag: ${{ steps.publish.outputs.tag }}
-      commit: ${{ steps.publish.outputs.commit }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: e87caf0be84161abde7ff706b8c7cb66cea1ffea
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify the existing build and publish v0.1.6
-        id: publish
+      - name: Verify the existing build and stage the release attachments
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -88,14 +84,33 @@ jobs:
           fi'''
           create_ref = '''tag_commit=$(gh api --method POST "repos/$repo/git/refs" \\
               -f "ref=refs/tags/$tag" -f "sha=$commit" --jq .object.sha)'''
-          if publisher.count(guard) != 1 or publisher.count(create_ref) != 1:
-              raise SystemExit('Unexpected original tag handling')
+          create_release = '''gh release create "$tag" -R "$repo" --draft --target "$commit" \\
+              --title "MQTT Explorer Rust $tag" --notes-file "$work/notes.md" "${assets[@]}"'''
+          finalize = 'gh release edit "$tag" -R "$repo" --draft=false --latest'
+          if any(publisher.count(text) != 1 for text in (guard, create_ref, create_release, finalize)):
+              raise SystemExit('Unexpected original release script')
           read_ref = '''tag_commit=$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)'''
           publisher = publisher.replace(guard, read_ref + '''
           [[ $tag_commit == "$commit" ]] || fail 'The existing tag does not point to the build commit.'
-          if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
-              fail "$tag already has a release; refusing to overwrite it."
-          fi''').replace(create_ref, read_ref).replace('--draft --target', '--draft --verify-tag --target')
+          draft=$(gh api "repos/$repo/releases/469364591")
+          jq -e --arg tag "$tag" --arg commit "$commit" \
+              '.draft and (.prerelease | not) and .tag_name == $tag and .target_commitish == $commit' \
+              <<< "$draft" >/dev/null || fail 'The expected draft is not editable.'
+          jq '.assets' <<< "$draft" > "$work/existing.json"''').replace(create_ref, read_ref)
+          publisher = publisher.replace(create_release, '''
+          mkdir -p "$RUNNER_TEMP/verified-v0.1.6/assets"
+          cp "$work/notes.md" "$RUNNER_TEMP/verified-v0.1.6/release-notes.md"
+          cp "${assets[@]}" "$RUNNER_TEMP/verified-v0.1.6/assets/"
+          for file in "${assets[@]}"; do
+              filename=${file##*/}
+              if jq -e --arg filename "$filename" 'any(.[]; .name == $filename)' "$work/existing.json" >/dev/null; then
+                  verify_uploaded "$work/existing.json" "$file"
+                  continue
+              fi
+              gh api --method POST "https://uploads.github.com/repos/$repo/releases/469364591/assets?name=$filename" \\
+                  -H 'Content-Type: application/octet-stream' --input "$file" --silent
+          done''')
+          publisher = publisher.replace(finalize, 'cat "$work/notes.md" >> "$GITHUB_STEP_SUMMARY"')
           notice = '[Desktop validation and package checks](https://github.com/%s/actions/runs/%s) passed for `%s`.'
           if publisher.count(notice) != 1:
               raise SystemExit('Unexpected original release notes template')
@@ -107,16 +122,12 @@ jobs:
           subprocess.run(['bash', '-s'], input=publisher, text=True, check=True,
                          env={**os.environ, 'GITHUB_RUN_ID': run_id, 'GITHUB_SHA': commit})
           PY
-
-  uos-store:
-    needs: publish
-    permissions:
-      contents: read
-    uses: ./.github/workflows/uos-store-dispatch.yml
-    with:
-      release_tag: ${{ needs.publish.outputs.tag }}
-      source_sha: ${{ needs.publish.outputs.commit }}
-      save_draft: true
-      fail_open: true
-    secrets:
-      GITEA_UOS_TOKEN: ${{ secrets.GITEA_UOS_TOKEN }}
+      - name: Retain verified files for recovery
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: verified-v0.1.6
+          path: ${{ runner.temp }}/verified-v0.1.6/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 3
