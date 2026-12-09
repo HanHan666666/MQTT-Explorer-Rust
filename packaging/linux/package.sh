@@ -68,10 +68,9 @@ case "$format" in
         tar --owner=0 --group=0 --numeric-owner -czf "$work/$filename" -C "$work" "$stem"
         ;;
     deb)
+        runtime=$(linux_deb_runtime "$arch" "$executable" "$stage/usr/bin/mqtt-explorer-cli")
         mkdir -p "$work/deb/DEBIAN"
         cp -a -- "$stage/usr" "$work/deb/"
-        linux_check_deb_runtime "$arch" "$executable" "$stage/usr/bin/mqtt-explorer-cli"
-        runtime=$(linux_deb_runtime "$arch")
         cat > "$work/deb/DEBIAN/control" <<EOF
 Package: $app
 Version: $version

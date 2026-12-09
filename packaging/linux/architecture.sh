@@ -64,7 +64,7 @@ linux_glibc_requirement() {
     printf '%s\n' "$requirements" | LC_ALL=C sort -V | tail -n 1
 }
 
-linux_check_glibc_max() {
+linux_checked_glibc_requirement() {
     local executable=$1 max=$2 required dynamic
     if ! required=$(linux_glibc_requirement "$executable") ||
         [[ ! $required =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ || ! $max =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
@@ -80,29 +80,26 @@ linux_check_glibc_max() {
         echo "$executable uses DT_RELR, outside the native Linux release ABI" >&2
         return 1
     fi
-    printf '%s requires glibc %s (baseline %s)\n' "$executable" "$required" "$max"
+    printf '%s\n' "$required"
 }
 
-linux_deb_glibc_baseline() {
-    case "$1" in
-        x86_64|aarch64|loongarch64) echo 2.28 ;;
-        loong64) echo 2.36 ;;
-        *) echo "Unsupported DEB runtime architecture: $1" >&2; return 2 ;;
-    esac
+linux_check_glibc_max() {
+    local required
+    required=$(linux_checked_glibc_requirement "$1" "$2") || return
+    printf '%s requires glibc %s (baseline %s)\n' "$1" "$required" "$2"
 }
 
 linux_deb_runtime() {
-    local baseline gcc_runtime='libgcc1 | libgcc-s1'
-    baseline=$(linux_deb_glibc_baseline "$1") || return
-    if [[ $1 == loong64 ]]; then gcc_runtime=libgcc-s1; fi
-    printf 'libc6 (>= %s), %s\n' "$baseline" "$gcc_runtime"
-}
-
-linux_check_deb_runtime() {
-    local arch=$1 executable=$2 cli=$3 baseline
-    baseline=$(linux_deb_glibc_baseline "$arch") || return
-    linux_validate_elf "$executable" gnu "$arch" &&
-        linux_validate_elf "$cli" gnu "$arch" &&
-        linux_check_glibc_max "$executable" "$baseline" &&
-        linux_check_glibc_max "$cli" "$baseline"
+    local arch=$1 executable=$2 cli=$3 max gcc_runtime gui_required cli_required required
+    case "$arch" in
+        x86_64|aarch64|loongarch64) max=2.28; gcc_runtime='libgcc1 | libgcc-s1' ;;
+        loong64) max=2.36; gcc_runtime=libgcc-s1 ;;
+        *) echo "Unsupported DEB runtime architecture: $arch" >&2; return 2 ;;
+    esac
+    linux_validate_elf "$executable" gnu "$arch" || return
+    linux_validate_elf "$cli" gnu "$arch" || return
+    gui_required=$(linux_checked_glibc_requirement "$executable" "$max") || return
+    cli_required=$(linux_checked_glibc_requirement "$cli" "$max") || return
+    required=$(printf '%s\n' "$gui_required" "$cli_required" | LC_ALL=C sort -V | tail -n 1)
+    printf 'libc6 (>= %s), %s\n' "$required" "$gcc_runtime"
 }

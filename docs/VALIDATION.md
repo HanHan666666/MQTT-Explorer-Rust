@@ -20,6 +20,8 @@ MQTT Explorer Rust 0.1.2 passed the Windows workspace checks and launched with a
 
 See [native Linux executable compatibility](../packaging/README.md#native-linux-executable-compatibility) for the release checks, which also run natively on ARM64.
 
+After switching the DEB metadata to the highest imported glibc version across both executables, the same v0.1.6 binaries produced store DEBs declaring 2.16 on x86-64, 2.17 on ARM64, and 2.36 on new-world LoongArch64. The resulting x86-64 store DEB was reinstalled in fresh Debian 10 and Deepin 20.9 containers and rendered a window before normal exit with the Wayland setups above.
+
 ## Application and core evidence
 
 - Windows Agent Integration tests cover authenticated IPC, rejection of unexpected traffic, default-off and read-only modes, redacted profile metadata, refusal without a broker connection, stale approval, unified hot/archived cursor paging across flush, Gzip decoding with byte-exact offline recovery, and CLI/MCP stdout pipes. An isolated native startup/shutdown smoke also passed. The automated approval test drives the desktop service's UI event channel, not pointer input; native approval and release packages on macOS and Linux require separate verification.

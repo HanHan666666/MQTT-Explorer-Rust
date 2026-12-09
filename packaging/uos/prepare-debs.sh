@@ -35,19 +35,18 @@ for arch in amd64 arm64 loong64; do
         printf 'Unexpected native DEB metadata: %s\n' "$name" >&2
         exit 1
     fi
-    runtime=$(linux_deb_runtime "$elf_arch")
+    input=$work/input-$arch
+    dpkg-deb -x "$original" "$input"
+    runtime=$(linux_deb_runtime "$elf_arch" "$input/usr/bin/$app" "$input/usr/bin/mqtt-explorer-cli")
     depends=$(dpkg-deb -f "$original" Depends)
     if [[ $depends != "$runtime, "* ]]; then
         printf 'Unexpected DEB runtime dependencies in %s: %s\nExpected: %s\n' "$name" "$depends" "$runtime" >&2
         exit 1
     fi
 
-    input=$work/input-$arch
     root=$work/deb-$arch
     prefix=/opt/apps/$store_id
     payload=$root$prefix
-    dpkg-deb -x "$original" "$input"
-    linux_check_deb_runtime "$elf_arch" "$input/usr/bin/$app" "$input/usr/bin/mqtt-explorer-cli"
     mkdir -p "$root/DEBIAN" "$payload/entries/applications"
     dpkg-deb -f "$original" | sed -e "s|^Package: $app$|Package: $store_id|" \
         -e "s|^Version: $version$|Version: $store_version|" > "$root/DEBIAN/control"

@@ -22,12 +22,21 @@ linux_check_glibc_max native "$required"
 expect_rejection linux_check_glibc_max native 2.1
 expect_rejection linux_check_glibc_max main.c 2.17
 
-[[ $(linux_deb_runtime x86_64) == 'libc6 (>= 2.28), libgcc1 | libgcc-s1' ]]
-[[ $(linux_deb_runtime aarch64) == 'libc6 (>= 2.28), libgcc1 | libgcc-s1' ]]
-[[ $(linux_deb_runtime loongarch64) == 'libc6 (>= 2.28), libgcc1 | libgcc-s1' ]]
-[[ $(linux_deb_runtime loong64) == 'libc6 (>= 2.36), libgcc-s1' ]]
-expect_rejection linux_deb_runtime unknown
-expect_rejection linux_check_deb_runtime "$(uname -m)" native main.c
+printf '%s\n' 'int imported(void) { return 0; }' > imported.c
+printf '%s\n' 'int imported(void);' 'int main(void) { return imported(); }' > consumer.c
+for requirement in 2.9 2.16 2.29; do
+    printf 'GLIBC_%s { imported; };\n' "$requirement" > imported.map
+    cc -nostdlib -shared -fPIC imported.c -Wl,--version-script=imported.map -o "libimported-$requirement.so"
+    cc -nostdlib -fPIE -pie -Wl,-e,main consumer.c "./libimported-$requirement.so" -o "consumer-$requirement"
+done
+arch=$(uname -m)
+[[ $(linux_deb_runtime "$arch" consumer-2.9 consumer-2.9) == 'libc6 (>= 2.9), libgcc1 | libgcc-s1' ]]
+[[ $(linux_deb_runtime "$arch" consumer-2.9 consumer-2.16) == 'libc6 (>= 2.16), libgcc1 | libgcc-s1' ]]
+[[ $(linux_deb_runtime "$arch" consumer-2.16 consumer-2.9) == 'libc6 (>= 2.16), libgcc1 | libgcc-s1' ]]
+expect_rejection linux_deb_runtime unknown consumer-2.9 consumer-2.16
+expect_rejection linux_deb_runtime "$arch" consumer-2.9 main.c
+expect_rejection linux_deb_runtime "$arch" consumer-2.9 consumer-2.29
+grep -F 'consumer-2.29 requires glibc 2.29, above the 2.28 baseline' check.log
 
 printf '%s\n' 'GLIBC_99.99 { native_probe; };' > exports.map
 printf '%s\n' '#include <unistd.h>' 'int native_probe(void) { return getpid() > 0; }' > library.c
