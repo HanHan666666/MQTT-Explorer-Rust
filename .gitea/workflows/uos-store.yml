@@ -46,7 +46,7 @@ jobs:
           apt=(apt-get)
           if (( EUID != 0 )); then apt=(sudo apt-get); fi
           "${apt[@]}" update
-          "${apt[@]}" install -y --no-install-recommends dpkg-dev openssl python3-venv
+          "${apt[@]}" install -y --no-install-recommends binutils dpkg-dev openssl python3-venv
           work=$(mktemp -d)
           printf 'UOS_WORK=%s\n' "$work" >> "$GITHUB_ENV"
           uploader_commit=1f9b4dce13fbf0ba33e2712d2c71b26f860a3073

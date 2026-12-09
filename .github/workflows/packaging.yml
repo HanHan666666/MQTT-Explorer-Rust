@@ -170,6 +170,13 @@ jobs:
             docker run --rm -v "$PWD/packaging/linux:/checks:ro" -v "$PWD/dist/linux:/native-archives:ro" \
               "$image" bash /checks/verify-legacy-tar.sh "$archive" "$PACKAGE_VERSION"
           done
+      - name: Install the native DEB on Debian 10
+        run: |
+          source packaging/linux/architecture.sh
+          deb=/packages/mqtt-explorer-rust_${PACKAGE_VERSION}_$(linux_deb_arch "$PACKAGE_ARCH").deb
+          docker run --rm -v "$PWD/packaging/linux:/checks:ro" -v "$PWD/dist/linux:/packages:ro" \
+            debian:buster-slim@sha256:bb3dc79fddbca7e8903248ab916bb775c96ec61014b3d02b4f06043b604726dc \
+            bash /checks/verify-buster-deb.sh "$deb" "$PACKAGE_VERSION"
       - name: Test RPM on Fedora
         run: |
           docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" -w /tmp \

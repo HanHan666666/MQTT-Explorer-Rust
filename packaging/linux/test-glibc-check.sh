@@ -22,6 +22,13 @@ linux_check_glibc_max native "$required"
 expect_rejection linux_check_glibc_max native 2.1
 expect_rejection linux_check_glibc_max main.c 2.17
 
+[[ $(linux_deb_runtime x86_64) == 'libc6 (>= 2.28), libgcc1 | libgcc-s1' ]]
+[[ $(linux_deb_runtime aarch64) == 'libc6 (>= 2.28), libgcc1 | libgcc-s1' ]]
+[[ $(linux_deb_runtime loongarch64) == 'libc6 (>= 2.28), libgcc1 | libgcc-s1' ]]
+[[ $(linux_deb_runtime loong64) == 'libc6 (>= 2.36), libgcc-s1' ]]
+expect_rejection linux_deb_runtime unknown
+expect_rejection linux_check_deb_runtime "$(uname -m)" native main.c
+
 printf '%s\n' 'GLIBC_99.99 { native_probe; };' > exports.map
 printf '%s\n' '#include <unistd.h>' 'int native_probe(void) { return getpid() > 0; }' > library.c
 cc -shared -fPIC library.c -Wl,--version-script=exports.map -o definitions.so

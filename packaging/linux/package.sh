@@ -70,18 +70,8 @@ case "$format" in
     deb)
         mkdir -p "$work/deb/DEBIAN"
         cp -a -- "$stage/usr" "$work/deb/"
-        glibc_min=$(linux_glibc_requirement "$executable")
-        if [[ ! $glibc_min =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-            echo "Could not determine glibc requirement for $executable" >&2
-            exit 1
-        fi
-        gcc_runtime=libgcc-s1
-        if [[ $arch == loongarch64 ]]; then
-            glibc_min=2.28
-            gcc_runtime='libgcc1 | libgcc-s1'
-        elif dpkg --compare-versions "$glibc_min" lt 2.36; then
-            glibc_min=2.36
-        fi
+        linux_check_deb_runtime "$arch" "$executable" "$stage/usr/bin/mqtt-explorer-cli"
+        runtime=$(linux_deb_runtime "$arch")
         cat > "$work/deb/DEBIAN/control" <<EOF
 Package: $app
 Version: $version
@@ -90,12 +80,12 @@ Section: net
 Priority: optional
 Maintainer: MQTT Explorer Rust contributors
 Homepage: https://github.com/HanHan666666/MQTT-Explorer-Rust
-Depends: libc6 (>= $glibc_min), $gcc_runtime, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libvulkan1, libwayland-client0, libdbus-1-3, ca-certificates
-Recommends: fonts-dejavu-core, xdg-desktop-portal
+Depends: $runtime, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libegl1, libvulkan1, libwayland-client0, libwayland-egl1, libdbus-1-3, fonts-dejavu-core, ca-certificates
+Recommends: xdg-desktop-portal
 Description: Native desktop MQTT client
  Browse MQTT topics, inspect payloads and read local message history.
 EOF
-        dpkg-deb --build --root-owner-group "$work/deb" "$work/$filename"
+        dpkg-deb --build --root-owner-group -Zxz "$work/deb" "$work/$filename"
         ;;
     rpm)
         rpmbuild -bb --target "$arch" --define "_topdir $work/rpm" \

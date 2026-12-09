@@ -113,7 +113,7 @@ cat >> "$work/notes.md" <<'EOF'
 
 All application packages use the unchanged classic application icon, attributed in `THIRD-PARTY-NOTICES`. The Windows executables and Linux binaries are unsigned. The macOS bundles are ad-hoc signed and not notarized. See `SHA256SUMS.txt` for checksums.
 
-The native tarball executables target glibc 2.17 (x86-64/ARM64) or 2.36 (LoongArch64). On Debian 9 and 10, CI checks that the x86-64 and ARM64 tarballs load and report their version; that does not make the DEB/AppImage or the old graphical stack supported. LoongArch64's 2.36 check uses QEMU, not native hardware.
+The native tarball executables target glibc 2.17 (x86-64/ARM64) or 2.36 (LoongArch64). CI checks that the x86-64 and ARM64 tarballs load on Debian 9 and 10 and that the native DEBs install and load on Debian 10. These checks do not cover Debian 10's stock graphics stack or guarantee AppImage compatibility. LoongArch64's 2.36 check uses QEMU, not native hardware.
 
 The checks do not validate every graphics driver, broker, keyring, or desktop integration.
 

@@ -82,3 +82,27 @@ linux_check_glibc_max() {
     fi
     printf '%s requires glibc %s (baseline %s)\n' "$executable" "$required" "$max"
 }
+
+linux_deb_glibc_baseline() {
+    case "$1" in
+        x86_64|aarch64|loongarch64) echo 2.28 ;;
+        loong64) echo 2.36 ;;
+        *) echo "Unsupported DEB runtime architecture: $1" >&2; return 2 ;;
+    esac
+}
+
+linux_deb_runtime() {
+    local baseline gcc_runtime='libgcc1 | libgcc-s1'
+    baseline=$(linux_deb_glibc_baseline "$1") || return
+    if [[ $1 == loong64 ]]; then gcc_runtime=libgcc-s1; fi
+    printf 'libc6 (>= %s), %s\n' "$baseline" "$gcc_runtime"
+}
+
+linux_check_deb_runtime() {
+    local arch=$1 executable=$2 cli=$3 baseline
+    baseline=$(linux_deb_glibc_baseline "$arch") || return
+    linux_validate_elf "$executable" gnu "$arch" &&
+        linux_validate_elf "$cli" gnu "$arch" &&
+        linux_check_glibc_max "$executable" "$baseline" &&
+        linux_check_glibc_max "$cli" "$baseline"
+}
