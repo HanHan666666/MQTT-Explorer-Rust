@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.7
+
+### Linux packaging
+
+- DEBs now declare the highest glibc version imported by the desktop and CLI. This fixes the installation failure on glibc 2.28 systems for x86-64 and ARM64. New-world LoongArch64 still requires glibc 2.36.
+- The x86-64 and ARM64 packages accept either `libgcc1` or `libgcc-s1`. DEBs use xz compression for older versions of dpkg and include dependencies for EGL, Wayland and the fallback font.
+- Release checks install the x86-64 and ARM64 DEBs on Debian 10 and load both executables. Opening a window requires a compatible graphics driver and compositor.
+
 ## v0.1.6
 
 ### Desktop
