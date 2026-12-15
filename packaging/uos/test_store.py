@@ -37,7 +37,7 @@ class DispatchTests(unittest.TestCase):
         opener = build_opener.return_value
         opener.open.return_value = response
 
-        result = dispatch.dispatch(API, "gitea-pat", TAG, "", "false", "github-token")
+        result = dispatch.dispatch(API, "gitea-pat", TAG, "", "false", "github-token", "true")
 
         request = opener.open.call_args.args[0]
         self.assertEqual(request.get_method(), "POST")
@@ -45,7 +45,8 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(request.full_url, f"{API}/actions/workflows/uos-store.yml/dispatches?return_run_details=true")
         self.assertEqual(json.loads(request.data), {
             "ref": "refs/heads/master",
-            "inputs": {"release_tag": TAG, "source_sha": SHA, "manifest_sha256": DIGEST, "save_draft": "false"},
+            "inputs": {"release_tag": TAG, "source_sha": SHA, "manifest_sha256": DIGEST,
+                       "save_draft": "false", "submit_review": "true"},
         })
         self.assertIn("run #12", result)
         check_release.assert_called_once_with(TAG, "", "github-token")
@@ -143,6 +144,45 @@ class ListingTests(unittest.TestCase):
 
     def save_on_server(self, _revision, payload):
         self.client.get_app_detail.return_value = deepcopy(payload["app_info"])
+
+    def test_review_routes_existing_listings_and_skips_retries(self):
+        for status, family in ((101, "linglong"), (0, "deb"), (-99, "deb")):
+            with self.subTest(status=status):
+                self.client.reset_mock()
+                self.row.update(status=status, id="current")
+                group, _ = self.prepare(family)
+
+                def accept(payload):
+                    self.assertEqual(payload["operate_type"], 52)
+                    recorded = deepcopy(payload["app_info"])
+                    self.row.update(status=52, id="pending")
+                    recorded["app_basic_info"].update(self.row)
+                    self.client.get_app_detail.return_value = recorded
+
+                self.client.update_draft.side_effect = lambda revision, payload: accept(payload)
+                self.client.submit_payload.side_effect = accept
+                with patch("builtins.print"):
+                    submit.process_group(self.client, group, save_draft=False, submit_review=True)
+                    submit.process_group(self.client, group, save_draft=False, submit_review=True)
+                self.assertEqual(self.client.upload_file_bytes.call_count, 4)
+                if status == -99:
+                    self.client.update_draft.assert_called_once()
+                    self.client.submit_payload.assert_not_called()
+                else:
+                    self.client.submit_payload.assert_called_once()
+                    self.client.update_draft.assert_not_called()
+
+    def test_review_skips_in_review_and_already_published_versions(self):
+        for status in (52, 103, 101):
+            self.row["status"] = status
+            group, detail = self.prepare("deb")
+            for package in detail["app_origin_pkgs"]:
+                package.update(pkg_version="0.1.2.0", sha256=DIGEST)
+            with patch("builtins.print"):
+                submit.process_group(self.client, group, save_draft=False, submit_review=True)
+        self.client.upload_file_bytes.assert_not_called()
+        self.client.submit_payload.assert_not_called()
+        self.client.update_draft.assert_not_called()
 
     def test_save_updates_each_family_in_place_without_submitting(self):
         for family in ("deb", "linglong"):

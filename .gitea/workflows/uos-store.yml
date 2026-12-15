@@ -1,4 +1,4 @@
-name: Prepare UOS Store drafts for MQTT Explorer Rust
+name: Update UOS Store listings for MQTT Explorer Rust
 
 on:
   workflow_dispatch:
@@ -16,7 +16,12 @@ on:
         required: true
         type: string
       save_draft:
-        description: Save the version in existing drafts; false checks without writes
+        description: Save the version in existing drafts only
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      submit_review:
+        description: Submit eligible listings for review. Leave both flags false for a read-only check.
         default: 'false'
         type: choice
         options: ['false', 'true']
@@ -32,7 +37,7 @@ jobs:
   store:
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -72,12 +77,13 @@ jobs:
           mkdir "$UOS_WORK/images"
           bash packaging/extract-icon.sh > "$UOS_WORK/images/icon.png"
           bash packaging/uos/prepare-debs.sh "$UOS_WORK/assets" "$UOS_WORK/debs" "$UOS_WORK/images/icon.png"
-      - name: Prepare the DEB and Linyaps drafts
+      - name: Process the DEB and Linyaps listings
         env:
           APPSTORE_USERNAME: ${{ secrets.APPSTORE_USERNAME }}
           APPSTORE_PASSWORD: ${{ secrets.APPSTORE_PASSWORD }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           UOS_SAVE_DRAFT: ${{ inputs.save_draft }}
+          UOS_SUBMIT_REVIEW: ${{ inputs.submit_review }}
         run: |
           export PYTHONPATH="$UOS_WORK/uploader"
           "$UOS_WORK/venv/bin/python" packaging/uos/submit.py "$UOS_WORK/assets" "$UOS_WORK/debs" "$UOS_WORK/images"

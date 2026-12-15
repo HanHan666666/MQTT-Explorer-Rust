@@ -57,7 +57,7 @@ Review the notices, then make sure `master` contains the intended release commit
 gh workflow run release.yml --ref master
 ```
 
-Pushes and pull requests do not run **Desktop validation** or **Desktop packaging**. The release workflow runs both automatically for its selected `master` commit and publishes only after both succeed. No run IDs are needed. The publisher takes artifacts from that release run, checks their contents and SHA-256 digests, creates a GitHub draft, verifies the uploaded assets, and tags the tested commit before publication. It refuses to modify existing releases or tags. If publication fails after creating a draft, inspect that draft and any tag before retrying. Once the release is public, GitHub requests a separate Gitea run to update the existing UOS drafts. The store drafts are not submitted for review. A failed request or store job does not fail GitHub publication.
+Pushes and pull requests do not run **Desktop validation** or **Desktop packaging**. The release workflow runs both automatically for its selected `master` commit and publishes only after both succeed. No run IDs are needed. The publisher takes artifacts from that release run, checks their contents and SHA-256 digests, creates a GitHub draft, verifies the uploaded assets, and tags the tested commit before publication. It refuses to modify existing releases or tags. If publication fails after creating a draft, inspect that draft and any tag before retrying. Once the release is public, GitHub requests a separate Gitea run to submit eligible UOS listings for review. A failed request or store job does not fail GitHub publication.
 
 ## What the smoke checks cover
 

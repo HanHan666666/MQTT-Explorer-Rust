@@ -11,6 +11,10 @@ on:
         description: Save the version in existing UOS drafts without submitting for review
         type: boolean
         default: false
+      submit_review:
+        description: Submit eligible existing DEB and Linyaps listings for review
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       release_tag:
@@ -22,6 +26,9 @@ on:
       save_draft:
         required: true
         type: boolean
+      submit_review:
+        type: boolean
+        default: false
       fail_open:
         type: boolean
         default: false
@@ -50,4 +57,5 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_SHA: ${{ inputs.source_sha }}
           UOS_SAVE_DRAFT: ${{ inputs.save_draft }}
+          UOS_SUBMIT_REVIEW: ${{ inputs.submit_review }}
         run: python3 packaging/uos/dispatch.py

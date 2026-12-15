@@ -48,7 +48,8 @@ jobs:
     with:
       release_tag: ${{ needs.publish.outputs.tag }}
       source_sha: ${{ needs.publish.outputs.commit }}
-      save_draft: true
+      save_draft: false
+      submit_review: true
       fail_open: true
     secrets:
       GITEA_UOS_TOKEN: ${{ secrets.GITEA_UOS_TOKEN }}
