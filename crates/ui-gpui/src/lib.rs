@@ -8,6 +8,7 @@ mod chart_data;
 mod chart_fields;
 mod chart_ui;
 mod chart_workspace;
+mod composer;
 mod connection_ui;
 mod history_ui;
 mod json_entries;
@@ -64,10 +65,7 @@ use std::{
 };
 use time_ui::display_time;
 
-const MAX_PROPERTIES_INPUT: usize = 16 * 1024;
 const MAX_PROPERTIES_PREVIEW: usize = 64 * 1024;
-const MAX_PUBLISH_HISTORY: usize = 20;
-const MAX_HISTORY_INPUT_BYTES: usize = 64 * 1024;
 const OFFLINE_HISTORY: &str = "Offline · Local history";
 const HISTORY_CLEAR_IN_PROGRESS: &str = "Clearing local history. Large archives may take a while, and topic browsing may pause until the clear finishes.";
 
@@ -146,34 +144,6 @@ impl RetainedClear {
             Some(Err(error)) => format!("Could not send the retained clear request: {error}."),
         }
     }
-}
-
-fn parse_properties(text: &str) -> Result<Option<PublishProperties>, String> {
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    if text.len() > MAX_PROPERTIES_INPUT {
-        return Err("Publish properties must be at most 16 KiB".into());
-    }
-    let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| format!("Invalid publish properties JSON: {error}"))?;
-    let object = value
-        .as_object()
-        .ok_or("Publish properties must be a JSON object")?;
-    let mut defaults =
-        serde_json::to_value(PublishProperties::default()).map_err(|error| error.to_string())?;
-    let fields = defaults
-        .as_object_mut()
-        .expect("properties serialize as an object");
-    for (key, value) in object {
-        if !fields.contains_key(key) {
-            return Err(format!("Unknown publish property: {key}"));
-        }
-        fields.insert(key.clone(), value.clone());
-    }
-    serde_json::from_value(defaults)
-        .map(Some)
-        .map_err(|error| format!("Invalid publish properties: {error}"))
 }
 
 fn properties_preview(properties: &PublishProperties) -> String {
@@ -323,7 +293,7 @@ pub struct Explorer {
     last_edit_focus: Option<FocusHandle>,
     split_fraction: f32,
     split_dragging: bool,
-    import_pending: bool,
+    draft_load_pending: bool,
     zoom_steps: u8,
     app_menu: Entity<menu_ui::ExplorerMenuBar>,
     scalar_chart: value_chart::ScalarChart,
@@ -678,7 +648,7 @@ impl Explorer {
             last_edit_focus: None,
             split_fraction: 0.6,
             split_dragging: false,
-            import_pending: false,
+            draft_load_pending: false,
             zoom_steps: 10,
             app_menu,
             scalar_chart: Default::default(),
@@ -926,247 +896,6 @@ impl Explorer {
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 };
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    fn publish_action(
-        &mut self,
-        payload: Task<Result<bytes::Bytes, String>>,
-        send: impl AsyncFnOnce(bytes::Bytes) -> Result<app_core::PublishReceipt, app_core::CoreError>
-        + 'static,
-        mut entry: PublishedEntry,
-        cx: &mut Context<Self>,
-    ) {
-        let connection = entry.connection;
-        let id = entry.id;
-        let generation = *self.publish_generation.get(&connection).unwrap_or(&0);
-        self.preparing_publish = true;
-        cx.notify();
-        cx.spawn(async move |view, cx| {
-            let result = match payload.await {
-                Ok(bytes) => {
-                    let current = view.update(cx, |this, cx| {
-                        if this.selected_connection != Some(connection)
-                            || *this.publish_generation.get(&connection).unwrap_or(&0) != generation
-                        {
-                            this.preparing_publish = false;
-                            this.notice = "Publish cancelled because the connection changed".into();
-                            cx.notify();
-                            return false;
-                        }
-                        true
-                    });
-                    if !matches!(current, Ok(true)) {
-                        return;
-                    }
-                    entry.bytes = bytes.len();
-                    send(bytes).await.map_err(|error| error.to_string())
-                }
-                Err(error) => Err(error),
-            };
-            let Ok(Some(receipt)) = view.update(cx, |this, cx| {
-                this.preparing_publish = false;
-                cx.notify();
-                // A delete invalidates pending publishes for that profile.
-                if *this.publish_generation.get(&connection).unwrap_or(&0) != generation {
-                    return None;
-                }
-                match result {
-                    Ok(receipt) => {
-                        if this.selected_connection == Some(connection) {
-                            this.notice = entry.status();
-                            this.error = None;
-                        }
-                        this.published.insert(0, entry);
-                        this.published.truncate(MAX_PUBLISH_HISTORY);
-                        Some(receipt)
-                    }
-                    Err(error) => {
-                        if this.selected_connection == Some(connection) {
-                            this.error = Some(error);
-                        }
-                        None
-                    }
-                }
-            }) else {
-                return;
-            };
-
-            let outcome = receipt.wait().await;
-            let _ = view.update(cx, |this, cx| {
-                let Some(index) = this.published.iter().position(|entry| entry.id == id) else {
-                    return;
-                };
-                let entry = &mut this.published[index];
-                let update_notice = index == 0
-                    && this.selected_connection == Some(connection)
-                    && this.notice == entry.status();
-                entry.outcome = Some(outcome);
-                if update_notice {
-                    this.notice = entry.status();
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    fn publish_composer(&mut self, cx: &mut Context<Self>) {
-        if self.preparing_publish {
-            return;
-        }
-        if self.import_pending {
-            self.notice = "Wait for the payload to finish loading".into();
-            cx.notify();
-            return;
-        }
-        let topic = self.fields.topic.read(cx).value().to_string();
-        let input = self.fields.payload.read(cx).value().to_string();
-        let mode = self.payload_mode;
-        let encoding = self.publish_encoding;
-        let properties_text = self.fields.publish_properties.read(cx).value().to_string();
-        let properties = match parse_properties(&properties_text) {
-            Ok(properties) => properties,
-            Err(error) => {
-                self.error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
-        let protocol = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| {
-                self.selected_connection
-                    .and_then(|id| s.profiles.iter().find(|p| p.id == id))
-            })
-            .map(|p| p.protocol);
-        if properties.is_some() && protocol == Some(ProtocolVersion::V311) {
-            self.error = Some(
-                "MQTT 3.1.1 does not support publish properties; clear the properties field".into(),
-            );
-            cx.notify();
-            return;
-        }
-        match TopicName::new(topic) {
-            Ok(topic) => {
-                if let (Some(core), Some(id)) = (self.core.clone(), self.selected_connection) {
-                    let qos = self.qos;
-                    let retain = self.retain;
-                    let entry = PublishedEntry {
-                        id: MessageId::new(),
-                        connection: id,
-                        topic: topic.as_str().to_owned(),
-                        bytes: 0,
-                        qos,
-                        retain,
-                        input: (input.len() <= MAX_HISTORY_INPUT_BYTES).then(|| input.clone()),
-                        properties: properties_text,
-                        mode,
-                        encoding,
-                        outcome: None,
-                    };
-                    let payload = cx
-                        .background_executor()
-                        .spawn(async move { encoding.encode(mode, &input) });
-                    self.publish_action(
-                        payload,
-                        async move |payload| {
-                            core.publish_tracked(id, topic, payload, qos, retain, properties)
-                                .await
-                        },
-                        entry,
-                        cx,
-                    );
-                }
-            }
-            Err(error) => {
-                self.error = Some(error.to_string());
-                cx.notify();
-            }
-        }
-    }
-    fn import_publish_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(core) = self.core.clone() else {
-            return;
-        };
-        if self.import_pending {
-            return;
-        }
-        let response = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Open payload file".into()),
-        });
-        self.import_pending = true;
-        let connection = self.selected_connection;
-        let prior = self.fields.payload.read(cx).value();
-        let prior_mode = self.payload_mode;
-        cx.spawn_in(window, async move |view, cx| {
-            let path = match response.await {
-                Ok(Ok(Some(paths))) => paths.into_iter().next(),
-                Ok(Ok(None)) | Err(_) => None,
-                Ok(Err(error)) => {
-                    let _ = view.update(cx, |this, cx| {
-                        this.import_pending = false;
-                        this.error = Some(format!("Open dialog failed: {error}"));
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-            let result = if let Some(path) = path {
-                Some(core.read_publish_file(path).await)
-            } else {
-                None
-            };
-            // Hex doubles binary size; keep byte-to-text conversion
-            // off the UI executor as well as the bounded file read itself.
-            let result = if let Some(result) = result {
-                Some(
-                    cx.background_executor()
-                        .spawn(async move {
-                            result.map(|bytes| match std::str::from_utf8(&bytes) {
-                                Ok(text) => (text.to_owned(), PayloadInputMode::Utf8),
-                                Err(_) => {
-                                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                                    let mut text = String::with_capacity(bytes.len() * 2);
-                                    for byte in bytes {
-                                        text.push(HEX[usize::from(byte >> 4)] as char);
-                                        text.push(HEX[usize::from(byte & 15)] as char);
-                                    }
-                                    (text, PayloadInputMode::Hex)
-                                }
-                            })
-                        })
-                        .await,
-                )
-            } else {
-                None
-            };
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.import_pending = false;
-                if this.selected_connection != connection
-                    || this.fields.payload.read(cx).value() != prior
-                    || this.payload_mode != prior_mode
-                {
-                    this.notice = "File import discarded because the composer changed".into();
-                } else if let Some(result) = result {
-                    match result {
-                        Ok((text, mode)) => {
-                            this.fields
-                                .payload
-                                .update(cx, |state, cx| state.set_value(text, window, cx));
-                            this.payload_mode = mode;
-                            this.publish_encoding = PublishEncoding::default();
-                            this.error = None;
-                            this.notice = "Payload file loaded".into();
-                        }
-                        Err(error) => this.error = Some(error.to_string()),
-                    }
-                }
                 cx.notify();
             });
         })

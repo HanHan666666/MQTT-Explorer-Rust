@@ -734,7 +734,7 @@ impl Explorer {
             .child({
                 let message = meta.id;
                 icon_button("edit-value", IconName::Pencil, "Edit and republish", cx)
-                    .disabled(self.import_pending || self.value_comparison.loading())
+                    .disabled(self.draft_load_pending || self.value_comparison.loading())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.edit_message(message, window, cx);
                     }))
@@ -1118,6 +1118,7 @@ impl Explorer {
                                 cx.theme().secondary_foreground,
                             )
                             .apply(format, cx)
+                            .disabled(self.draft_load_pending)
                             .rounded(ui_px(15., cx))
                             .shadow_sm()
                             .on_click(cx.listener(
@@ -1133,7 +1134,7 @@ impl Explorer {
                             cx,
                         )
                         .tooltip("Open a payload file (up to 16 MiB)")
-                        .disabled(self.import_pending)
+                        .disabled(self.draft_load_pending)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.import_publish_file(window, cx)),
                         ),
@@ -1150,34 +1151,12 @@ impl Explorer {
                     .label("PUBLISH")
                     .disabled(
                         self.selected_connection.is_none()
-                            || self.import_pending
+                            || self.draft_load_pending
                             || self.preparing_publish,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.publish_composer(cx))),
             )
             .into_any_element()
-    }
-
-    fn format_composer_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.fields.payload.read(cx).text().len() > 1024 * 1024 {
-            self.error = Some(
-                "JSON formatting is limited to 1 MiB; publishing keeps the 16 MiB limit".into(),
-            );
-        } else {
-            let value = self.fields.payload.read(cx).value();
-            match serde_json::from_str::<serde_json::Value>(&value)
-                .and_then(|v| serde_json::to_string_pretty(&v))
-            {
-                Ok(value) => {
-                    self.error = None;
-                    self.fields
-                        .payload
-                        .update(cx, |state, cx| state.set_value(value, window, cx));
-                }
-                Err(error) => self.error = Some(format!("Format error: {error}")),
-            }
-        }
-        cx.notify();
     }
 
     fn publish_footer(&self, cx: &mut Context<Self>) -> AnyElement {

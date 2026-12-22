@@ -12,6 +12,10 @@ pub(super) struct PublishEncoding {
 }
 
 impl PublishEncoding {
+    pub(super) fn input_limit(self) -> usize {
+        LIMIT - usize::from(self.trailing_nul)
+    }
+
     pub fn label(self) -> String {
         let codec = self.codec.map_or("No compression", |codec| codec.label());
         if self.trailing_nul {
@@ -22,8 +26,8 @@ impl PublishEncoding {
     }
 
     pub fn encode(self, mode: PayloadInputMode, input: &str) -> Result<Bytes, String> {
-        let mut bytes = parse_payload(mode, input, LIMIT - usize::from(self.trailing_nul))
-            .map_err(|error| error.to_string())?;
+        let mut bytes =
+            parse_payload(mode, input, self.input_limit()).map_err(|error| error.to_string())?;
         if self.trailing_nul {
             let mut terminated = Vec::from(bytes);
             terminated.push(0);
@@ -60,7 +64,7 @@ fn prepare(payload: &[u8], compression: Compression) -> Result<Draft, String> {
             .as_ref()
             .is_some_and(|value| value.decoded_len > bytes.len()),
     };
-    let max = LIMIT - usize::from(encoding.trailing_nul);
+    let max = encoding.input_limit();
     if bytes.len() > max {
         return Err("Message exceeds the 16 MiB publish limit".into());
     }
@@ -73,11 +77,8 @@ fn prepare(payload: &[u8], compression: Compression) -> Result<Draft, String> {
     };
     let trimmed = text.trim_start();
     let (mode, input) = if trimmed.starts_with(['{', '['])
-        && serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok()
+        && let Ok(formatted) = composer::format_json(text, max)
     {
-        let formatted = app_core::pretty_json(bytes)
-            .filter(|value| value.len() <= max)
-            .and_then(|value| String::from_utf8(value).ok());
         (
             PayloadInputMode::Json,
             formatted.unwrap_or_else(|| text.to_owned()),
@@ -94,8 +95,8 @@ fn prepare(payload: &[u8], compression: Compression) -> Result<Draft, String> {
     })
 }
 
-fn needs_confirmation(topic: &str, target: &str, payload: &str, properties: &str) -> bool {
-    (!topic.is_empty() && topic != target) || !payload.is_empty() || !properties.is_empty()
+fn needs_confirmation(topic: &str, target: &str, payload_len: usize, properties: &str) -> bool {
+    (!topic.is_empty() && topic != target) || payload_len != 0 || !properties.is_empty()
 }
 
 impl Explorer {
@@ -105,7 +106,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.import_pending
+        if self.draft_load_pending
             || self.value_comparison.displayed != Some(message)
             || self.value_comparison.loading()
         {
@@ -121,34 +122,25 @@ impl Explorer {
         }) else {
             return;
         };
-        let connection = meta.connection_id;
         let qos = meta.qos;
         let topic = self.selection.topic_path().to_owned();
         let revision = self.selection.topic_revision();
         let history = self.selection.paused().then(|| self.selection.message());
         let compression = self.value_comparison.displayed_compression;
-        let snapshot = |view: &Self, cx: &App| {
-            (
-                view.fields.topic.read(cx).value(),
-                view.fields.payload.read(cx).value(),
-                view.fields.publish_properties.read(cx).value(),
-                view.payload_mode,
-                view.publish_encoding,
-                view.qos,
-                view.retain,
-            )
-        };
-        let prior = snapshot(self, cx);
-        let confirm = needs_confirmation(&prior.0, &topic, &prior.1, &prior.2).then(|| {
-            window.prompt(
-                PromptLevel::Warning,
-                "Replace the current publish draft?",
-                Some("The selected message will be loaded for editing, not sent."),
-                &["Cancel", "Replace"],
-                cx,
-            )
-        });
-        self.import_pending = true;
+        let prior = self.composer_snapshot(cx);
+        let confirm =
+            needs_confirmation(&prior.topic, &topic, prior.input.len(), &prior.properties).then(
+                || {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        "Replace the current publish draft?",
+                        Some("The selected message will be loaded for editing, not sent."),
+                        &["Cancel", "Replace"],
+                        cx,
+                    )
+                },
+            );
+        self.draft_load_pending = true;
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
             let result = if let Some(answer) = confirm
@@ -169,13 +161,12 @@ impl Explorer {
                 })
             };
             let _ = view.update_in(cx, |this, window, cx| {
-                this.import_pending = false;
+                this.draft_load_pending = false;
                 cx.notify();
                 let Some(result) = result else { return };
-                if this.selected_connection != Some(connection)
-                    || this.selection.topic_revision() != revision
+                if this.selection.topic_revision() != revision
                     || this.selection.paused().then(|| this.selection.message()) != history
-                    || snapshot(this, cx) != prior
+                    || this.composer_snapshot(cx) != prior
                 {
                     this.notice =
                         "Draft not replaced because the selection or composer changed".into();
@@ -221,10 +212,10 @@ mod tests {
 
     #[test]
     fn prefilled_topic_is_not_an_unsent_draft() {
-        assert!(!super::needs_confirmation("a", "a", "", ""));
-        assert!(super::needs_confirmation("b", "a", "", ""));
-        assert!(super::needs_confirmation("a", "a", "draft", ""));
-        assert!(super::needs_confirmation("a", "a", "", "{}"));
+        assert!(!super::needs_confirmation("a", "a", 0, ""));
+        assert!(super::needs_confirmation("b", "a", 0, ""));
+        assert!(super::needs_confirmation("a", "a", 5, ""));
+        assert!(super::needs_confirmation("a", "a", 0, "{}"));
     }
 
     #[test]
