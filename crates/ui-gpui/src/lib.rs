@@ -15,6 +15,7 @@ mod list_preview;
 mod menu_ui;
 pub use menu_ui::{NewWindow, QuitApplication};
 mod publish_payload;
+mod republish;
 mod selection;
 mod settings_ui;
 mod sidebar_ui;
@@ -56,6 +57,7 @@ use gpui_kit::{
     *,
 };
 use publish_payload::{PayloadInputMode, parse_payload};
+use republish::PublishEncoding;
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant, SystemTime},
@@ -92,6 +94,7 @@ struct PublishedEntry {
     input: Option<String>,
     properties: String,
     mode: PayloadInputMode,
+    encoding: PublishEncoding,
     outcome: Option<app_core::PublishOutcome>,
 }
 
@@ -340,6 +343,8 @@ pub struct Explorer {
     subscription_qos: QoS,
     retain: bool,
     payload_mode: PayloadInputMode,
+    publish_encoding: PublishEncoding,
+    preparing_publish: bool,
     will_qos: QoS,
     will_retain: bool,
     format: Format,
@@ -716,6 +721,8 @@ impl Explorer {
             subscription_qos: QoS::AtMostOnce,
             retain: false,
             payload_mode: PayloadInputMode::Json,
+            publish_encoding: PublishEncoding::default(),
+            preparing_publish: false,
             will_qos: QoS::AtMostOnce,
             will_retain: false,
             format: Format::Utf8,
@@ -926,22 +933,47 @@ impl Explorer {
     }
     fn publish_action(
         &mut self,
-        future: impl std::future::Future<Output = Result<app_core::PublishReceipt, app_core::CoreError>>
+        payload: Task<Result<bytes::Bytes, String>>,
+        send: impl AsyncFnOnce(bytes::Bytes) -> Result<app_core::PublishReceipt, app_core::CoreError>
         + 'static,
-        entry: PublishedEntry,
+        mut entry: PublishedEntry,
         cx: &mut Context<Self>,
     ) {
         let connection = entry.connection;
         let id = entry.id;
         let generation = *self.publish_generation.get(&connection).unwrap_or(&0);
+        self.preparing_publish = true;
+        cx.notify();
         cx.spawn(async move |view, cx| {
-            let result = future.await;
+            let result = match payload.await {
+                Ok(bytes) => {
+                    let current = view.update(cx, |this, cx| {
+                        if this.selected_connection != Some(connection)
+                            || *this.publish_generation.get(&connection).unwrap_or(&0) != generation
+                        {
+                            this.preparing_publish = false;
+                            this.notice = "Publish cancelled because the connection changed".into();
+                            cx.notify();
+                            return false;
+                        }
+                        true
+                    });
+                    if !matches!(current, Ok(true)) {
+                        return;
+                    }
+                    entry.bytes = bytes.len();
+                    send(bytes).await.map_err(|error| error.to_string())
+                }
+                Err(error) => Err(error),
+            };
             let Ok(Some(receipt)) = view.update(cx, |this, cx| {
+                this.preparing_publish = false;
+                cx.notify();
                 // A delete invalidates pending publishes for that profile.
                 if *this.publish_generation.get(&connection).unwrap_or(&0) != generation {
                     return None;
                 }
-                let receipt = match result {
+                match result {
                     Ok(receipt) => {
                         if this.selected_connection == Some(connection) {
                             this.notice = entry.status();
@@ -953,13 +985,11 @@ impl Explorer {
                     }
                     Err(error) => {
                         if this.selected_connection == Some(connection) {
-                            this.error = Some(error.to_string());
+                            this.error = Some(error);
                         }
                         None
                     }
-                };
-                cx.notify();
-                receipt
+                }
             }) else {
                 return;
             };
@@ -983,21 +1013,18 @@ impl Explorer {
         .detach();
     }
     fn publish_composer(&mut self, cx: &mut Context<Self>) {
+        if self.preparing_publish {
+            return;
+        }
         if self.import_pending {
-            self.notice = "Wait for the payload file to finish loading".into();
+            self.notice = "Wait for the payload to finish loading".into();
             cx.notify();
             return;
         }
         let topic = self.fields.topic.read(cx).value().to_string();
         let input = self.fields.payload.read(cx).value().to_string();
-        let payload = match parse_payload(self.payload_mode, &input, 16 * 1024 * 1024) {
-            Ok(payload) => payload,
-            Err(error) => {
-                self.error = Some(error.to_string());
-                cx.notify();
-                return;
-            }
-        };
+        let mode = self.payload_mode;
+        let encoding = self.publish_encoding;
         let properties_text = self.fields.publish_properties.read(cx).value().to_string();
         let properties = match parse_properties(&properties_text) {
             Ok(properties) => properties,
@@ -1031,16 +1058,21 @@ impl Explorer {
                         id: MessageId::new(),
                         connection: id,
                         topic: topic.as_str().to_owned(),
-                        bytes: payload.len(),
+                        bytes: 0,
                         qos,
                         retain,
-                        input: (input.len() <= MAX_HISTORY_INPUT_BYTES).then_some(input),
+                        input: (input.len() <= MAX_HISTORY_INPUT_BYTES).then(|| input.clone()),
                         properties: properties_text,
-                        mode: self.payload_mode,
+                        mode,
+                        encoding,
                         outcome: None,
                     };
+                    let payload = cx
+                        .background_executor()
+                        .spawn(async move { encoding.encode(mode, &input) });
                     self.publish_action(
-                        async move {
+                        payload,
+                        async move |payload| {
                             core.publish_tracked(id, topic, payload, qos, retain, properties)
                                 .await
                         },
@@ -1128,6 +1160,7 @@ impl Explorer {
                                 .payload
                                 .update(cx, |state, cx| state.set_value(text, window, cx));
                             this.payload_mode = mode;
+                            this.publish_encoding = PublishEncoding::default();
                             this.error = None;
                             this.notice = "Payload file loaded".into();
                         }

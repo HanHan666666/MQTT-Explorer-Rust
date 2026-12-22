@@ -730,7 +730,15 @@ impl Explorer {
                     ),
             )
             .child(format_menu)
-            .child(open_value);
+            .child(open_value)
+            .child({
+                let message = meta.id;
+                icon_button("edit-value", IconName::Pencil, "Edit and republish", cx)
+                    .disabled(self.import_pending || self.value_comparison.loading())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.edit_message(message, window, cx);
+                    }))
+            });
 
         let details = div()
             .text_size(ui_px(14., cx))
@@ -1140,7 +1148,11 @@ impl Explorer {
                     .border_color(cx.theme().input)
                     .shadow_sm()
                     .label("PUBLISH")
-                    .disabled(self.selected_connection.is_none() || self.import_pending)
+                    .disabled(
+                        self.selected_connection.is_none()
+                            || self.import_pending
+                            || self.preparing_publish,
+                    )
                     .on_click(cx.listener(|this, _, _, cx| this.publish_composer(cx))),
             )
             .into_any_element()
@@ -1171,6 +1183,8 @@ impl Explorer {
     fn publish_footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let qos_view = cx.weak_entity();
         let encoding_view = cx.weak_entity();
+        let compression_view = cx.weak_entity();
+        let encoding = self.publish_encoding;
         let mode = self.payload_mode;
         div()
             .flex()
@@ -1191,6 +1205,45 @@ impl Explorer {
                         this.publish_options_open = !this.publish_options_open;
                         cx.notify();
                     })),
+            )
+            .child(
+                Button::new("publish-compression")
+                    .ghost()
+                    .compact()
+                    .label(format!("{} ▾", encoding.label()))
+                    .tooltip("Publish compression")
+                    .accessibility_label(format!("Publish compression: {}", encoding.label()))
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let terminator_view = compression_view.clone();
+                        let menu = std::iter::once(None).chain(codecs().map(Some)).fold(
+                            menu,
+                            |menu, codec| {
+                                let view = compression_view.clone();
+                                let label = codec.map_or("No compression", |codec| codec.label());
+                                menu.item(
+                                    PopupMenuItem::new(label)
+                                        .checked(codec == encoding.codec)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                this.publish_encoding.codec = codec;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                            },
+                        );
+                        menu.separator().item(
+                            PopupMenuItem::new("Append trailing NUL")
+                                .checked(encoding.trailing_nul)
+                                .on_click(move |_, _, cx| {
+                                    let _ = terminator_view.update(cx, |this, cx| {
+                                        this.publish_encoding.trailing_nul =
+                                            !this.publish_encoding.trailing_nul;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    }),
             )
             .child(
                 Button::new("binary-encoding")
@@ -1407,6 +1460,7 @@ impl Explorer {
                                     this.publish_properties_open = true;
                                 }
                                 this.payload_mode = entry.mode;
+                                this.publish_encoding = entry.encoding;
                                 this.qos = entry.qos;
                                 this.retain = entry.retain;
                                 cx.notify();

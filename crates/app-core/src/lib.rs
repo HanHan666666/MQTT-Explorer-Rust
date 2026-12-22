@@ -9,7 +9,7 @@ mod worker;
 pub use archive_sqlite::repository::PayloadLookup;
 pub use decoder::{
     Codec, Compression, CompressionError, Content, Format, Preview, ValueFallback, ValuePreview,
-    ValueSource, codecs,
+    ValueSource, codecs, compress_publish, expand_for_file, payload_text, pretty_json,
 };
 pub use memory::MemoryProfile;
 pub use session_manager::{PublishOutcome, State as ConnectionState};

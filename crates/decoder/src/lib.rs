@@ -5,11 +5,13 @@
 //! which must separately bound retained results.
 
 mod compression;
+mod draft;
 pub use compression::{
     Codec, Compression, CompressionError, ExpandedFilePayload, PayloadPreview, ValueFallback,
     ValuePreview, ValueSource, codecs, expand_for_export, expand_for_file, payload_preview,
     payload_text, preview_value as preview_bounded_value,
 };
+pub use draft::{compress_publish, pretty_json};
 
 use std::{
     io::{self, Write},
