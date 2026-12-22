@@ -94,6 +94,10 @@ fn prepare(payload: &[u8], compression: Compression) -> Result<Draft, String> {
     })
 }
 
+fn needs_confirmation(topic: &str, target: &str, payload: &str, properties: &str) -> bool {
+    (!topic.is_empty() && topic != target) || !payload.is_empty() || !properties.is_empty()
+}
+
 impl Explorer {
     pub(super) fn edit_message(
         &mut self,
@@ -135,16 +139,15 @@ impl Explorer {
             )
         };
         let prior = snapshot(self, cx);
-        let confirm =
-            (!prior.0.is_empty() || !prior.1.is_empty() || !prior.2.is_empty()).then(|| {
-                window.prompt(
-                    PromptLevel::Warning,
-                    "Replace the current publish draft?",
-                    Some("The selected message will be loaded for editing, not sent."),
-                    &["Cancel", "Replace"],
-                    cx,
-                )
-            });
+        let confirm = needs_confirmation(&prior.0, &topic, &prior.1, &prior.2).then(|| {
+            window.prompt(
+                PromptLevel::Warning,
+                "Replace the current publish draft?",
+                Some("The selected message will be loaded for editing, not sent."),
+                &["Cancel", "Replace"],
+                cx,
+            )
+        });
         self.import_pending = true;
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
@@ -215,6 +218,14 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::{Codec, Compression, PayloadInputMode, PublishEncoding, prepare};
+
+    #[test]
+    fn prefilled_topic_is_not_an_unsent_draft() {
+        assert!(!super::needs_confirmation("a", "a", "", ""));
+        assert!(super::needs_confirmation("b", "a", "", ""));
+        assert!(super::needs_confirmation("a", "a", "draft", ""));
+        assert!(super::needs_confirmation("a", "a", "", "{}"));
+    }
 
     #[test]
     fn edit_and_republish_all_codecs_with_and_without_terminator() {
