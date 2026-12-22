@@ -18,6 +18,7 @@ use std::{
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use topic_engine::{Limits as TopicLimits, RowOrder, TopicTrie};
+mod agent_permissions;
 mod agent_queries;
 mod archive;
 mod connections;
