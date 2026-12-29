@@ -6,6 +6,8 @@ English | [简体中文](README.zh-CN.md)
 [![License: CC BY-ND 4.0](https://img.shields.io/badge/License-CC%20BY--ND%204.0-lightgrey.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest)
 
+[View on Trendshift](https://trendshift.io/repositories/437082)
+
 [Download for Windows, macOS, or Linux](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest) · [Packaging and Linux compatibility](packaging/README.md)
 
 **A 1:1 native Rust remake of the original Electron [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer), striving to faithfully restore a 1:1 user experience—without Electron or Chromium overhead.**

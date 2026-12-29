@@ -6,6 +6,8 @@
 [![License: CC BY-ND 4.0](https://img.shields.io/badge/License-CC%20BY--ND%204.0-lightgrey.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest)
 
+[在 Trendshift 查看项目](https://trendshift.io/repositories/437082)
+
 [下载 Windows、macOS 或 Linux 版本](https://github.com/HanHan666666/MQTT-Explorer-Rust/releases/latest) · [打包与 Linux 兼容性（英文）](packaging/README.md)
 
 **本项目使用 Rust 1:1 复刻原版 Electron [MQTT Explorer](https://github.com/thomasnordquist/MQTT-Explorer) 应用，致力于在摆脱 Electron / Chromium 运行开销的同时，努力还原 1:1 的经典用户体验。**
